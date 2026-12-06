@@ -25,3 +25,7 @@
 | 2026-12-06 | T15 | Redis 熔断与等待预算、转发鉴权快照、降级时数据库条件预扣与准入、余额纪元、可重试 503 | `common/redis*.go`、`common/rate-limit.go`、`middleware/`、`model/relay_auth_snapshot.go`、`model/quota_reserve.go`、`model/user*.go`、`model/token*.go`、`service/billing_session.go`、`service/funding_source.go`、`service/quota.go`、`service/channel_affinity.go`、`controller/relay.go`、`i18n/` |
 | 2026-12-06 | T16 | 集群部署样例（compose、nginx）与服务器验证清单 | `deploy/` |
 | 2026-12-06 | T19 | 数据库写回失败的余额扣减进入持久待写队列并恢复后补写；待写期间拒绝旧余额回填；订阅补扣加法饱和 | `model/quota_reserve.go`、`model/utils.go`、`model/user*.go`、`model/token*.go`、`model/subscription.go` |
+| 2026-12-06 | T20 | 按渠道的首字节超时与单次请求超时：超时可重试、计为失败样本、不触发自动禁用；流式输出前重试、输出后报错并按已产生用量结算 | `relaykit/dto/channel_settings.go`、`relaykit/types/error.go`、`relay/channel/attempt_timeout.go`、`relay/channel/api_request.go`、`relay/channel/{openai,claude,gemini,aws,coze,dify,replicate,providerplugin,volcengine}/`、`relay/helper/`、`relay/mjproxy_handler.go`、`service/midjourney.go`、`service/request_policy.go`、`service/relay_error.go`、`service/channel.go`、`pkg/perf_metrics/outcome.go`、`model/channel.go`、`controller/channel-test.go`、`i18n/`、`common/log_text.zh-CN.json`、`web/src/features/channels/`、`docs/channel/` |
+| 2026-12-06 | T21 | 渠道表单：所属供应商置顶必填、多供应商提示、缺少基准价的模型提示、价格规则说明 | `web/src/features/channels/`、`web/src/i18n/` |
+| 2026-12-06 | T22 | 每次失败的上游尝试按实际供应商记指标样本；Coze 轮询受单次超时约束 | `controller/relay.go`、`pkg/perf_metrics/`、`relay/channel/coze/` |
+| 2026-12-06 | 派发人 | 新增供应商添加渠道表单说明 | `docs/channel/supplier_channel_form.md` |
