@@ -4,16 +4,20 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
 )
 
@@ -34,11 +38,12 @@ const (
 )
 
 const (
-	batchShardCount   = 64
-	batchChunkSize    = 100
-	batchFailureLimit = 5
-	batchTimeout      = 10 * time.Second
-	batchFilePrefix   = "quota-batch-"
+	batchShardCount       = 64
+	batchChunkSize        = 100
+	batchFailureLimit     = 5
+	batchTimeout          = 10 * time.Second
+	batchFilePrefix       = "quota-batch-"
+	batchQuarantinePrefix = "quota-quarantine-"
 )
 
 type batchDelta struct {
@@ -72,6 +77,7 @@ type quotaBatchReceipt struct {
 }
 
 var quotaBatch batchAccumulator
+var quarantinedBatchRows atomic.Uint64
 var batchWorkerCancel context.CancelFunc
 var batchWorkerDone chan struct{}
 
@@ -157,17 +163,24 @@ func (a *batchAccumulator) drain() []batchWork {
 
 // apply commits the receipt and increment together. An unknown commit result must
 // be retried with the original receipt and payload.
-func (w batchWork) apply(db *gorm.DB) (updateFailed, commitUnknown bool, err error) {
+func (w batchWork) apply(db *gorm.DB, isolate bool) (isolated, updateFailed, commitUnknown bool, err error) {
 	if len(w.Deltas) == 0 || len(w.Deltas) > batchChunkSize || w.Kind < 0 || w.Kind >= batchKinds {
-		return false, false, errors.New("invalid quota batch")
+		return false, false, false, errors.New("invalid quota batch")
 	}
+	// A second receipt records the isolation decision without changing the
+	// receipt table schema or the format of existing spool files.
+	marker := w.derivedReceipt("isolate")
 	var claimFailed bool
 	err = db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&quotaBatchReceipt{ID: w.Receipt}).Error; err != nil {
 			claimFailed = true
 			return err
 		}
-		if err := w.update(tx); err != nil {
+		if isolate {
+			if err := tx.Create(&quotaBatchReceipt{ID: marker}).Error; err != nil {
+				return err
+			}
+		} else if err := w.update(tx); err != nil {
 			updateFailed = true
 			return err
 		}
@@ -180,10 +193,84 @@ func (w batchWork) apply(db *gorm.DB) (updateFailed, commitUnknown bool, err err
 		// affected-row counts for an upsert that did nothing.
 		var receipt quotaBatchReceipt
 		if lookup := db.First(&receipt, "id = ?", w.Receipt); lookup.Error == nil {
-			return false, false, nil
+			lookup = db.First(&quotaBatchReceipt{}, "id = ?", marker)
+			if errors.Is(lookup.Error, gorm.ErrRecordNotFound) {
+				return false, false, false, nil
+			}
+			return lookup.Error == nil, false, false, lookup.Error
 		}
 	}
-	return updateFailed, commitUnknown && err != nil, err
+	// A data error reported by COMMIT itself (for example a deferred
+	// PostgreSQL constraint) is a definite rollback.
+	if !isolate && commitUnknown && isPermanentBatchUpdateError(err) {
+		return false, true, false, err
+	}
+	return isolate && err == nil, updateFailed, commitUnknown && err != nil, err
+}
+
+func (w batchWork) derivedReceipt(purpose string) string {
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("quota-batch:"+w.Receipt+":"+purpose)).String()
+}
+
+func isPermanentBatchUpdateError(err error) bool {
+	if errors.Is(err, gorm.ErrDuplicatedKey) || errors.Is(err, gorm.ErrForeignKeyViolated) || errors.Is(err, gorm.ErrCheckConstraintViolated) {
+		return true
+	}
+	var postgresErr *pgconn.PgError
+	if errors.As(err, &postgresErr) {
+		return strings.HasPrefix(postgresErr.Code, "22") || strings.HasPrefix(postgresErr.Code, "23")
+	}
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) {
+		state := string(mysqlErr.SQLState[:2])
+		return state == "22" || state == "23" || mysqlErr.Number == 3819 || mysqlErr.Number == 4025
+	}
+	// SQLite extended result codes keep the primary code in the low byte.
+	var sqliteErr interface{ Code() int }
+	if errors.As(err, &sqliteErr) {
+		const sqliteConstraint = 19
+		const sqliteMismatch = 20
+		code := sqliteErr.Code() & 0xff
+		return code == sqliteConstraint || code == sqliteMismatch
+	}
+	return false
+}
+
+// settle returns whether the root receipt must be retained. An isolation
+// decision and its child receipts must survive replay of the original payload.
+func (w batchWork) settle(db *gorm.DB, dir string) (retainReceipt bool, err error) {
+	isolated, updateFailed, unknown, err := w.apply(db, false)
+	if updateFailed && isPermanentBatchUpdateError(err) && db.Statement.Context.Err() == nil {
+		common.SysError(common.LogText("quota batch receipt %s type %d failed for %d rows: %v", w.Receipt, w.Kind, len(w.Deltas), err))
+		isolated, _, _, err = w.apply(db, true)
+		if err != nil {
+			return true, err
+		}
+	}
+	if err != nil || !isolated {
+		return unknown, err
+	}
+	if len(w.Deltas) == 1 {
+		return true, w.quarantine(dir)
+	}
+	middle := len(w.Deltas) / 2
+	left := batchWork{Receipt: w.derivedReceipt("left"), Kind: w.Kind, Deltas: w.Deltas[:middle]}
+	right := batchWork{Receipt: w.derivedReceipt("right"), Kind: w.Kind, Deltas: w.Deltas[middle:]}
+	_, leftErr := left.settle(db, dir)
+	_, rightErr := right.settle(db, dir)
+	return true, errors.Join(leftErr, rightErr)
+}
+
+func (w batchWork) quarantine(dir string) error {
+	path := filepath.Join(dir, batchQuarantinePrefix+w.derivedReceipt("quarantine")+".json")
+	created, err := writeBatchFile(path, []batchWork{w})
+	if err != nil {
+		return fmt.Errorf("quarantine quota batch row %d: %w", w.Deltas[0].ID, err)
+	}
+	if created {
+		common.SysError(common.LogText("quota batch quarantined row (process total %d): type %d, id %d, receipt %s, file %s", quarantinedBatchRows.Add(1), w.Kind, w.Deltas[0].ID, w.Receipt, path))
+	}
+	return nil
 }
 
 func (w batchWork) update(tx *gorm.DB) error {
@@ -237,38 +324,36 @@ func (w batchWork) update(tx *gorm.DB) error {
 	return tx.Model(target).Where("id IN ?", ids).Updates(updates).Error
 }
 
-func (a *batchAccumulator) flush(db *gorm.DB) {
+func (a *batchAccumulator) flush(db *gorm.DB, dir string) {
 	for i, work := range a.uncertain {
-		if _, _, err := work.apply(db); err != nil {
+		if retainReceipt, err := work.settle(db, dir); err != nil {
 			common.SysError(common.LogText("quota batch receipt %s remains unresolved: %v", work.Receipt, err))
 		} else {
-			a.cleanup = append(a.cleanup, work.Receipt)
+			if !retainReceipt {
+				a.cleanup = append(a.cleanup, work.Receipt)
+			}
 			a.uncertain[i] = batchWork{}
 		}
 	}
 	a.uncertain = slices.DeleteFunc(a.uncertain, func(w batchWork) bool { return len(w.Deltas) == 0 })
 
 	for _, work := range a.drain() {
-		a.flushWork(db, work)
+		a.flushWork(db, dir, work)
 	}
 	a.removeReceipts(db)
 }
 
-func (a *batchAccumulator) flushWork(db *gorm.DB, work batchWork) {
-	updateFailed, unknown, err := work.apply(db)
+func (a *batchAccumulator) flushWork(db *gorm.DB, dir string, work batchWork) {
+	retainReceipt, err := work.settle(db, dir)
 	if err == nil {
-		a.cleanup = append(a.cleanup, work.Receipt)
+		if !retainReceipt {
+			a.cleanup = append(a.cleanup, work.Receipt)
+		}
 		return
 	}
-	if unknown {
+	if retainReceipt {
 		a.uncertain = append(a.uncertain, work)
-		common.SysError(common.LogText("quota batch commit %s unresolved: %v", work.Receipt, err))
-		return
-	}
-	if updateFailed && db.Statement.Context.Err() == nil && len(work.Deltas) > 1 {
-		middle := len(work.Deltas) / 2
-		a.flushWork(db, batchWork{Receipt: uuid.NewString(), Kind: work.Kind, Deltas: work.Deltas[:middle]})
-		a.flushWork(db, batchWork{Receipt: uuid.NewString(), Kind: work.Kind, Deltas: work.Deltas[middle:]})
+		common.SysError(common.LogText("quota batch receipt %s remains unresolved: %v", work.Receipt, err))
 		return
 	}
 	alert := false
@@ -299,7 +384,7 @@ func (a *batchAccumulator) removeReceipts(db *gorm.DB) {
 func batchUpdate() {
 	ctx, cancel := context.WithTimeout(context.Background(), batchTimeout)
 	defer cancel()
-	quotaBatch.flush(DB.WithContext(ctx))
+	quotaBatch.flush(DB.WithContext(ctx), batchSpoolDir())
 }
 
 func batchSpoolDir() string {
@@ -332,7 +417,7 @@ func InitBatchUpdater() error {
 			case <-ticker.C:
 				ctx, cancel := context.WithTimeout(workerContext, batchTimeout)
 				db := DB.WithContext(ctx)
-				quotaBatch.flush(db)
+				quotaBatch.flush(db, batchSpoolDir())
 				if err := replayQuotaBatches(db, batchSpoolDir()); err != nil {
 					common.SysError(common.LogText("quota batch file replay pending: %v", err))
 				}
@@ -352,29 +437,43 @@ func ShutdownBatchUpdater() error {
 }
 
 func (a *batchAccumulator) shutdown(db *gorm.DB, dir string) error {
-	a.flush(db)
+	a.flush(db, dir)
 	work := append(a.uncertain, a.drain()...)
 	if len(work) == 0 {
 		return nil
 	}
+	path := filepath.Join(dir, batchFilePrefix+uuid.NewString()+".json")
+	_, err := writeBatchFile(path, work)
+	return err
+}
+
+// Publish a complete file once even if multiple workers replay the same batch.
+func writeBatchFile(path string, work []batchWork) (bool, error) {
+	dir := filepath.Dir(path)
 	data, err := common.Marshal(work)
 	if err != nil {
-		return err
+		return false, err
 	}
 	file, err := os.CreateTemp(dir, ".quota-batch-*.tmp")
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer os.Remove(file.Name())
 	_, writeErr := file.Write(data)
 	if err := errors.Join(writeErr, file.Sync(), file.Close()); err != nil {
-		return err
+		return false, err
 	}
-	path := filepath.Join(dir, batchFilePrefix+uuid.NewString()+".json")
-	if err := os.Rename(file.Name(), path); err != nil {
-		return err
+	err = os.Link(file.Name(), path)
+	if errors.Is(err, os.ErrExist) && strings.HasPrefix(filepath.Base(path), batchQuarantinePrefix) {
+		info, statErr := os.Lstat(path)
+		if statErr == nil && info.Mode().IsRegular() {
+			return false, syncBatchDirectory(dir)
+		}
 	}
-	return syncBatchDirectory(dir)
+	if err != nil {
+		return false, err
+	}
+	return true, syncBatchDirectory(dir)
 }
 
 func syncBatchDirectory(path string) error {
@@ -407,6 +506,9 @@ func replayQuotaBatches(db *gorm.DB, dir string) error {
 
 func replayBatchFile(db *gorm.DB, path string) error {
 	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -416,7 +518,7 @@ func replayBatchFile(db *gorm.DB, path string) error {
 	}
 	var applyErr error
 	for _, item := range work {
-		if _, _, err := item.apply(db); err != nil && applyErr == nil {
+		if _, err := item.settle(db, filepath.Dir(path)); err != nil && applyErr == nil {
 			applyErr = err
 		}
 	}
