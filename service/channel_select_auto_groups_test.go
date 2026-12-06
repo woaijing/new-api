@@ -138,11 +138,11 @@ func TestCacheGetRandomSatisfiedChannelUsesTokenAutoGroupsWhenGlobalAutoIsEmpty(
 func TestOrderSupplierGroups(t *testing.T) {
 	prices := map[string]float64{"a": 3, "b": 1, "c": 1, "d": 2, "e": 2, "f": 1}
 	metrics := map[string]supplierstats.Stats{
-		"a": {RequestCount: 20, SuccessRate: 0.9, AvgTtftMs: 110},
-		"b": {RequestCount: 20, SuccessRate: 0.9, AvgLatencyMs: 100},
+		"a": {RequestCount: 20, SuccessRate: 0.9, AvgTtftMs: 88},
+		"b": {RequestCount: 20, SuccessRate: 0.9, AvgLatencyMs: 80},
 		"d": {RequestCount: 19, SuccessRate: 1, AvgTtftMs: 1},
 		"e": {RequestCount: 20, SuccessRate: 0.89, AvgTtftMs: 1},
-		"f": {RequestCount: 30, SuccessRate: 1, AvgTtftMs: 112},
+		"f": {RequestCount: 30, SuccessRate: 1, AvgTtftMs: 90},
 	}
 	options := routeStrategyOptions{minSamples: 20, minSuccess: 0.9, tieRatio: 0.1, priceWeight: 0.5, speedWeight: 0.5}
 	for _, tc := range []struct {
@@ -218,6 +218,34 @@ func TestSupplierRoutingOrderSurvivesRetries(t *testing.T) {
 	}
 }
 
+func TestSupplierRoutingCrossGroupRetrySkipsDisabledSupplier(t *testing.T) {
+	db := setupChannelSelectAutoGroupsTest(t)
+	const modelName = "supplier-cross-group"
+	require.NoError(t, setting.UpdateMaxTokenAutoGroups("3"))
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"default":"Default","vip":"VIP","spare":"Spare"}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":2,"spare":3}`))
+	for i, group := range []string{"default", "vip", "spare"} {
+		createChannelSelectAutoGroupsChannel(t, db, 2121+i, group, modelName)
+	}
+	model.InitChannelCache()
+	common.RetryTimes = 1
+
+	ctx := newRequestAutoGroupsContext()
+	common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+	common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, []string{"default", "vip", "spare"})
+	common.SetContextKey(ctx, constant.ContextKeyTokenCrossGroupRetry, true)
+	common.SetContextKey(ctx, constant.ContextKeyUserSetting, dto.UserSetting{DisabledSuppliers: map[string][]string{modelName: {"vip"}}})
+
+	param := &RetryParam{Ctx: ctx, TokenGroup: "auto", ModelName: modelName}
+	for _, want := range []int{2121, 2121, 2123} {
+		channel, _, err := CacheGetRandomSatisfiedChannel(param)
+		require.NoError(t, err)
+		require.NotNil(t, channel)
+		assert.Equal(t, want, channel.Id)
+		param.IncreaseRetry()
+	}
+}
+
 func TestSupplierRoutingPreferencesAndAffinity(t *testing.T) {
 	db := setupChannelSelectAutoGroupsTest(t)
 	const modelName = "supplier-affinity"
@@ -232,6 +260,7 @@ func TestSupplierRoutingPreferencesAndAffinity(t *testing.T) {
 		Name: "supplier-affinity-rule", ModelRegex: []string{"^supplier-affinity$"},
 		KeySources:      []operation_setting.ChannelAffinityKeySource{{Type: "request_header", Key: "X-Affinity-Key"}},
 		IncludeRuleName: true,
+		SessionMode:     "strict",
 	}
 	setting.Enabled = true
 	setting.Rules = []operation_setting.ChannelAffinityRule{rule}

@@ -719,7 +719,22 @@ func TestTokenAuthLegacyRouteStrategyCacheAndWarmSupplierSelection(t *testing.T)
 			require.NoError(t, err)
 			hashKey := "token:" + common.GenerateHMAC(key)
 			if tc.strategy == "" {
+				// Sign the pre-T09 payload independently of the current cache writer.
+				var snapshot model.Token
+				require.NoError(t, common.RedisHGetObj(hashKey, &snapshot))
+				if snapshot.AllowIps != nil && *snapshot.AllowIps == "" {
+					snapshot.AllowIps = nil
+				}
+				payload, err := common.Marshal(struct {
+					Token          *model.Token
+					AutoGroups     string
+					CacheExpiresAt int64
+				}{&snapshot, snapshot.AutoGroups, snapshot.CacheExpiresAt})
+				require.NoError(t, err)
+				legacyPayload := strings.Replace(string(payload), `,"route_strategy":""`, "", 1)
+				mac := common.GenerateHMACWithKey([]byte("auth-cache-v1:"+common.CryptoSecret), hashKey+"\x00"+legacyPayload)
 				server.HDel(hashKey, "RouteStrategy")
+				server.HSet(hashKey, "CacheMAC", mac)
 			}
 			queries := 0
 			const callback = "route_strategy_test_query_count"
