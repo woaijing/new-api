@@ -28,6 +28,7 @@ import { useAuthStore } from '@/stores/auth-store'
 
 import { AppHeader } from './app-header'
 import { AppSidebar } from './app-sidebar'
+import { LegalInformationBar } from './legal-information-bar'
 
 type AuthenticatedLayoutProps = {
   children?: React.ReactNode
@@ -56,6 +57,7 @@ export function AuthenticatedLayout(props: AuthenticatedLayoutProps) {
               )}
             >
               {props.children ?? <AnimatedOutlet />}
+              <LegalInformationBar />
             </SidebarInset>
           </div>
         </SidebarProvider>
