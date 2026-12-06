@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +27,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
@@ -373,6 +376,64 @@ func TestTryUserAuthCredentialClassification(t *testing.T) {
 // Self-deleting an account soft-deletes the user but leaves its API keys in
 // place; those keys must be rejected as invalid, not as a database failure,
 // including when Redis still held the owner from an earlier request.
+func TestTokenAuthColdKeyDatabaseUnavailable(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN must target a dedicated PostgreSQL schema")
+	}
+	parsedDSN, err := url.Parse(dsn)
+	require.NoError(t, err)
+	require.NotNil(t, parsedDSN.User)
+	require.NoError(t, i18n.Init())
+
+	previousDB, previousLogDB := model.DB, model.LOG_DB
+	previousType := common.MainDatabaseType()
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = previousDB, previousLogDB
+		common.SetMainDatabaseType(previousType)
+	})
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = pool.Close() })
+	model.DB = db
+	common.SetMainDatabaseType(common.DatabaseTypePostgreSQL)
+	t.Setenv("LOG_SQL_DSN", "")
+	require.NoError(t, model.InitLogDB())
+	require.NoError(t, db.AutoMigrate(&model.Token{}))
+	useRateLimitMiniRedis(t)
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.GET("/v1/models", TokenAuth(), func(c *gin.Context) { c.Status(http.StatusOK) })
+	request := func(key string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		req.Header.Set("Authorization", "Bearer sk-"+key)
+		req.Header.Set("Accept-Language", "en")
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, req)
+		return response
+	}
+
+	missing := request("t25missing" + strings.ReplaceAll(common.GetUUID(), "-", ""))
+	assert.Equal(t, http.StatusUnauthorized, missing.Code)
+	assert.Empty(t, missing.Header().Get("Retry-After"))
+	assert.Contains(t, missing.Body.String(), "Invalid token")
+
+	require.NoError(t, pool.Close())
+	cold := request("t25cold" + strings.ReplaceAll(common.GetUUID(), "-", ""))
+	assert.Equal(t, http.StatusServiceUnavailable, cold.Code)
+	assert.Equal(t, "1", cold.Header().Get("Retry-After"))
+	assert.Contains(t, cold.Body.String(), `"code":"auth_unavailable"`)
+	assert.Contains(t, cold.Body.String(), "Database error, please contact the administrator")
+	for _, detail := range []string{parsedDSN.Hostname(), strings.TrimPrefix(parsedDSN.Path, "/"), parsedDSN.User.Username(), "database is closed"} {
+		if detail != "" {
+			assert.NotContains(t, cold.Body.String(), detail)
+		}
+	}
+}
+
 func TestTokenAuthRejectsKeysOfDeletedUser(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	gin.SetMode(gin.TestMode)

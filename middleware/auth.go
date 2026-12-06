@@ -535,6 +535,13 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 	}
 }
 
+func abortRelayAuthUnavailable(c *gin.Context, err error) {
+	logger.LogError(c.Request.Context(), common.LogText("Relay authentication unavailable: %v", err))
+	c.Header("Retry-After", "1")
+	abortWithOpenAiMessage(c, http.StatusServiceUnavailable,
+		common.TranslateMessage(c, i18n.MsgDatabaseError), "auth_unavailable")
+}
+
 func TokenAuth() func(c *gin.Context) {
 	return func(c *gin.Context) {
 		// 先检测是否为ws
@@ -588,15 +595,8 @@ func TokenAuth() func(c *gin.Context) {
 			}
 		}
 		if err != nil {
-			if errors.Is(err, model.ErrRelayDatabaseBusy) {
-				c.Header("Retry-After", "1")
-				abortWithOpenAiMessage(c, http.StatusServiceUnavailable, common.TranslateMessage(c, i18n.MsgDatabaseError))
-				return
-			}
-			if errors.Is(err, model.ErrDatabase) {
-				common.SysLog(common.LogText("TokenAuth ValidateUserToken database error: %s", err.Error()))
-				abortWithOpenAiMessage(c, http.StatusInternalServerError,
-					common.TranslateMessage(c, i18n.MsgDatabaseError))
+			if errors.Is(err, model.ErrRelayDatabaseBusy) || errors.Is(err, model.ErrDatabase) {
+				abortRelayAuthUnavailable(c, err)
 			} else {
 				abortWithOpenAiMessage(c, http.StatusUnauthorized,
 					common.TranslateMessage(c, i18n.MsgTokenInvalid))
@@ -621,20 +621,13 @@ func TokenAuth() func(c *gin.Context) {
 		}
 
 		userCache, err := model.GetRelayUserCache(c.Request.Context(), token.UserId)
-		if errors.Is(err, model.ErrRelayDatabaseBusy) {
-			c.Header("Retry-After", "1")
-			abortWithOpenAiMessage(c, http.StatusServiceUnavailable, common.TranslateMessage(c, i18n.MsgDatabaseError))
-			return
-		}
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			// A self-deleted account keeps its API keys; they must read as invalid.
 			abortWithOpenAiMessage(c, http.StatusUnauthorized, common.TranslateMessage(c, i18n.MsgTokenInvalid))
 			return
 		}
 		if err != nil {
-			common.SysLog(common.LogText("TokenAuth GetUserCache error for user %d: %v", token.UserId, err))
-			abortWithOpenAiMessage(c, http.StatusInternalServerError,
-				common.TranslateMessage(c, i18n.MsgDatabaseError))
+			abortRelayAuthUnavailable(c, err)
 			return
 		}
 		userEnabled := userCache.Status == common.UserStatusEnabled
