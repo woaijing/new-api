@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,11 +26,13 @@ import (
 )
 
 func TestRelayLogWriterPostgres(t *testing.T) {
-	gin.SetMode(gin.TestMode)
 	dsn := os.Getenv("TEST_POSTGRES_DSN")
 	if dsn == "" {
 		t.Skip("TEST_POSTGRES_DSN is not configured")
 	}
+	mode := gin.Mode()
+	gin.SetMode(gin.TestMode)
+	t.Cleanup(func() { gin.SetMode(mode) })
 	recorder := &migrationSQLRecorder{}
 	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: recorder})
 	require.NoError(t, err)
@@ -64,7 +68,12 @@ func TestRelayLogWriterPostgres(t *testing.T) {
 	db = db.Table("t07_writer_logs").Session(&gorm.Session{})
 	require.NoError(t, db.AutoMigrate(&Log{}))
 	t.Cleanup(func() { assert.NoError(t, db.Migrator().DropTable("t07_writer_logs")) })
-	require.NoError(t, db.AutoMigrate(&Log{}))
+	// PostgreSQL index names are schema-wide. If logs already exists,
+	// AutoMigrate's IF NOT EXISTS can skip the index on our test table.
+	if !db.Migrator().HasIndex(&Log{}, "idx_logs_write_id") {
+		require.NoError(t, db.Exec("CREATE UNIQUE INDEX t07_writer_logs_write_id ON t07_writer_logs (write_id)").Error)
+	}
+	require.NoError(t, db.Exec("ALTER TABLE t07_writer_logs ADD CHECK (request_id <> 'rejected')").Error)
 
 	t.Run("request and 10000 rows", func(t *testing.T) {
 		var inserts atomic.Int64
@@ -92,12 +101,16 @@ func TestRelayLogWriterPostgres(t *testing.T) {
 		requestDB := db.WithContext(context.WithValue(context.Background(), callerSQLKey{}, true))
 		DB, LOG_DB = requestDB, requestDB
 		previousExport := common.DataExportEnabled
+		previousConsume := common.LogConsumeEnabled
 		common.DataExportEnabled = false
+		common.LogConsumeEnabled = true
 		t.Cleanup(func() {
 			activeLogWriter.Store(previousWriter)
 			DB, LOG_DB = oldDB, oldLogDB
 			common.DataExportEnabled = previousExport
+			common.LogConsumeEnabled = previousConsume
 		})
+		t.Cleanup(func() { stopTestLogWriter(t, writer, 10*time.Second) })
 		var producers sync.WaitGroup
 		for i := range 8 {
 			producers.Go(func() {
@@ -166,6 +179,7 @@ func TestRelayLogWriterPostgres(t *testing.T) {
 		writer := newLogWriter(config, db, users)
 		previousWriter := activeLogWriter.Swap(writer)
 		t.Cleanup(func() { activeLogWriter.Store(previousWriter) })
+		t.Cleanup(func() { stopTestLogWriter(t, writer, 2*time.Second) })
 		for _, userID := range []int{41, 42} {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest("POST", "/", nil)
@@ -198,6 +212,7 @@ func TestRelayLogWriterPostgres(t *testing.T) {
 
 		config := common.LogWriterConfig{Enabled: true, Capacity: 2, BatchSize: 2, Interval: 10 * time.Millisecond, Workers: 1, SpoolDir: t.TempDir()}
 		writer := newLogWriter(config, db, nil)
+		t.Cleanup(func() { stopTestLogWriter(t, writer, 2*time.Second) })
 		const count = 30
 		submit := func(i int) {
 			writer.enqueue(queuedLog{Log: Log{RequestId: fmt.Sprintf("outage-%02d", i), Quota: i + 1}})
@@ -234,6 +249,7 @@ func TestRelayLogWriterPostgres(t *testing.T) {
 
 		outage.Store(false)
 		restarted := newLogWriter(config, db, nil)
+		t.Cleanup(func() { stopTestLogWriter(t, restarted, 2*time.Second) })
 		require.Eventually(t, func() bool { return restarted.written.Load() == 2 }, 5*time.Second, 5*time.Millisecond)
 		stopTestLogWriter(t, restarted, 2*time.Second)
 		files, err := os.ReadDir(config.SpoolDir)
@@ -254,10 +270,11 @@ func TestRelayLogWriterPostgres(t *testing.T) {
 			{Key: uuid.NewString(), Log: Log{RequestId: "shared-request", Quota: 9}},
 		}
 		writer := &logWriter{config: config, db: db, writeCtx: context.Background()}
-		require.NoError(t, writer.spoolBatch(batch))
+		require.NoError(t, writer.spoolBatch(batch, config.SpoolDir, ""))
 		require.NoError(t, writer.insert(batch))
 		// Leave the file behind as if the process exited before acknowledging.
 		restarted := newLogWriter(config, db, nil)
+		t.Cleanup(func() { stopTestLogWriter(t, restarted, 2*time.Second) })
 		require.Eventually(t, func() bool {
 			files, err := os.ReadDir(config.SpoolDir)
 			return err == nil && len(files) == 0
@@ -269,6 +286,86 @@ func TestRelayLogWriterPostgres(t *testing.T) {
 		require.Len(t, rows, 2)
 		assert.Equal(t, 5, rows[0].Quota)
 		assert.Equal(t, 9, rows[1].Quota)
+	})
+
+	t.Run("truncates request IDs and isolates a rejected live row", func(t *testing.T) {
+		config := common.LogWriterConfig{Enabled: true, Capacity: 3, BatchSize: 3, Interval: time.Minute, Workers: 1, SpoolDir: t.TempDir()}
+		writer := newLogWriter(config, db, nil)
+		t.Cleanup(func() { stopTestLogWriter(t, writer, 2*time.Second) })
+
+		writer.enqueue(queuedLog{Log: Log{RequestId: "healthy", UpstreamRequestId: strings.Repeat("界", 129)}})
+		writer.enqueue(queuedLog{Log: Log{RequestId: "rejected", Quota: 27}})
+		writer.enqueue(queuedLog{Log: Log{RequestId: strings.Repeat("界", 65)}})
+		stopTestLogWriter(t, writer, 2*time.Second)
+
+		assert.EqualValues(t, 2, writer.written.Load())
+		assert.EqualValues(t, 1, writer.isolated.Load())
+		assert.Zero(t, writer.queued.Load())
+		assert.Zero(t, writer.retries.Load())
+		var rows []Log
+		require.NoError(t, db.Where("request_id IN ?", []string{"healthy", "rejected", strings.Repeat("界", 64)}).Find(&rows).Error)
+		var storedIDs []string
+		for _, row := range rows {
+			storedIDs = append(storedIDs, row.RequestId)
+			if row.RequestId == "healthy" {
+				assert.Equal(t, strings.Repeat("界", 128), row.UpstreamRequestId)
+			}
+		}
+		assert.ElementsMatch(t, []string{"healthy", strings.Repeat("界", 64)}, storedIDs)
+		dir := filepath.Join(config.SpoolDir, "isolated")
+		files, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		require.Len(t, files, 1)
+		isolated, err := readLogSpool(filepath.Join(dir, files[0].Name()))
+		require.NoError(t, err)
+		require.Len(t, isolated, 1)
+		assert.Equal(t, Log{RequestId: "rejected", Quota: 27}, isolated[0].Log)
+	})
+
+	t.Run("replay continues after an earlier file fails", func(t *testing.T) {
+		spoolDir := t.TempDir()
+		writer := &logWriter{config: common.LogWriterConfig{SpoolDir: spoolDir}, db: db, writeCtx: context.Background()}
+		bad := queuedLog{Key: uuid.NewString(), Log: Log{RequestId: "legacy-bad", UpstreamRequestId: strings.Repeat("x", 129)}}
+		mixed := []queuedLog{bad, {Key: uuid.NewString(), Log: Log{RequestId: "legacy-healthy"}}}
+		healthy := []queuedLog{{Key: uuid.NewString(), Log: Log{RequestId: "later-file"}}}
+		first := filepath.Join(spoolDir, "relay-01.jsonl")
+		last := filepath.Join(spoolDir, "relay-02.jsonl")
+		for i, batch := range [][]queuedLog{mixed, healthy} {
+			var data []byte
+			for _, entry := range batch {
+				line, err := common.Marshal(entry)
+				require.NoError(t, err)
+				data = append(append(data, line...), '\n')
+			}
+			require.NoError(t, os.WriteFile([]string{first, last}[i], data, 0600))
+		}
+		firstData, err := os.ReadFile(first)
+		require.NoError(t, err)
+		isolationDir := filepath.Join(spoolDir, "isolated")
+		require.NoError(t, os.WriteFile(isolationDir, nil, 0600))
+		require.Error(t, writer.replay())
+		require.FileExists(t, first)
+		require.NoFileExists(t, last)
+		assert.EqualValues(t, 2, writer.written.Load())
+		assert.Zero(t, writer.isolated.Load())
+
+		require.NoError(t, os.Remove(isolationDir))
+		require.NoError(t, writer.replay())
+		require.NoFileExists(t, first)
+		isolated, err := readLogSpool(filepath.Join(isolationDir, bad.Key+".jsonl"))
+		require.NoError(t, err)
+		assert.Equal(t, []queuedLog{bad}, isolated)
+
+		// Replaying the source again neither duplicates the healthy row nor
+		// replaces or recounts the already published isolation file.
+		require.NoError(t, os.WriteFile(first, firstData, 0600))
+		require.NoError(t, writer.replay())
+		require.NoFileExists(t, first)
+		assert.EqualValues(t, 2, writer.written.Load())
+		assert.EqualValues(t, 1, writer.isolated.Load())
+		var ids []string
+		require.NoError(t, db.Where("request_id IN ?", []string{"legacy-bad", "legacy-healthy", "later-file"}).Pluck("request_id", &ids).Error)
+		assert.ElementsMatch(t, []string{"legacy-healthy", "later-file"}, ids)
 	})
 }
 

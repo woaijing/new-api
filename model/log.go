@@ -100,6 +100,32 @@ func ensureLogRequestId(log *Log) {
 	}
 }
 
+func (log *Log) truncateRelayFields(dialect string) {
+	log.RequestId = truncateLogString(log.RequestId, 64)
+	log.UpstreamRequestId = truncateLogString(log.UpstreamRequestId, 128)
+	if dialect == "mysql" {
+		// GORM uses varchar(191) for indexed strings with no explicit size.
+		log.Username = truncateLogString(log.Username, 191)
+		log.TokenName = truncateLogString(log.TokenName, 191)
+		log.ModelName = truncateLogString(log.ModelName, 191)
+		log.Group = truncateLogString(log.Group, 191)
+		log.Ip = truncateLogString(log.Ip, 191)
+	}
+}
+
+func truncateLogString(value string, limit int) string {
+	if len(value) <= limit {
+		return value
+	}
+	for offset := range value {
+		if limit == 0 {
+			return value[:offset]
+		}
+		limit--
+	}
+	return value
+}
+
 func createLog(log *Log) error {
 	ensureLogRequestId(log)
 	db := LOG_DB
@@ -126,6 +152,7 @@ func recordRelayLog(c *gin.Context, log *Log) {
 	if setting, err := GetUserSetting(log.UserId, false); err == nil && setting.RecordIpLog {
 		log.Ip = c.ClientIP()
 	}
+	log.truncateRelayFields(LOG_DB.Dialector.Name())
 	if err := createLog(log); err != nil {
 		logger.LogError(c, common.LogText("failed to record log: %s", err.Error()))
 	}
