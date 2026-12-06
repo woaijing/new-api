@@ -45,6 +45,7 @@ func TestProcessChannelErrorUsesSnapshotWithoutLeakingChannelMetadata(t *testing
 		require.NoError(t, sqlDB.Close())
 	})
 
+	startRelayLogWriterForTest(t)
 	require.NoError(t, database.Create(&model.User{Id: 7, Username: "log-owner", Group: "default"}).Error)
 	recorder := httptest.NewRecorder()
 	ctx, _ := gin.CreateTestContext(recorder)
@@ -71,6 +72,7 @@ func TestProcessChannelErrorUsesSnapshotWithoutLeakingChannelMetadata(t *testing
 
 	processChannelError(ctx, channelSnapshot, apiErr, nil)
 
+	flushRelayLogsForTest(t)
 	var stored model.Log
 	require.NoError(t, database.First(&stored).Error)
 	assert.Equal(t, channelSnapshot.ChannelId, stored.ChannelId)
@@ -96,4 +98,24 @@ func TestProcessChannelErrorUsesSnapshotWithoutLeakingChannelMetadata(t *testing
 	for _, key := range []string{"channel_id", "channel_name", "channel_type"} {
 		assert.NotContains(t, userOther, key)
 	}
+}
+
+// These fixtures use a single worker to preserve order in assertions that
+// examine successive events from one request.
+func startRelayLogWriterForTest(t *testing.T) {
+	t.Helper()
+	t.Setenv("LOG_WRITER_BATCH_ENABLED", "true")
+	t.Setenv("LOG_WRITER_WORKERS", "1")
+	t.Setenv("LOG_WRITER_FLUSH_MS", "1")
+	t.Setenv("LOG_WRITER_SPOOL_DIR", t.TempDir())
+	model.StartLogWriter()
+	t.Cleanup(model.StopLogWriter)
+}
+
+func flushRelayLogsForTest(t *testing.T) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		return model.GetLogWriterStats().Queued == 0
+	}, 3*time.Second, time.Millisecond)
+	require.Zero(t, model.GetLogWriterStats().Spooled)
 }

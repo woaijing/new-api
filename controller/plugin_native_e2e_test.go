@@ -314,6 +314,10 @@ func TestDoubaoRelayedImageStreamSettlement(t *testing.T) {
 		constant.TaskPluginProtocolTimeoutSeconds = previousDeadline
 		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrices))
 	})
+	sqlDB, err := database.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	startRelayLogWriterForTest(t)
 	require.NoError(t, database.Create(&model.User{Id: 7, Username: "relayed-stream-user", Group: "default", Quota: 1_000_000}).Error)
 
 	const image = `data: {"type":"image_generation.partial_succeeded","model":"` + seedream + `","created":1,"image_index":0,"url":"https://cdn.example/0.png","size":"2048x2048"}` + "\n\n"
@@ -421,6 +425,7 @@ func TestDoubaoRelayedImageStreamSettlement(t *testing.T) {
 			require.NoError(t, database.First(&user, 7).Error)
 			assert.Equal(t, 1_000_000-tc.wantQuota, user.Quota, "the delivered images are charged")
 			var consumeLogs []model.Log
+			flushRelayLogsForTest(t)
 			require.NoError(t, database.Where("type = ?", model.LogTypeConsume).Find(&consumeLogs).Error)
 			require.Len(t, consumeLogs, 1)
 			assert.Equal(t, tc.wantQuota, consumeLogs[0].Quota)
@@ -458,6 +463,10 @@ func TestTaskSubmissionRunsRequestPlugins(t *testing.T) {
 		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrices))
 		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: "[]"}))
 	})
+	sqlDB, err := database.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	startRelayLogWriterForTest(t)
 	require.NoError(t, database.Create(&model.User{Id: 7, Username: "task-plugins-user", Group: "default", Quota: 1_000_000}).Error)
 
 	var sent []string
@@ -522,6 +531,7 @@ export function egress(ctx, req) {
 		return recorder, billing, taskErr
 	}
 	lastLog := func(logType int) model.Log {
+		flushRelayLogsForTest(t)
 		var entry model.Log
 		require.NoError(t, database.Where("type = ?", logType).Order("id DESC").First(&entry).Error)
 		return entry

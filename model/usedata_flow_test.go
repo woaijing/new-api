@@ -134,9 +134,12 @@ func TestGetFlowQuotaDataUsesQuotaDataRoleSpecificDimensions(t *testing.T) {
 
 func TestLogQuotaDataSplitsRowsByUseGroupTokenChannelAndNode(t *testing.T) {
 	truncateTables(t)
-	CacheQuotaDataLock.Lock()
-	CacheQuotaData = make(map[string]*QuotaData)
-	CacheQuotaDataLock.Unlock()
+	for i := range quotaDataShards {
+		shard := &quotaDataShards[i]
+		shard.Lock()
+		shard.entries = nil
+		shard.Unlock()
+	}
 
 	LogQuotaData(QuotaDataLogParams{
 		UserID:    1,
