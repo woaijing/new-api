@@ -21,11 +21,12 @@ baseline=6e40d9a63
 upstream=https://github.com/QuantumNous/new-api
 footer=web/src/components/layout/components/footer.tsx
 sync_script=web/scripts/sync-i18n.mjs
+project_source=web/src/features/legal/project-source.ts
+notice_attribution='Frontend design and development by New API contributors.'
 failed=0
 
 pass() { printf 'PASS %s\n' "$*"; }
 fail() { printf 'FAIL %s\n' "$*" >&2; failed=1; }
-skip() { printf 'SKIP %s\n' "$*"; }
 
 if [ "$(git rev-parse --show-prefix)" != "" ] ||
    ! git cat-file -e "$baseline^{commit}"; then
@@ -185,7 +186,19 @@ check_count 'Frontend files with upstream AGPL headers' header \
     'web/scripts/*.cjs' 'web/scripts/*.css' 'web/scripts/*.js' 'web/scripts/*.jsx' \
     'web/scripts/*.mjs' 'web/scripts/*.scss' 'web/scripts/*.ts' 'web/scripts/*.tsx'
 
-# T03 will add the visible, verbatim attribution required by NOTICE.
-skip 'Visible NOTICE attribution text in the UI (enable after T03 is merged)'
+# Check the production source so a copy in a test cannot satisfy NOTICE.
+if grep -Fq -- "'$notice_attribution'" "$project_source"; then
+    pass 'Verbatim NOTICE attribution in UI source'
+else
+    fail "Verbatim NOTICE attribution is missing from $project_source"
+fi
+
+# Match the quoted JSON key followed by a colon, excluding string values.
+locale_matches=$(grep -El "\"\${notice_attribution%.}[.]\"[[:space:]]*:" web/src/i18n/locales/*.json)
+case $? in
+    0) fail "NOTICE attribution is an i18n key in: $locale_matches" ;;
+    1) pass 'NOTICE attribution is absent from i18n keys' ;;
+    *) fail 'NOTICE attribution i18n keys could not be checked' ;;
+esac
 
 exit "$failed"
