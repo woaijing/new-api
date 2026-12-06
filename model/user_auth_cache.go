@@ -46,6 +46,10 @@ func userAuthFenceTTLSeconds() int {
 }
 
 func writeUserCache(user *UserBase, includeQuota bool) error {
+	return writeUserCacheContext(context.Background(), user, includeQuota)
+}
+
+func writeUserCacheContext(ctx context.Context, user *UserBase, includeQuota bool) error {
 	if user == nil || user.Id <= 0 || !common.RedisEnabled {
 		return nil
 	}
@@ -64,6 +68,10 @@ func writeUserCache(user *UserBase, includeQuota bool) error {
 		return err
 	}
 	const script = `
+local epoch = redis.call('GET', KEYS[4]) or '0'
+if ARGV[10] == '1' and epoch ~= ARGV[15] then
+  return 2
+end
 local incoming = tonumber(ARGV[1])
 local pending = tonumber(redis.call('GET', KEYS[2]) or '0')
 local committed = tonumber(redis.call('GET', KEYS[3]) or '0')
@@ -85,16 +93,17 @@ redis.call('HSET', KEYS[1],
   'Status', ARGV[5], 'Role', ARGV[6], 'Username', ARGV[7],
   'Setting', ARGV[8], 'AuthVersion', ARGV[1], 'CacheSchema', ARGV[9],
   'CacheExpiresAt', ARGV[13], 'CacheMAC', ARGV[14])
-if ARGV[10] == '1' and not string.match(redis.call('HGET', KEYS[1], 'Quota') or '', '^-?%d+$') then
-  redis.call('HSET', KEYS[1], 'Quota', ARGV[11])
+if ARGV[10] == '1' and ((redis.call('HGET', KEYS[1], 'BalanceEpoch') or '0') ~= epoch
+    or not string.match(redis.call('HGET', KEYS[1], 'Quota') or '', '^-?%d+$')) then
+  redis.call('HSET', KEYS[1], 'Quota', ARGV[11], 'BalanceEpoch', epoch)
 end
 redis.call('EXPIRE', KEYS[1], ARGV[12])
 return 1`
-	result, err := common.RDB.Eval(context.Background(), script,
-		[]string{getUserCacheKey(user.Id), getUserAuthFenceKey(user.Id), getUserAuthVersionKey(user.Id)},
+	result, err := common.RDB.Eval(ctx, script,
+		[]string{getUserCacheKey(user.Id), getUserAuthFenceKey(user.Id), getUserAuthVersionKey(user.Id), common.RedisBalanceEpochKey},
 		user.AuthVersion, user.Id, user.Group, user.Email, user.Status, user.Role,
 		user.Username, user.Setting, user.CacheSchema, includeQuotaArg, user.Quota, ttl,
-		user.CacheExpiresAt, mac,
+		user.CacheExpiresAt, mac, balanceLoadEpoch(ctx),
 	).Int()
 	if err != nil {
 		return err
@@ -106,10 +115,14 @@ return 1`
 }
 
 func getUserAuthVersionFloor(userId int) (int64, error) {
+	return getUserAuthVersionFloorContext(context.Background(), userId)
+}
+
+func getUserAuthVersionFloorContext(ctx context.Context, userId int) (int64, error) {
 	if !common.RedisEnabled {
 		return 0, nil
 	}
-	values, err := common.RDB.MGet(context.Background(), getUserAuthFenceKey(userId), getUserAuthVersionKey(userId)).Result()
+	values, err := common.RDB.MGet(ctx, getUserAuthFenceKey(userId), getUserAuthVersionKey(userId)).Result()
 	if err != nil {
 		return 0, err
 	}
@@ -134,6 +147,7 @@ func getUserAuthVersionFloor(userId int) (int64, error) {
 // hash must have expired; a committed update is promoted separately to a
 // permanent monotonic version floor.
 func SetUserAuthVersionFence(userId int, authVersion int64) error {
+	relayUsers.invalidate(strconv.Itoa(userId))
 	if !common.RedisEnabled {
 		return nil
 	}
@@ -231,6 +245,7 @@ func BumpUserAuthVersion(userId int) (int64, error) {
 // PublishUserAuthCache refreshes user metadata from the database. Quota stays
 // under the atomic quota-delta paths.
 func PublishUserAuthCache(userId int) error {
+	relayUsers.invalidate(strconv.Itoa(userId))
 	if !common.RedisEnabled {
 		return nil
 	}

@@ -19,6 +19,8 @@ import (
 	"github.com/go-redis/redis/v8"
 )
 
+var relayRateLimiter common.ShardedRateLimiter
+
 const (
 	ModelRequestRateLimitCountMark        = "MRRL"
 	ModelRequestRateLimitSuccessCountMark = "MRRLS"
@@ -44,7 +46,10 @@ func checkRedisRateLimit(ctx context.Context, rdb *redis.Client, key string, max
 	}
 
 	// 检查时间窗口
-	oldTimeStr, _ := rdb.LIndex(ctx, key, -1).Result()
+	oldTimeStr, err := rdb.LIndex(ctx, key, -1).Result()
+	if err != nil {
+		return false, err
+	}
 	oldTime, err := time.Parse(modelRateLimitTimeFormat, oldTimeStr)
 	if err != nil {
 		return false, err
@@ -73,21 +78,29 @@ func recordRedisRequest(ctx context.Context, rdb *redis.Client, key string, maxC
 	}
 
 	now := time.Now().UTC().Format(modelRateLimitTimeFormat)
-	rdb.LPush(ctx, key, now)
-	rdb.LTrim(ctx, key, 0, int64(maxCount-1))
-	rdb.Expire(ctx, key, time.Duration(setting.ModelRequestRateLimitDurationMinutes)*time.Minute)
+	pipe := rdb.TxPipeline()
+	pipe.LPush(ctx, key, now)
+	pipe.LTrim(ctx, key, 0, int64(maxCount-1))
+	pipe.Expire(ctx, key, time.Duration(setting.ModelRequestRateLimitDurationMinutes)*time.Minute)
+	_, _ = pipe.Exec(ctx)
 }
 
 // Redis限流处理器
 func redisRateLimitHandler(subject string, duration int64, totalMaxCount, successMaxCount int) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		ctx := context.Background()
+		ctx := common.WithRedisBudget(c.Request.Context())
+		c.Request = c.Request.WithContext(ctx)
 		rdb := common.RDB
+		fallback := memoryRateLimitHandler(subject, duration, totalMaxCount, successMaxCount)
 
 		// 1. 检查成功请求数限制
 		successKey := fmt.Sprintf("rateLimit:%s:%s", ModelRequestRateLimitSuccessCountMark, subject)
 		allowed, err := checkRedisRateLimit(ctx, rdb, successKey, successMaxCount, duration)
 		if err != nil {
+			if common.RedisUnavailable(err) {
+				fallback(c)
+				return
+			}
 			fmt.Println(common.LogText("failed to check the successful request limit: %s", err.Error()))
 			abortWithOpenAiMessage(c, http.StatusInternalServerError, "rate_limit_check_failed")
 			return
@@ -111,6 +124,10 @@ func redisRateLimitHandler(subject string, duration int64, totalMaxCount, succes
 			)
 
 			if err != nil {
+				if common.RedisUnavailable(err) {
+					fallback(c)
+					return
+				}
 				fmt.Println(common.LogText("failed to check the total request limit: %s", err.Error()))
 				abortWithOpenAiMessage(c, http.StatusInternalServerError, "rate_limit_check_failed")
 				return
@@ -134,21 +151,21 @@ func redisRateLimitHandler(subject string, duration int64, totalMaxCount, succes
 
 // 内存限流处理器
 func memoryRateLimitHandler(subject string, duration int64, totalMaxCount, successMaxCount int) gin.HandlerFunc {
-	inMemoryRateLimiter.Init(time.Duration(setting.ModelRequestRateLimitDurationMinutes) * time.Minute)
+	expiration := time.Duration(setting.ModelRequestRateLimitDurationMinutes) * time.Minute
 
 	return func(c *gin.Context) {
 		totalKey := ModelRequestRateLimitCountMark + subject
 		successKey := ModelRequestRateLimitSuccessCountMark + subject
 
 		// 1. 检查总请求数限制（当totalMaxCount为0时跳过）
-		if totalMaxCount > 0 && !inMemoryRateLimiter.Request(totalKey, totalMaxCount, duration) {
+		if totalMaxCount > 0 && !relayRateLimiter.Shard(totalKey, expiration).Request(totalKey, totalMaxCount, duration) {
 			abortWithOpenAiMessage(c, http.StatusTooManyRequests, i18n.T(c, i18n.MsgRateLimitTotalReached, map[string]any{"Minutes": setting.ModelRequestRateLimitDurationMinutes, "Max": totalMaxCount}))
 			return
 		}
 
 		var reservation *common.RateLimitReservation
 		if successMaxCount > 0 {
-			reservation = inMemoryRateLimiter.Reserve(successKey, successMaxCount, duration)
+			reservation = relayRateLimiter.Shard(successKey, expiration).Reserve(successKey, successMaxCount, duration)
 			if reservation == nil {
 				abortWithOpenAiMessage(c, http.StatusTooManyRequests, i18n.T(c, i18n.MsgRateLimitReached, map[string]any{"Minutes": setting.ModelRequestRateLimitDurationMinutes, "Max": successMaxCount}))
 				return
@@ -200,7 +217,7 @@ func ModelRequestRateLimit() func(c *gin.Context) {
 		}
 
 		// 根据存储类型选择并执行限流处理器
-		if common.RedisEnabled {
+		if !common.RedisRequestDegraded(c.Request.Context()) {
 			redisRateLimitHandler(subject, duration, totalMaxCount, successMaxCount)(c)
 		} else {
 			memoryRateLimitHandler(subject, duration, totalMaxCount, successMaxCount)(c)

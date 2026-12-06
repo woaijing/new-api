@@ -3,8 +3,10 @@ package model
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/go-redis/redis/v8"
 	"gorm.io/gorm"
 )
 
@@ -16,7 +18,44 @@ const (
 	cacheQuotaMiss
 )
 
-const userQuotaReserveScript = `
+var relayBalanceAdmission = newRelayDBAdmission(
+	common.GetEnvOrDefault("REDIS_BALANCE_DB_RATE", 100),
+	common.GetEnvOrDefault("REDIS_BALANCE_DB_BURST", 16),
+	common.GetEnvOrDefault("REDIS_BALANCE_DB_CONCURRENCY", 16),
+)
+
+type balanceLoadEpochKey struct{}
+
+// Capture the epoch before the database read so a late fill cannot mark old
+// database data as belonging to a newly recovered epoch.
+func withBalanceLoadEpoch(ctx context.Context) context.Context {
+	epoch := ""
+	if common.RedisHealthy() {
+		value, err := common.RDB.Get(ctx, common.RedisBalanceEpochKey).Result()
+		if err == nil {
+			epoch = value
+		} else if errors.Is(err, redis.Nil) {
+			epoch = "0"
+		}
+	}
+	return context.WithValue(ctx, balanceLoadEpochKey{}, epoch)
+}
+
+func balanceLoadEpoch(ctx context.Context) string {
+	epoch, ok := ctx.Value(balanceLoadEpochKey{}).(string)
+	if !ok {
+		return "0"
+	}
+	return epoch
+}
+
+const balanceEpochGuard = `
+if (redis.call('HGET', KEYS[1], 'BalanceEpoch') or '0') ~= (redis.call('GET', KEYS[2]) or '0') then
+  return -1
+end
+`
+
+const userQuotaReserveScript = balanceEpochGuard + `
 if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
   or tonumber(redis.call('HGET', KEYS[1], 'CacheSchema') or '0') ~= tonumber(ARGV[3])
   or redis.call('HEXISTS', KEYS[1], 'Quota') == 0 then
@@ -29,7 +68,7 @@ end
 redis.call('HINCRBY', KEYS[1], 'Quota', -tonumber(ARGV[1]))
 return 1`
 
-const userQuotaDeltaScript = `
+const userQuotaDeltaScript = balanceEpochGuard + `
 if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
   or tonumber(redis.call('HGET', KEYS[1], 'CacheSchema') or '0') ~= tonumber(ARGV[3])
   or redis.call('HEXISTS', KEYS[1], 'Quota') == 0 then
@@ -38,7 +77,7 @@ end
 redis.call('HINCRBY', KEYS[1], 'Quota', ARGV[1])
 return 1`
 
-const tokenQuotaReserveScript = `
+const tokenQuotaReserveScript = balanceEpochGuard + `
 if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
   or redis.call('HEXISTS', KEYS[1], 'RemainQuota') == 0
   or redis.call('HEXISTS', KEYS[1], 'UsedQuota') == 0 then
@@ -53,7 +92,7 @@ redis.call('HINCRBY', KEYS[1], 'UsedQuota', tonumber(ARGV[1]))
 redis.call('HSET', KEYS[1], 'AccessedTime', ARGV[3])
 return 1`
 
-const tokenQuotaDeltaScript = `
+const tokenQuotaDeltaScript = balanceEpochGuard + `
 if tonumber(redis.call('HGET', KEYS[1], 'Id') or '0') ~= tonumber(ARGV[2])
   or redis.call('HEXISTS', KEYS[1], 'RemainQuota') == 0
   or redis.call('HEXISTS', KEYS[1], 'UsedQuota') == 0 then
@@ -80,25 +119,25 @@ func quotaResultFromLua(result int, err error) (cacheQuotaResult, error) {
 
 func cacheTryReserveUserQuota(userID int, amount int64) (cacheQuotaResult, error) {
 	result, err := common.RDB.Eval(context.Background(), userQuotaReserveScript,
-		[]string{getUserCacheKey(userID)}, amount, userID, userCacheSchemaVersion).Int()
+		[]string{getUserCacheKey(userID), common.RedisBalanceEpochKey}, amount, userID, userCacheSchemaVersion).Int()
 	return quotaResultFromLua(result, err)
 }
 
 func cacheApplyUserQuotaDelta(userID int, delta int64) (cacheQuotaResult, error) {
 	result, err := common.RDB.Eval(context.Background(), userQuotaDeltaScript,
-		[]string{getUserCacheKey(userID)}, delta, userID, userCacheSchemaVersion).Int()
+		[]string{getUserCacheKey(userID), common.RedisBalanceEpochKey}, delta, userID, userCacheSchemaVersion).Int()
 	return quotaResultFromLua(result, err)
 }
 
 func cacheTryReserveTokenQuota(id int, key string, amount int64) (cacheQuotaResult, error) {
 	result, err := common.RDB.Eval(context.Background(), tokenQuotaReserveScript,
-		[]string{getTokenCacheKey(key)}, amount, id, common.GetTimestamp()).Int()
+		[]string{getTokenCacheKey(key), common.RedisBalanceEpochKey}, amount, id, common.GetTimestamp()).Int()
 	return quotaResultFromLua(result, err)
 }
 
 func cacheApplyTokenQuotaDelta(id int, key string, delta int64) (cacheQuotaResult, error) {
 	result, err := common.RDB.Eval(context.Background(), tokenQuotaDeltaScript,
-		[]string{getTokenCacheKey(key)}, delta, id, common.GetTimestamp()).Int()
+		[]string{getTokenCacheKey(key), common.RedisBalanceEpochKey}, delta, id, common.GetTimestamp()).Int()
 	return quotaResultFromLua(result, err)
 }
 
@@ -140,16 +179,31 @@ func persistTokenQuotaDelta(id int, delta int) error {
 	return nil
 }
 
+func admitBalanceFallback() (func(), error) {
+	if !relayBalanceAdmission.acquire(time.Now()) {
+		return nil, ErrRelayDatabaseBusy
+	}
+	finish, ok := common.BeginRedisBalanceFallback()
+	if !ok {
+		relayBalanceAdmission.release()
+		return nil, ErrRelayDatabaseBusy
+	}
+	return func() {
+		finish()
+		relayBalanceAdmission.release()
+	}, nil
+}
+
 func reserveUserQuotaDB(id int, quota int) (bool, error) {
 	result := DB.Model(&User{}).
-		Where("id = ? AND quota >= ?", id, quota).
+		Where("id = ? AND quota >= ? AND status = ?", id, quota, common.UserStatusEnabled).
 		Update("quota", gorm.Expr("quota - ?", quota))
 	return result.RowsAffected == 1, result.Error
 }
 
 func reserveTokenQuotaDB(id int, quota int) (bool, error) {
 	result := DB.Model(&Token{}).
-		Where("id = ? AND remain_quota >= ?", id, quota).
+		Where("id = ? AND remain_quota >= ? AND status = ? AND (expired_time = -1 OR expired_time > ?)", id, quota, common.TokenStatusEnabled, common.GetTimestamp()).
 		Updates(map[string]any{
 			"remain_quota":  gorm.Expr("remain_quota - ?", quota),
 			"used_quota":    gorm.Expr("used_quota + ?", quota),
@@ -173,7 +227,7 @@ func TryReserveUserQuota(id int, quota int) (bool, error) {
 	}
 
 	result, err := cacheTryReserveUserQuota(id, int64(quota))
-	if err == nil && result == cacheQuotaMiss {
+	if err == nil && result == cacheQuotaMiss && common.RedisHealthy() {
 		if _, hydrateErr := GetUserCache(id); hydrateErr == nil {
 			result, err = cacheTryReserveUserQuota(id, int64(quota))
 		}
@@ -182,6 +236,11 @@ func TryReserveUserQuota(id int, quota int) (bool, error) {
 		if err != nil {
 			common.SysLog(common.LogText("user quota cache reserve unavailable, falling back to database: %s", err.Error()))
 		}
+		release, admissionErr := admitBalanceFallback()
+		if admissionErr != nil {
+			return false, admissionErr
+		}
+		defer release()
 		return reserveUserQuotaDB(id, quota)
 	}
 	if result == cacheQuotaInsufficient {
@@ -214,7 +273,7 @@ func TryReserveTokenQuota(id int, key string, quota int, unlimited bool) (bool, 
 	}
 
 	result, err := cacheTryReserveTokenQuota(id, key, int64(quota))
-	if err == nil && result == cacheQuotaMiss {
+	if err == nil && result == cacheQuotaMiss && common.RedisHealthy() {
 		if _, hydrateErr := GetTokenByKey(key, true); hydrateErr == nil {
 			result, err = cacheTryReserveTokenQuota(id, key, int64(quota))
 		}
@@ -223,6 +282,11 @@ func TryReserveTokenQuota(id int, key string, quota int, unlimited bool) (bool, 
 		if err != nil {
 			common.SysLog(common.LogText("token quota cache reserve unavailable, falling back to database: %s", err.Error()))
 		}
+		release, admissionErr := admitBalanceFallback()
+		if admissionErr != nil {
+			return false, admissionErr
+		}
+		defer release()
 		return reserveTokenQuotaDB(id, quota)
 	}
 	if result == cacheQuotaInsufficient {

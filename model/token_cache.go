@@ -36,7 +36,7 @@ func getTokenCacheFenceKey(key string) string {
 }
 
 func tokenCacheTTLSeconds() int {
-	ttl := common.RedisKeyCacheSeconds()
+	ttl := min(60, common.RedisKeyCacheSeconds())
 	if ttl <= 0 {
 		return 60
 	}
@@ -54,6 +54,9 @@ const tokenCacheFenceSeconds = 10
 // writes to the database: it raises the fence and drops the cached hash so no
 // reader can act on (or re-publish) the pre-mutation state.
 func invalidateTokenCacheForMutation(key string) error {
+	if key != "" {
+		relayTokens.invalidate(getTokenCacheKey(key))
+	}
 	if !common.RedisEnabled || key == "" {
 		return nil
 	}
@@ -71,6 +74,10 @@ func invalidateTokenCacheForMutation(key string) error {
 // longer integers are replaced from the snapshot.
 // Returns 0 when fenced, 1 after initialization, or 2 for an existing hash.
 func cacheInitToken(token Token) (int, error) {
+	return cacheInitTokenContext(context.Background(), token)
+}
+
+func cacheInitTokenContext(ctx context.Context, token Token) (int, error) {
 	if !common.RedisEnabled {
 		return 0, nil
 	}
@@ -80,10 +87,10 @@ func cacheInitToken(token Token) (int, error) {
 	}
 	cacheKey := getTokenCacheKey(token.Key)
 	var existing Token
-	readErr := common.RedisHGetObj(cacheKey, &existing)
+	readErr := common.RedisHGetObjContext(ctx, cacheKey, &existing)
 	if readErr != nil {
 		// Decoding stops at the first unreadable field, before CacheMAC.
-		existing.CacheMAC, _ = common.RDB.HGet(context.Background(), cacheKey, "CacheMAC").Result()
+		existing.CacheMAC, _ = common.RDB.HGet(ctx, cacheKey, "CacheMAC").Result()
 	}
 	existing.Key = token.Key
 	existingMAC, macErr := existing.cacheMAC()
@@ -98,6 +105,14 @@ if redis.call('EXISTS', KEYS[2]) == 1 then
   return 0
 end
 local exists = redis.call('EXISTS', KEYS[1])
+local epoch = redis.call('GET', KEYS[3]) or '0'
+if epoch ~= ARGV[24] then
+  return 0
+end
+local stale = (redis.call('HGET', KEYS[1], 'BalanceEpoch') or '0') ~= epoch
+if stale then
+  redis.call('HSET', KEYS[1], 'BalanceEpoch', epoch, 'RemainQuota', ARGV[15], 'UsedQuota', ARGV[16])
+end
 if exists == 1 and (ARGV[21] ~= 'true' or (redis.call('HGET', KEYS[1], 'CacheMAC') or '') ~= ARGV[22]) then
   redis.call('EXPIRE', KEYS[1], ARGV[18])
   return 2
@@ -121,8 +136,8 @@ if exists == 1 then
 end
 return 1`
 
-	return common.RDB.Eval(context.Background(), script, []string{
-		cacheKey, getTokenCacheFenceKey(token.Key),
+	return common.RDB.Eval(ctx, script, []string{
+		cacheKey, getTokenCacheFenceKey(token.Key), common.RedisBalanceEpochKey,
 	},
 		token.Id, token.UserId, token.Status, token.Name,
 		token.CreatedTime, token.AccessedTime, token.ExpiredTime,
@@ -131,17 +146,21 @@ return 1`
 		token.AutoGroups, token.RemainQuota, token.UsedQuota,
 		strconv.FormatBool(token.AllowUserQuotaQuery),
 		tokenCacheTTLSeconds(),
-		token.CacheExpiresAt, mac, strconv.FormatBool(repair), existing.CacheMAC, token.RouteStrategy,
+		token.CacheExpiresAt, mac, strconv.FormatBool(repair), existing.CacheMAC, token.RouteStrategy, balanceLoadEpoch(ctx),
 	).Int()
 }
 
 // cacheGetTokenByKey 从缓存读取 token；不完整的哈希（如仅有配额字段）会被拒绝。
 func cacheGetTokenByKey(key string) (*Token, error) {
+	return cacheGetTokenByKeyContext(context.Background(), key)
+}
+
+func cacheGetTokenByKeyContext(ctx context.Context, key string) (*Token, error) {
 	if !common.RedisEnabled {
 		return nil, fmt.Errorf("redis is not enabled")
 	}
 	var token Token
-	if err := common.RedisHGetObj(getTokenCacheKey(key), &token); err != nil {
+	if err := common.RedisHGetBalanceObj(ctx, getTokenCacheKey(key), &token); err != nil {
 		return nil, err
 	}
 	if token.Id <= 0 {

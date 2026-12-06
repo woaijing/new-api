@@ -579,7 +579,8 @@ func TokenAuth() func(c *gin.Context) {
 			parts = strings.Split(key, "-")
 			key = parts[0]
 		}
-		token, err := model.ValidateUserToken(key)
+		c.Request = c.Request.WithContext(common.WithRedisBudget(c.Request.Context()))
+		token, err := model.ValidateRelayToken(c.Request.Context(), key)
 		if token != nil {
 			id := c.GetInt("id")
 			if id == 0 {
@@ -587,6 +588,11 @@ func TokenAuth() func(c *gin.Context) {
 			}
 		}
 		if err != nil {
+			if errors.Is(err, model.ErrRelayDatabaseBusy) {
+				c.Header("Retry-After", "1")
+				abortWithOpenAiMessage(c, http.StatusServiceUnavailable, common.TranslateMessage(c, i18n.MsgDatabaseError))
+				return
+			}
 			if errors.Is(err, model.ErrDatabase) {
 				common.SysLog(common.LogText("TokenAuth ValidateUserToken database error: %s", err.Error()))
 				abortWithOpenAiMessage(c, http.StatusInternalServerError,
@@ -614,7 +620,12 @@ func TokenAuth() func(c *gin.Context) {
 			logger.LogDebug(c, "Client IP %s passed the token IP restrictions check", clientIp)
 		}
 
-		userCache, err := model.GetUserCache(token.UserId)
+		userCache, err := model.GetRelayUserCache(c.Request.Context(), token.UserId)
+		if errors.Is(err, model.ErrRelayDatabaseBusy) {
+			c.Header("Retry-After", "1")
+			abortWithOpenAiMessage(c, http.StatusServiceUnavailable, common.TranslateMessage(c, i18n.MsgDatabaseError))
+			return
+		}
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			// A self-deleted account keeps its API keys; they must read as invalid.
 			abortWithOpenAiMessage(c, http.StatusUnauthorized, common.TranslateMessage(c, i18n.MsgTokenInvalid))

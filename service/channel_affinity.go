@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"hash/fnv"
 	"maps"
 	"strconv"
@@ -17,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 	"github.com/samber/hot"
 )
 
@@ -96,7 +98,7 @@ func getChannelAffinityCache() *cachex.HybridCache[int] {
 			Namespace: cachex.Namespace(channelAffinityCacheNamespace),
 			Redis:     common.RDB,
 			RedisEnabled: func() bool {
-				return common.RedisEnabled && common.RDB != nil
+				return common.RedisHealthy()
 			},
 			RedisCodec: cachex.IntCodec{},
 			Memory: func() *hot.HotCache[string, int] {
@@ -616,8 +618,21 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 		if state.SessionMode == "off" {
 			return 0, false
 		}
-		cache := getChannelAffinityCache()
-		channelID, found, err := cache.Get(cacheKeySuffix)
+		if common.RedisEnabled && common.RedisRequestDegraded(c.Request.Context()) {
+			return 0, false
+		}
+		var channelID int
+		var found bool
+		var err error
+		if common.RedisHealthy() {
+			channelID, err = common.RDB.Get(c.Request.Context(), cacheKeyFull).Int()
+			found = err == nil
+			if errors.Is(err, redis.Nil) {
+				err = nil
+			}
+		} else {
+			channelID, found, err = getChannelAffinityCache().Get(cacheKeySuffix)
+		}
 		if err != nil {
 			common.SysError(common.LogText("channel affinity cache get failed: key=%s, err=%v", cacheKeyFull, err))
 			return 0, false
@@ -752,8 +767,17 @@ func RecordChannelAffinity(c *gin.Context, channelID int) {
 	if ttlSeconds <= 0 {
 		ttlSeconds = 3600
 	}
-	cache := getChannelAffinityCache()
-	if err := cache.SetWithTTL(cacheKey, channelID, time.Duration(ttlSeconds)*time.Second); err != nil {
+	if c != nil && common.RedisEnabled && common.RedisRequestDegraded(c.Request.Context()) {
+		return
+	}
+	ttl := time.Duration(ttlSeconds) * time.Second
+	var err error
+	if c != nil && common.RedisHealthy() {
+		err = common.RDB.Set(c.Request.Context(), cacheKey, channelID, ttl).Err()
+	} else {
+		err = getChannelAffinityCache().SetWithTTL(cacheKey, channelID, ttl)
+	}
+	if err != nil {
 		common.SysError(common.LogText("channel affinity cache set failed: key=%s, err=%v", cacheKey, err))
 	}
 }
@@ -799,6 +823,9 @@ func ObserveChannelAffinityUsageCacheByRelayFormat(c *gin.Context, usage *dto.Us
 }
 
 func ObserveChannelAffinityUsageCacheFromContext(c *gin.Context, usage *dto.Usage, cachedTokenRateMode string) {
+	if c != nil && common.RedisEnabled && common.RedisRequestDegraded(c.Request.Context()) {
+		return
+	}
 	statsCtx, ok := GetChannelAffinityStatsContext(c)
 	if !ok {
 		return
@@ -1000,7 +1027,7 @@ func getChannelAffinityUsageCacheStatsCache() *cachex.HybridCache[ChannelAffinit
 			Namespace: cachex.Namespace(channelAffinityUsageCacheStatsNamespace),
 			Redis:     common.RDB,
 			RedisEnabled: func() bool {
-				return common.RedisEnabled && common.RDB != nil
+				return common.RedisHealthy()
 			},
 			RedisCodec: cachex.JSONCodec[ChannelAffinityUsageCacheCounters]{},
 			Memory: func() *hot.HotCache[string, ChannelAffinityUsageCacheCounters] {
