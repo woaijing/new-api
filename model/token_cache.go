@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
@@ -104,6 +105,9 @@ func cacheInitTokenContext(ctx context.Context, token Token) (int, error) {
 if redis.call('EXISTS', KEYS[2]) == 1 then
   return 0
 end
+if redis.call('EXISTS', KEYS[4]) == 1 then
+  return 0
+end
 local exists = redis.call('EXISTS', KEYS[1])
 local epoch = redis.call('GET', KEYS[3]) or '0'
 if epoch ~= ARGV[24] then
@@ -137,7 +141,7 @@ end
 return 1`
 
 	return common.RDB.Eval(ctx, script, []string{
-		cacheKey, getTokenCacheFenceKey(token.Key), common.RedisBalanceEpochKey,
+		cacheKey, getTokenCacheFenceKey(token.Key), common.RedisBalanceEpochKey, balancePendingKey(cacheKey),
 	},
 		token.Id, token.UserId, token.Status, token.Name,
 		token.CreatedTime, token.AccessedTime, token.ExpiredTime,
@@ -160,7 +164,11 @@ func cacheGetTokenByKeyContext(ctx context.Context, key string) (*Token, error) 
 		return nil, fmt.Errorf("redis is not enabled")
 	}
 	var token Token
-	if err := common.RedisHGetBalanceObj(ctx, getTokenCacheKey(key), &token); err != nil {
+	cacheKey := getTokenCacheKey(key)
+	if err := common.RedisHGetBalanceObj(ctx, cacheKey, &token); err != nil {
+		if pending := checkPendingBalance(ctx, cacheKey, false); errors.Is(pending, errBalanceWritePending) {
+			return nil, errors.Join(ErrUserAuthCachePending, pending)
+		}
 		return nil, err
 	}
 	if token.Id <= 0 {

@@ -1,0 +1,96 @@
+# Copyright (C) 2025 QuantumNous
+# SPDX-License-Identifier: AGPL-3.0-or-later
+x-gateway: &gateway
+  image: new-api:t16-local
+  build:
+    context: ..
+    args:
+      BUILD_COMMIT: ${BUILD_COMMIT:?set the full release commit}
+  restart: unless-stopped
+  stop_grace_period: 130s
+  healthcheck:
+    test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/status"]
+    interval: 5s
+    timeout: 3s
+    retries: 12
+
+x-gateway-env: &gateway-env
+  SESSION_SECRET: ${SESSION_SECRET:?generate SESSION_SECRET}
+  CRYPTO_SECRET: ${CRYPTO_SECRET:?generate CRYPTO_SECRET}
+  SOURCE_CODE_URL: ${SOURCE_CODE_URL:?set the public corresponding source URL}
+  SQL_DSN: postgres://gateway:${POSTGRES_PASSWORD:?generate POSTGRES_PASSWORD}@postgres:5432/gateway?sslmode=disable
+  REDIS_CONN_STRING: redis://:${REDIS_PASSWORD:?generate REDIS_PASSWORD}@redis:6379/0
+  SQL_MAX_OPEN_CONNS: "24"
+  SQL_MAX_IDLE_CONNS: "8"
+  LOG_WRITER_SPOOL_DIR: /data/logs/relay-spool
+
+services:
+  gateway-a:
+    <<: *gateway
+    environment:
+      <<: *gateway-env
+      NODE_TYPE: master
+    volumes: ["gateway-a:/data"]
+    ports: ["127.0.0.1:13001:3000"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+  gateway-b:
+    <<: *gateway
+    environment:
+      <<: *gateway-env
+      NODE_TYPE: slave
+    volumes: ["gateway-b:/data"]
+    ports: ["127.0.0.1:13002:3000"]
+    depends_on:
+      gateway-a: {condition: service_healthy}
+  gateway-c:
+    <<: *gateway
+    environment:
+      <<: *gateway-env
+      NODE_TYPE: slave
+    volumes: ["gateway-c:/data"]
+    ports: ["127.0.0.1:13003:3000"]
+    depends_on:
+      gateway-a: {condition: service_healthy}
+  nginx:
+    image: nginx:1.28-alpine
+    restart: unless-stopped
+    ports: ["127.0.0.1:8080:80"]
+    volumes: ["./nginx.conf:/etc/nginx/nginx.conf:ro"]
+    depends_on:
+      gateway-a: {condition: service_healthy}
+      gateway-b: {condition: service_healthy}
+      gateway-c: {condition: service_healthy}
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: gateway
+      POSTGRES_DB: gateway
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?generate POSTGRES_PASSWORD}
+    volumes: ["postgres:/var/lib/postgresql"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gateway -d gateway"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?generate REDIS_PASSWORD}"]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?generate REDIS_PASSWORD}
+    volumes: ["redis:/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -qx PONG"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+
+volumes:
+  gateway-a:
+  gateway-b:
+  gateway-c:
+  postgres:
+  redis:

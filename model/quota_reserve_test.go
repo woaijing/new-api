@@ -669,3 +669,150 @@ func TestRelayDatabaseAdmissionBounds(t *testing.T) {
 	require.True(t, admission.acquire(now.Add(100*time.Millisecond)))
 	admission.release()
 }
+
+func TestPendingBalanceDebitBlocksExpiredCacheReload(t *testing.T) {
+	truncateTables(t)
+	resetBatchUpdateTestState(t)
+	server := useUserCacheMiniRedis(t)
+	oldDir := *common.LogDir
+	*common.LogDir = t.TempDir()
+	t.Cleanup(func() { *common.LogDir = oldDir })
+
+	user := createReserveTestUser(t, 100)
+	token := createReserveTestToken(t, 100)
+	_, err := GetUserCache(user.Id)
+	require.NoError(t, err)
+	_, err = GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register("test:pending-debit", func(tx *gorm.DB) {
+		tx.AddError(driver.ErrBadConn)
+	}))
+	t.Cleanup(func() { _ = DB.Callback().Update().Remove("test:pending-debit") })
+	reserved, err := TryReserveTokenQuota(token.Id, token.Key, 10, true)
+	require.Error(t, err)
+	assert.False(t, reserved)
+	staleLoad := withBalanceLoadEpoch(context.Background())
+	require.NoError(t, DecreaseUserQuota(user.Id, 30, false))
+	require.NoError(t, DecreaseTokenQuota(token.Id, token.Key, 30))
+	require.NoError(t, DB.Callback().Update().Remove("test:pending-debit"))
+	assert.Equal(t, 100, getUserQuotaFromDB(t, user.Id))
+	assert.Equal(t, 100, getTokenFromDB(t, token.Id).RemainQuota)
+
+	server.FastForward(61 * time.Second)
+	// A loader that read the old token before the debit can reach Redis
+	// after the balance hash expires, while the debit is still pending.
+	_, err = cacheInitTokenContext(staleLoad, token)
+	require.NoError(t, err)
+	require.False(t, server.Exists(getTokenCacheKey(token.Key)))
+	_, err = GetUserCache(user.Id)
+	require.ErrorIs(t, err, errBalanceWritePending)
+	_, err = GetTokenByKey(token.Key, false)
+	require.ErrorIs(t, err, errBalanceWritePending)
+	_, err = getRelayToken(context.Background(), token.Key)
+	require.ErrorIs(t, err, errBalanceWritePending)
+	_, err = GetRelayUserCache(context.Background(), user.Id)
+	require.ErrorIs(t, err, errBalanceWritePending)
+	_, err = TryReserveUserQuota(user.Id, 80)
+	require.ErrorIs(t, err, errBalanceWritePending)
+	_, err = TryReserveTokenQuota(token.Id, token.Key, 80, false)
+	require.ErrorIs(t, err, errBalanceWritePending)
+
+	require.NoError(t, InitBatchUpdater())
+	require.NoError(t, ShutdownBatchUpdater())
+	// Once the pending marker is gone, only the changed epoch can stop
+	// the same loader from publishing its pre-debit balance.
+	_, err = cacheInitTokenContext(staleLoad, token)
+	require.NoError(t, err)
+	wallet, err := GetUserCache(user.Id)
+	require.NoError(t, err)
+	assert.Equal(t, 70, wallet.Quota)
+	reloaded, err := GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+	assert.Equal(t, 70, reloaded.RemainQuota)
+	assert.Equal(t, 30, reloaded.UsedQuota)
+}
+
+func TestSubscriptionPostConsumeSaturatesOnOverflow(t *testing.T) {
+	truncateTables(t)
+	sub := UserSubscription{AmountUsed: math.MaxInt64 - 1, AmountTotal: math.MaxInt64}
+	require.NoError(t, DB.Create(&sub).Error)
+	require.NoError(t, PostConsumeUserSubscriptionDelta(sub.Id, 2))
+	require.NoError(t, DB.First(&sub, sub.Id).Error)
+	assert.EqualValues(t, math.MaxInt64, sub.AmountUsed)
+}
+
+func TestPendingBalanceDebitFailsWhenSpoolIsUnavailable(t *testing.T) {
+	truncateTables(t)
+	resetBatchUpdateTestState(t)
+	useUserCacheMiniRedis(t)
+	spool := filepath.Join(t.TempDir(), "missing")
+	oldDir := *common.LogDir
+	*common.LogDir = spool
+	t.Cleanup(func() { *common.LogDir = oldDir })
+
+	user := createReserveTestUser(t, 100)
+	_, err := GetUserCache(user.Id)
+	require.NoError(t, err)
+	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register("test:failed-spool", func(tx *gorm.DB) {
+		tx.AddError(driver.ErrBadConn)
+	}))
+	t.Cleanup(func() { _ = DB.Callback().Update().Remove("test:failed-spool") })
+
+	err = DecreaseUserQuota(user.Id, 30, false)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	assert.ErrorIs(t, err, driver.ErrBadConn)
+	assert.Equal(t, 100, getUserQuotaFromDB(t, user.Id))
+}
+
+func TestPendingBalanceDebitRetryAfterCleanupFailure(t *testing.T) {
+	for _, scenario := range []struct {
+		name             string
+		failInitialWrite bool
+	}{
+		{name: "database already committed"},
+		{name: "commit during replay", failInitialWrite: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			truncateTables(t)
+			resetBatchUpdateTestState(t)
+			useUserCacheMiniRedis(t)
+			hook := &relayFaultHook{}
+			common.RDB.AddHook(hook)
+			dir := t.TempDir()
+			oldDir := *common.LogDir
+			*common.LogDir = dir
+			t.Cleanup(func() { *common.LogDir = oldDir })
+
+			user := createReserveTestUser(t, 100)
+			_, err := GetUserCache(user.Id)
+			require.NoError(t, err)
+			require.NoError(t, DB.Callback().Update().Before("gorm:update").Register("test:failed-cleanup", func(tx *gorm.DB) {
+				if scenario.failInitialWrite {
+					tx.AddError(driver.ErrBadConn)
+				} else {
+					hook.down.Store(true)
+				}
+			}))
+			t.Cleanup(func() { _ = DB.Callback().Update().Remove("test:failed-cleanup") })
+			require.NoError(t, DecreaseUserQuota(user.Id, 30, false))
+			require.NoError(t, DB.Callback().Update().Remove("test:failed-cleanup"))
+
+			wantBeforeReplay := 70
+			if scenario.failInitialWrite {
+				wantBeforeReplay = 100
+			}
+			require.Equal(t, wantBeforeReplay, getUserQuotaFromDB(t, user.Id))
+			hook.down.Store(true)
+			ctx := context.Background()
+			require.ErrorIs(t, replayQuotaBatches(DB.WithContext(ctx), dir), common.ErrRedisUnavailable)
+			require.Equal(t, 70, getUserQuotaFromDB(t, user.Id))
+
+			hook.down.Store(false)
+			require.NoError(t, replayQuotaBatches(DB.WithContext(ctx), dir))
+			assert.Equal(t, 70, getUserQuotaFromDB(t, user.Id))
+			wallet, err := GetUserCache(user.Id)
+			require.NoError(t, err)
+			assert.Equal(t, 70, wallet.Quota)
+		})
+	}
+}
