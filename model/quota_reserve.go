@@ -108,6 +108,12 @@ redis.call('HSET', KEYS[1], 'AccessedTime', ARGV[3])
 
 var errBalanceWritePending = errors.New("balance writeback pending")
 
+// Leave a full day for replay and transient outages, with extra time when
+// the replay interval is explicitly configured above the default.
+func balancePendingTTLSeconds() int {
+	return 86400 + max(1, common.BatchUpdateInterval)
+}
+
 func balancePendingKey(cacheKey string) string {
 	return "quota:pending:" + cacheKey
 }
@@ -129,6 +135,11 @@ func checkPendingBalance(ctx context.Context, cacheKey string, allowCurrentCache
 if ARGV[2] ~= '' and (redis.call('GET', KEYS[3]) or '0') ~= ARGV[2] then return 1 end
 local generation = redis.call('HGET', KEYS[2], 'generation')
 if not generation then return 0 end
+-- Adopt markers created by versions that did not set a TTL.
+if redis.call('TTL', KEYS[2]) == -1 then
+  redis.call('EXPIRE', KEYS[2], ARGV[3])
+  redis.call('EXPIRE', KEYS[4], ARGV[3])
+end
 if ARGV[1] == '1' and redis.call('HGET', KEYS[1], 'BalancePending') == generation then
   return 0
 end
@@ -138,8 +149,10 @@ return 1`
 		allow = 1
 	}
 	epoch, _ := ctx.Value(balanceLoadEpochKey{}).(string)
+	pendingKey := balancePendingKey(cacheKey)
 	pending, err := common.RDB.Eval(ctx, script,
-		[]string{cacheKey, balancePendingKey(cacheKey), common.RedisBalanceEpochKey}, allow, epoch).Int()
+		[]string{cacheKey, pendingKey, common.RedisBalanceEpochKey, pendingKey + ":replayed"},
+		allow, epoch, balancePendingTTLSeconds()).Int()
 	if err == nil && pending == 1 {
 		return errBalanceWritePending
 	}
@@ -165,6 +178,10 @@ if not generation then
   redis.call('HSET', KEYS[3], 'generation', generation)
 end
 redis.call('HSET', KEYS[3], ARGV[4], '1')
+if redis.call('TTL', KEYS[3]) == -1 then
+  redis.call('EXPIRE', KEYS[3], ARGV[5])
+  redis.call('EXPIRE', KEYS[4], ARGV[5])
+end
 if not usable then return -1 end
 `
 		script, arg := userQuotaDelta, int64(userCacheSchemaVersion)
@@ -173,9 +190,10 @@ if not usable then return -1 end
 		}
 		script = mark + script +
 			"redis.call('HSET', KEYS[1], 'BalancePending', generation)\nreturn 1"
+		pendingKey := balancePendingKey(cacheKey)
 		if err := common.RDB.Eval(context.Background(), script, []string{
-			cacheKey, common.RedisBalanceEpochKey, balancePendingKey(cacheKey),
-		}, -quota, id, arg, w.Receipt).Err(); err != nil {
+			cacheKey, common.RedisBalanceEpochKey, pendingKey, pendingKey + ":replayed",
+		}, -quota, id, arg, w.Receipt, balancePendingTTLSeconds()).Err(); err != nil {
 			common.SysError(common.LogText("failed to stage balance cache debit: %v", err))
 		}
 	}
@@ -215,8 +233,19 @@ func (w batchWork) releaseBalancePending(ctx context.Context, replayed bool) err
 		return errBalanceWritePending
 	}
 	const script = `
-if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 0 then return 0 end
-if ARGV[2] == '1' then redis.call('SET', KEYS[3], '1') end
+if redis.call('HEXISTS', KEYS[1], ARGV[1]) == 0 then
+  -- An expired marker may already have allowed a pre-replay balance to reload.
+  if ARGV[2] == '1' then redis.call('INCR', KEYS[2]) end
+  return 0
+end
+if ARGV[2] == '1' then
+  local ttl = redis.call('PTTL', KEYS[1])
+  if ttl >= 0 then
+    redis.call('SET', KEYS[3], '1', 'PX', math.max(1, ttl))
+  else
+    redis.call('SET', KEYS[3], '1')
+  end
+end
 if redis.call('HLEN', KEYS[1]) == 2 then
   if redis.call('EXISTS', KEYS[3]) == 1 then
     redis.call('INCR', KEYS[2])

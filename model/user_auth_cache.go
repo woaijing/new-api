@@ -68,6 +68,9 @@ func writeUserCacheContext(ctx context.Context, user *UserBase, includeQuota boo
 		return err
 	}
 	const script = `
+if ARGV[10] == '1' and redis.call('EXISTS', KEYS[5]) == 1 then
+  return 3
+end
 local epoch = redis.call('GET', KEYS[4]) or '0'
 if ARGV[10] == '1' and epoch ~= ARGV[15] then
   return 2
@@ -100,7 +103,8 @@ end
 redis.call('EXPIRE', KEYS[1], ARGV[12])
 return 1`
 	result, err := common.RDB.Eval(ctx, script,
-		[]string{getUserCacheKey(user.Id), getUserAuthFenceKey(user.Id), getUserAuthVersionKey(user.Id), common.RedisBalanceEpochKey},
+		[]string{getUserCacheKey(user.Id), getUserAuthFenceKey(user.Id), getUserAuthVersionKey(user.Id),
+			common.RedisBalanceEpochKey, balancePendingKey(getUserCacheKey(user.Id))},
 		user.AuthVersion, user.Id, user.Group, user.Email, user.Status, user.Role,
 		user.Username, user.Setting, user.CacheSchema, includeQuotaArg, user.Quota, ttl,
 		user.CacheExpiresAt, mac, balanceLoadEpoch(ctx),
@@ -110,6 +114,9 @@ return 1`
 	}
 	if result == 0 {
 		return ErrUserAuthCachePending
+	}
+	if result == 3 {
+		return errors.Join(ErrUserAuthCachePending, errBalanceWritePending)
 	}
 	return nil
 }
