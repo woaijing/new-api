@@ -618,13 +618,13 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 		if state.SessionMode == "off" {
 			return 0, false
 		}
-		if common.RedisEnabled && common.RedisRequestDegraded(c.Request.Context()) {
-			return 0, false
-		}
 		var channelID int
 		var found bool
 		var err error
-		if common.RedisHealthy() {
+		if common.RedisEnabled && common.RDB != nil {
+			if common.RedisRequestDegraded(c.Request.Context()) {
+				return 0, false
+			}
 			channelID, err = common.RDB.Get(c.Request.Context(), cacheKeyFull).Int()
 			found = err == nil
 			if errors.Is(err, redis.Nil) {
@@ -672,8 +672,21 @@ func ClearCurrentChannelAffinityCache(c *gin.Context) bool {
 		return false
 	}
 
-	cache := getChannelAffinityCache()
-	deleted, err := cache.DeleteMany([]string{cacheKey})
+	if common.RedisEnabled && common.RDB != nil {
+		ctx := c.Request.Context()
+		if common.RedisRequestDegraded(ctx) {
+			return false
+		}
+		deleted, err := common.RDB.Unlink(ctx, cacheKey).Result()
+		if err != nil {
+			common.SysError(common.LogText("channel affinity cache delete current failed: err=%v", err))
+			return false
+		}
+		c.Set(ginKeyChannelAffinitySkipRetry, false)
+		return deleted > 0
+	}
+
+	deleted, err := getChannelAffinityCache().DeleteMany([]string{cacheKey})
 	if err != nil {
 		common.SysError(common.LogText("channel affinity cache delete current failed: err=%v", err))
 		return false
@@ -767,12 +780,12 @@ func RecordChannelAffinity(c *gin.Context, channelID int) {
 	if ttlSeconds <= 0 {
 		ttlSeconds = 3600
 	}
-	if c != nil && common.RedisEnabled && common.RedisRequestDegraded(c.Request.Context()) {
-		return
-	}
 	ttl := time.Duration(ttlSeconds) * time.Second
 	var err error
-	if c != nil && common.RedisHealthy() {
+	if common.RedisEnabled && common.RDB != nil {
+		if common.RedisRequestDegraded(c.Request.Context()) {
+			return
+		}
 		err = common.RDB.Set(c.Request.Context(), cacheKey, channelID, ttl).Err()
 	} else {
 		err = getChannelAffinityCache().SetWithTTL(cacheKey, channelID, ttl)
@@ -823,7 +836,7 @@ func ObserveChannelAffinityUsageCacheByRelayFormat(c *gin.Context, usage *dto.Us
 }
 
 func ObserveChannelAffinityUsageCacheFromContext(c *gin.Context, usage *dto.Usage, cachedTokenRateMode string) {
-	if c != nil && common.RedisEnabled && common.RedisRequestDegraded(c.Request.Context()) {
+	if c != nil && common.RedisEnabled && common.RDB != nil && common.RedisRequestDegraded(c.Request.Context()) {
 		return
 	}
 	statsCtx, ok := GetChannelAffinityStatsContext(c)

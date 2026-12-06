@@ -101,6 +101,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	defer func() {
 		if newAPIError != nil {
+			if errors.Is(newAPIError, model.ErrRelayDatabaseBusy) {
+				c.Header("Retry-After", "1")
+				newAPIError.SetMessage(i18n.T(c, i18n.MsgRelayDatabaseBusy))
+			}
 			service.RecordRequestPolicyTermination(c, newAPIError)
 			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
 			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
@@ -705,6 +709,9 @@ func executeTaskSubmissionWith(
 			break
 		}
 
+		if errors.Is(taskErr.Error, model.ErrRelayDatabaseBusy) {
+			taskErr.LocalError = true
+		}
 		taskAPIError := taskSubmissionAPIError(taskErr)
 		relayInfo.LastError = taskAPIError
 		decision := decideTaskRetry(c, taskErr, common.RetryTimes-retryParam.GetRetry())
@@ -938,6 +945,10 @@ func respondTaskSubmissionError(c *gin.Context, taskErr *taskdto.TaskError) {
 	if c.Writer.Written() {
 		return
 	}
+	if errors.Is(taskErr.Error, model.ErrRelayDatabaseBusy) {
+		c.Header("Retry-After", "1")
+		taskErr.Message = i18n.T(c, i18n.MsgRelayDatabaseBusy)
+	}
 	if middleware.RespondTaskPluginError(c, taskErr) {
 		return
 	}
@@ -970,6 +981,8 @@ func decideTaskRetry(c *gin.Context, taskErr *taskdto.TaskError, retryTimes int)
 	switch {
 	case taskErr == nil:
 		stop.Reason = "request_completed"
+	case errors.Is(taskErr.Error, model.ErrRelayDatabaseBusy):
+		stop.Reason = "relay_database_busy"
 	case taskErr.NoRetry:
 		stop.Reason = "task_accepted"
 	case requestplugin.Stopped(taskErr):

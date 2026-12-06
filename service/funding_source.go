@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -34,6 +35,7 @@ var ErrInsufficientWalletQuota = errors.New("wallet quota insufficient")
 
 type WalletFunding struct {
 	userId   int
+	redisCtx context.Context
 	consumed int // 实际预扣的用户额度
 }
 
@@ -43,7 +45,11 @@ func (w *WalletFunding) PreConsume(amount int) error {
 	if amount <= 0 {
 		return nil
 	}
-	reserved, err := model.TryReserveUserQuota(w.userId, amount)
+	ctx := w.redisCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reserved, err := model.TryReserveUserQuotaContext(ctx, w.userId, amount)
 	if err != nil {
 		return err
 	}
