@@ -1,5 +1,6 @@
 WEB_DIR = ./web
 API_DIR = .
+BUILD_COMMIT ?= $(shell git rev-parse HEAD 2>/dev/null)
 DEV_WEB_PORT ?= 5173
 DEV_COMPOSE_FILE = docker-compose.dev.yml
 DEV_POSTGRES_SERVICE = postgres
@@ -8,7 +9,7 @@ DEV_POSTGRES_DB = new-api
 DEV_POSTGRES_USER = root
 DEV_SQLITE_PATH ?= one-api.db
 
-.PHONY: all build-web build-all-web start-api dev dev-api dev-api-rebuild dev-web reset-setup test
+.PHONY: all build-web build-all-web start-api docker-build dev dev-api dev-api-rebuild dev-web reset-setup test
 
 all: build-all-web start-api
 
@@ -21,7 +22,10 @@ build-all-web: build-web
 
 start-api:
 	@echo "Starting api dev server..."
-	@cd $(API_DIR) && go run main.go &
+	@cd $(API_DIR) && go run -ldflags "-X 'github.com/QuantumNous/new-api/common.Commit=$(BUILD_COMMIT)'" main.go &
+
+docker-build:
+	@docker build --build-arg BUILD_COMMIT="$(BUILD_COMMIT)" -t new-api:local .
 
 dev-api:
 	@echo "Starting api services (docker)..."
@@ -29,7 +33,8 @@ dev-api:
 
 dev-api-rebuild:
 	@echo "Rebuilding and starting api service (docker)..."
-	@docker compose -f $(DEV_COMPOSE_FILE) up -d --build $(DEV_API_SERVICE)
+	@docker compose -f $(DEV_COMPOSE_FILE) build --build-arg BUILD_COMMIT="$(BUILD_COMMIT)" $(DEV_API_SERVICE)
+	@docker compose -f $(DEV_COMPOSE_FILE) up -d $(DEV_API_SERVICE)
 
 dev-web:
 	@echo "Starting web frontend dev server..."
