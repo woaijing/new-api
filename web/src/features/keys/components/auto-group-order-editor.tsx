@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { ArrowRight01Icon } from '@hugeicons/core-free-icons'
+import { ArrowRight01Icon, Cancel01Icon } from '@hugeicons/core-free-icons'
 import { HugeiconsIcon } from '@hugeicons/react'
 import { Reorder } from 'motion/react'
 import { useMemo, type ComponentProps } from 'react'
@@ -41,6 +41,7 @@ import { GroupRatioBadge } from './auto-group-visuals'
 type AutoGroupOrderEditorProps = Omit<ComponentProps<'div'>, 'onChange'> & {
   value: string[]
   mode: 'inherit' | 'custom'
+  manualOrder?: boolean
   options: ApiKeyGroupOption[]
   globalOptions: ApiKeyGroupOption[]
   maxCount: number
@@ -54,7 +55,10 @@ export function AutoGroupOrderEditor(props: AutoGroupOrderEditorProps) {
   const maxCount =
     Number.isInteger(props.maxCount) && props.maxCount > 0 ? props.maxCount : 5
   const isInheriting = props.mode === 'inherit'
+  const manualOrder = props.manualOrder !== false
+  const label = manualOrder ? t('Auto group order') : t('Allowed suppliers')
   const atLimit = props.value.length >= maxCount
+  const addLabel = manualOrder ? t('Add Auto group') : t('Add supplier')
   const candidates = useMemo(
     () =>
       props.options.filter(
@@ -94,21 +98,25 @@ export function AutoGroupOrderEditor(props: AutoGroupOrderEditorProps) {
       data-form-root={props['data-form-root']}
       role='group'
       tabIndex={-1}
-      aria-label={props['aria-label'] || t('Auto group order')}
+      aria-label={props['aria-label'] || label}
       aria-describedby={props['aria-describedby']}
       aria-invalid={props['aria-invalid']}
       className={cn('flex flex-col gap-3', props.className)}
     >
       <div className='flex items-center justify-between gap-3'>
         <p className='text-muted-foreground text-xs' aria-live='polite'>
-          {isInheriting
-            ? t('Using the complete global Auto order ({{count}} groups)', {
-                count: props.globalOptions.length,
-              })
-            : t('{{count}} / {{max}} groups selected', {
-                count: props.value.length,
-                max: maxCount,
-              })}
+          {isInheriting &&
+            t(
+              manualOrder
+                ? 'Using the complete global Auto order ({{count}} groups)'
+                : 'Using global Auto suppliers ({{count}})',
+              { count: props.globalOptions.length }
+            )}
+          {!isInheriting &&
+            t('{{count}} / {{max}} groups selected', {
+              count: props.value.length,
+              max: maxCount,
+            })}
         </p>
         <Button
           type='button'
@@ -130,7 +138,7 @@ export function AutoGroupOrderEditor(props: AutoGroupOrderEditorProps) {
         placeholder={
           atLimit
             ? t('Maximum {{max}} groups selected', { max: maxCount })
-            : t('Add Auto group')
+            : addLabel
         }
         disabled={atLimit || candidates.length === 0}
       />
@@ -138,15 +146,19 @@ export function AutoGroupOrderEditor(props: AutoGroupOrderEditorProps) {
       {isInheriting && props.globalOptions.length === 0 && (
         <Empty className='min-h-28 border'>
           <EmptyHeader>
-            <EmptyTitle>{t('Inherit global Auto order')}</EmptyTitle>
+            <EmptyTitle>{label}</EmptyTitle>
             <EmptyDescription>
-              {t('No available groups in the global Auto order.')}
+              {t(
+                manualOrder
+                  ? 'No available groups in the global Auto order.'
+                  : 'No suppliers in global Auto.'
+              )}
             </EmptyDescription>
           </EmptyHeader>
         </Empty>
       )}
 
-      {isInheriting && props.globalOptions.length > 0 && (
+      {manualOrder && isInheriting && props.globalOptions.length > 0 && (
         <ol
           data-slot='global-auto-order'
           aria-label={t('Inherit global Auto order')}
@@ -199,17 +211,53 @@ export function AutoGroupOrderEditor(props: AutoGroupOrderEditorProps) {
       {!isInheriting && props.value.length === 0 && (
         <Empty className='min-h-24 border'>
           <EmptyHeader>
-            <EmptyTitle>{t('Auto group order')}</EmptyTitle>
+            <EmptyTitle>{label}</EmptyTitle>
             <EmptyDescription>
               {t(
-                'No valid custom Auto groups remain. Add a group or restore global Auto.'
+                manualOrder
+                  ? 'No valid custom Auto groups remain. Add a group or restore global Auto.'
+                  : 'No valid suppliers remain. Add a supplier or restore global Auto.'
               )}
             </EmptyDescription>
           </EmptyHeader>
         </Empty>
       )}
 
-      {!isInheriting && props.value.length > 0 && (
+      {!manualOrder &&
+        (isInheriting
+          ? props.globalOptions.length > 0
+          : props.value.length > 0) && (
+          <ul aria-label={label} className='flex flex-wrap gap-1.5'>
+            {(isInheriting
+              ? props.globalOptions.map((option) => option.value)
+              : props.value
+            ).map((group) => (
+              <li
+                key={group}
+                className='bg-muted/30 flex min-w-0 items-center gap-1.5 rounded-md border px-2 py-1'
+              >
+                <span className='truncate text-xs font-medium'>{group}</span>
+                {!isInheriting && (
+                  <Button
+                    type='button'
+                    variant='ghost'
+                    size='icon-sm'
+                    aria-label={t('Remove {{group}}', { group })}
+                    onClick={() => handleRemove(group)}
+                  >
+                    <HugeiconsIcon
+                      icon={Cancel01Icon}
+                      strokeWidth={2}
+                      aria-hidden='true'
+                    />
+                  </Button>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+
+      {manualOrder && !isInheriting && props.value.length > 0 && (
         <Reorder.Group
           axis='y'
           values={props.value}

@@ -209,3 +209,66 @@ describe('API key user quota query form mapping', () => {
     }
   )
 })
+
+describe('API key routing strategy mapping', () => {
+  test.each(['price', 'speed', 'balanced', 'manual'] as const)(
+    'submits %s when selected on an Auto key',
+    (route_strategy) => {
+      const values = {
+        ...getApiKeyFormDefaultValues(true),
+        name: 'routing',
+        route_strategy,
+      }
+      expect(getApiKeyFormSchema(t).parse(values).route_strategy).toBe(
+        route_strategy
+      )
+      expect(transformFormDataToPayload(values).route_strategy).toBe(
+        route_strategy
+      )
+      const original = route_strategy === 'manual' ? 'price' : ''
+      expect(transformFormDataToPayload(values, original).route_strategy).toBe(
+        route_strategy
+      )
+    }
+  )
+
+  test.each(['', 'manual', 'price', 'speed', 'balanced'] as const)(
+    'preserves an unchanged stored strategy of "%s" by omitting it',
+    (route_strategy) => {
+      const values = transformApiKeyToFormDefaults({
+        ...baseApiKey,
+        route_strategy,
+      })
+      expect(values.route_strategy).toBe(route_strategy || 'manual')
+      expect(
+        transformFormDataToPayload(values, route_strategy)
+      ).not.toHaveProperty('route_strategy')
+    }
+  )
+
+  test('omits the strategy and disables retry for a non-Auto key', () => {
+    const values = getApiKeyFormDefaultValues(false)
+    const payload = transformFormDataToPayload(values)
+
+    expect(payload).not.toHaveProperty('route_strategy')
+    expect(payload.cross_group_retry).toBe(false)
+  })
+
+  test('rejects an unsupported strategy', () => {
+    const result = getApiKeyFormSchema(t).safeParse({
+      ...getApiKeyFormDefaultValues(true),
+      name: 'routing',
+      route_strategy: 'unknown',
+    })
+
+    expect(result.success).toBe(false)
+    if (!result.success) {
+      expect(result.error.issues).toEqual([
+        expect.objectContaining({
+          path: ['route_strategy'],
+          message: 'Invalid parameters',
+        }),
+      ])
+    }
+  })
+})

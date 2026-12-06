@@ -18,8 +18,9 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useQuery } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
 import { ChevronDown, KeyRound, Settings2, WalletCards } from 'lucide-react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useState } from 'react'
 import { useForm, type SubmitErrorHandler } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -51,6 +52,8 @@ import {
   FormMessage,
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import {
   Sheet,
   SheetClose,
@@ -79,7 +82,11 @@ import {
   getApiKey,
   getTokenAutoGroups,
 } from '../api'
-import { ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
+import {
+  ERROR_MESSAGES,
+  ROUTE_STRATEGIES,
+  SUCCESS_MESSAGES,
+} from '../constants'
 import {
   getApiKeyFormSchema,
   type ApiKeyFormValues,
@@ -107,6 +114,7 @@ export function ApiKeysMutateDrawer({
   currentRow,
 }: ApiKeyMutateDrawerProps) {
   const { t } = useTranslation()
+  const strategyLabelId = useId()
   const isUpdate = !!currentRow
   const currentRowId = currentRow?.id
   const { triggerRefresh } = useApiKeys()
@@ -282,7 +290,6 @@ export function ApiKeysMutateDrawer({
       if (currentGroup === 'auto') {
         form.setValue('auto_groups', [])
         form.setValue('auto_groups_mode', 'inherit')
-        form.setValue('cross_group_retry', false)
       }
     }
   }, [groups, form, selectedGroup])
@@ -290,7 +297,10 @@ export function ApiKeysMutateDrawer({
   const onSubmit = async (data: ApiKeyFormValues) => {
     setIsSubmitting(true)
     try {
-      const basePayload = transformFormDataToPayload(data)
+      const basePayload = transformFormDataToPayload(
+        data,
+        isUpdate ? (apiKeyData?.data?.route_strategy ?? '') : undefined
+      )
 
       if (isUpdate && currentRow) {
         const result = await updateApiKey({
@@ -368,6 +378,7 @@ export function ApiKeysMutateDrawer({
     ? t('Enter quota in tokens')
     : t('Enter quota in {{currency}}', { currency: currencyLabel })
   const autoGroupsMode = form.watch('auto_groups_mode')
+  const manualOrder = form.watch('route_strategy') === 'manual'
   const unlimitedQuota = form.watch('unlimited_quota')
 
   return (
@@ -424,18 +435,7 @@ export function ApiKeysMutateDrawer({
                       <ApiKeyGroupCombobox
                         options={groups}
                         value={field.value}
-                        onValueChange={(group) => {
-                          field.onChange(group)
-                          if (group === 'auto') {
-                            form.setValue('cross_group_retry', true, {
-                              shouldDirty: true,
-                            })
-                            return
-                          }
-                          form.setValue('cross_group_retry', false, {
-                            shouldDirty: true,
-                          })
-                        }}
+                        onValueChange={field.onChange}
                         placeholder={t('Select a group')}
                       />
                     </FormControl>
@@ -447,19 +447,79 @@ export function ApiKeysMutateDrawer({
               {selectedGroup === 'auto' && (
                 <FormField
                   control={form.control}
+                  name='route_strategy'
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel id={strategyLabelId}>
+                        {t('Routing strategy')}
+                      </FormLabel>
+                      <FormControl>
+                        <RadioGroup
+                          aria-labelledby={strategyLabelId}
+                          value={field.value}
+                          onValueChange={field.onChange}
+                          onBlur={field.onBlur}
+                          ref={field.ref}
+                        >
+                          {Object.entries(ROUTE_STRATEGIES).map(
+                            ([strategy, copy]) => {
+                              const id = `${strategyLabelId}-${strategy}`
+                              return (
+                                <div
+                                  key={strategy}
+                                  className='flex items-start gap-2'
+                                >
+                                  <RadioGroupItem
+                                    value={strategy}
+                                    id={id}
+                                    aria-describedby={`${id}-description`}
+                                  />
+                                  <div className='grid gap-1'>
+                                    <Label htmlFor={id}>{t(copy.label)}</Label>
+                                    <p
+                                      id={`${id}-description`}
+                                      className='text-muted-foreground text-xs'
+                                    >
+                                      {t(copy.description)}
+                                    </p>
+                                  </div>
+                                </div>
+                              )
+                            }
+                          )}
+                        </RadioGroup>
+                      </FormControl>
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
+              )}
+
+              {selectedGroup === 'auto' && (
+                <FormField
+                  control={form.control}
                   name='auto_groups'
                   render={({ field }) => (
                     <FormItem>
-                      <FormLabel>{t('Auto group order')}</FormLabel>
+                      <FormLabel>
+                        {manualOrder
+                          ? t('Auto group order')
+                          : t('Allowed suppliers')}
+                      </FormLabel>
                       <FormDescription>
-                        {t(
-                          'Choose and order the groups this API key will try.'
-                        )}
+                        {manualOrder
+                          ? t(
+                              'Choose and order the groups this API key will try.'
+                            )
+                          : t(
+                              'Choose which suppliers this key can use. The routing strategy ranks them automatically.'
+                            )}
                       </FormDescription>
                       <FormControl>
                         <AutoGroupOrderEditor
                           value={field.value}
                           mode={autoGroupsMode}
+                          manualOrder={manualOrder}
                           options={groups}
                           globalOptions={globalAutoGroupOptions}
                           maxCount={maxAutoGroups}
@@ -493,11 +553,11 @@ export function ApiKeysMutateDrawer({
                     <FormItem className={sideDrawerSwitchItemClassName()}>
                       <div className='flex flex-col gap-0.5'>
                         <FormLabel className='text-sm'>
-                          {t('Cross-group retry')}
+                          {t('Try the next supplier after a failure')}
                         </FormLabel>
-                        <FormDescription className='line-clamp-2 text-xs sm:line-clamp-none'>
+                        <FormDescription className='text-xs'>
                           {t(
-                            'When enabled, if channels in the current group fail, it will try channels in the next group in order.'
+                            'The next supplier may cost more. You pay for the supplier actually used.'
                           )}
                           <RelatedPolicyLink section='routing' />
                         </FormDescription>
@@ -512,6 +572,15 @@ export function ApiKeysMutateDrawer({
                   )}
                 />
               )}
+
+              <p className='text-muted-foreground text-sm'>
+                <Link
+                  to='/pricing'
+                  className='text-primary underline underline-offset-4'
+                >
+                  {t('Manage suppliers by model in the Model Square')}
+                </Link>
+              </p>
 
               <FormField
                 control={form.control}

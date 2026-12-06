@@ -22,6 +22,7 @@ import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { StatusBadge } from '@/components/status-badge'
+import { Badge } from '@/components/ui/badge'
 import { Checkbox } from '@/components/ui/checkbox'
 import { useMediaQuery } from '@/hooks'
 import { toIntlLocale } from '@/i18n/languages'
@@ -30,7 +31,7 @@ import { getCurrencyDisplay } from '@/lib/currency'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
-import { API_KEY_STATUSES } from '../constants'
+import { API_KEY_STATUSES, ROUTE_STRATEGIES } from '../constants'
 import type { ApiKey } from '../types'
 import { ApiKeyGroupCell } from './api-key-group-cell'
 import { ApiKeyQuotaCell } from './api-key-quota-cell'
@@ -155,12 +156,19 @@ export function useApiKeysColumns(now: number): ColumnDef<ApiKey>[] {
           const apiKey = row.original
           const group = row.getValue('group') as string
           return (
-            <ApiKeyGroupCell
-              group={group}
-              ratio={groupRatios[group]}
-              crossGroupRetry={apiKey.cross_group_retry}
-              shouldReduceMotion={shouldReduceMotion}
-            />
+            <div className='flex flex-wrap items-center gap-1'>
+              <ApiKeyGroupCell
+                group={group}
+                ratio={groupRatios[group]}
+                crossGroupRetry={apiKey.cross_group_retry}
+                shouldReduceMotion={shouldReduceMotion}
+              />
+              {group === 'auto' && (
+                <Badge variant='secondary'>
+                  {t(ROUTE_STRATEGIES[apiKey.route_strategy || 'manual'].label)}
+                </Badge>
+              )}
+            </div>
           )
         },
         size: 220,

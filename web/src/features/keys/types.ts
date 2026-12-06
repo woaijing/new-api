@@ -22,6 +22,14 @@ import { z } from 'zod'
 // API Key Schema & Types
 // ============================================================================
 
+export const routeStrategySchema = z.enum([
+  'price',
+  'speed',
+  'balanced',
+  'manual',
+])
+export type RouteStrategy = z.infer<typeof routeStrategySchema>
+
 export const apiKeySchema = z.object({
   id: z.number(),
   name: z.string(),
@@ -34,6 +42,7 @@ export const apiKeySchema = z.object({
   created_time: z.number(),
   accessed_time: z.number(),
   group: z.string().nullish().default(''),
+  route_strategy: z.union([routeStrategySchema, z.literal('')]).optional(),
   auto_groups: z.array(z.string()).nullish().default(null),
   cross_group_retry: z
     .preprocess((v) => {
@@ -94,6 +103,7 @@ export interface ApiKeyFormData {
   allow_ips: string
   allow_user_quota_query: boolean
   group: string
+  route_strategy?: RouteStrategy
   auto_groups: string[]
   cross_group_retry: boolean
 }

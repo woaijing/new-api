@@ -22,7 +22,12 @@ import { z } from 'zod'
 import { parseQuotaFromDollars, quotaUnitsToDollars } from '@/lib/format'
 
 import { DEFAULT_GROUP } from '../constants'
-import type { ApiKey, ApiKeyFormData } from '../types'
+import {
+  routeStrategySchema,
+  type ApiKey,
+  type ApiKeyFormData,
+  type RouteStrategy,
+} from '../types'
 
 // ============================================================================
 // Form Schema
@@ -42,6 +47,9 @@ export function getApiKeyFormSchema(t: TFunction, maxAutoGroups = 5) {
       allow_ips: z.string().optional(),
       allow_user_quota_query: z.boolean(),
       group: z.string().optional(),
+      route_strategy: z.enum(routeStrategySchema.options, {
+        error: t('Invalid parameters'),
+      }),
       auto_groups_mode: z.enum(['inherit', 'custom']),
       auto_groups: z.array(z.string()),
       cross_group_retry: z.boolean().optional(),
@@ -113,6 +121,7 @@ export const API_KEY_FORM_DEFAULT_VALUES: ApiKeyFormValues = {
   allow_ips: '',
   allow_user_quota_query: true,
   group: DEFAULT_GROUP,
+  route_strategy: 'price',
   auto_groups_mode: 'inherit',
   auto_groups: [],
   cross_group_retry: true,
@@ -127,7 +136,6 @@ export function getApiKeyFormDefaultValues(
     group: defaultUseAutoGroup ? 'auto' : DEFAULT_GROUP,
     auto_groups_mode: 'inherit',
     auto_groups: [],
-    cross_group_retry: defaultUseAutoGroup,
   }
 }
 
@@ -139,7 +147,8 @@ export function getApiKeyFormDefaultValues(
  * Transform form data to API payload
  */
 export function transformFormDataToPayload(
-  data: ApiKeyFormValues
+  data: ApiKeyFormValues,
+  originalStrategy?: RouteStrategy | ''
 ): ApiKeyFormData {
   return {
     name: data.name,
@@ -155,6 +164,11 @@ export function transformFormDataToPayload(
     allow_ips: data.allow_ips || '',
     allow_user_quota_query: data.allow_user_quota_query,
     group: data.group || '',
+    ...(data.group === 'auto' &&
+      data.route_strategy !==
+        (originalStrategy === '' ? 'manual' : originalStrategy) && {
+        route_strategy: data.route_strategy,
+      }),
     auto_groups:
       data.group === 'auto' && data.auto_groups_mode === 'custom'
         ? data.auto_groups
@@ -192,6 +206,7 @@ export function transformApiKeyToFormDefaults(
     allow_ips: apiKey.allow_ips || '',
     allow_user_quota_query: !!apiKey.allow_user_quota_query,
     group: apiKey.group || DEFAULT_GROUP,
+    route_strategy: apiKey.route_strategy || 'manual',
     auto_groups_mode: autoGroupsMode,
     auto_groups: autoGroups,
     cross_group_retry: !!apiKey.cross_group_retry,
