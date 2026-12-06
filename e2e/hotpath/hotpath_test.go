@@ -1,0 +1,741 @@
+package hotpath
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/router"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/supplierstats"
+	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/supplier_setting"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	gormlogger "gorm.io/gorm/logger"
+)
+
+const (
+	chatModel   = "t14-hotpath-chat"
+	retryModel  = "t14-hotpath-retry"
+	highBalance = 20_000_000
+	lowBalance  = 100_000
+)
+
+type sqlEvent struct {
+	statement string
+	failed    bool
+	request   bool
+}
+
+type sqlRecorder struct {
+	requestGoroutine atomic.Uint64
+	enabled          atomic.Bool
+	mu               sync.Mutex
+	events           []sqlEvent
+}
+
+// The handler is invoked synchronously. A goroutine ID also classifies SQL
+// issued without context and SQL from workers that inherit request context.
+func goroutineID() uint64 {
+	var stack [64]byte
+	n := runtime.Stack(stack[:], false)
+	id, err := strconv.ParseUint(strings.Fields(string(stack[:n]))[1], 10, 64)
+	if err != nil {
+		panic(err)
+	}
+	return id
+}
+
+func (r *sqlRecorder) record(tx *gorm.DB) {
+	r.recordAttempt(tx, "")
+}
+
+func (r *sqlRecorder) recordAttempt(tx *gorm.DB, operation string) {
+	if !r.enabled.Load() {
+		return
+	}
+	statement := tx.Statement.SQL.String()
+	if statement == "" && operation != "" && tx.Error != nil {
+		statement = operation + " " + tx.Statement.Table
+	}
+	if statement == "" {
+		return
+	}
+	event := sqlEvent{statement, tx.Error != nil, goroutineID() == r.requestGoroutine.Load()}
+	r.mu.Lock()
+	r.events = append(r.events, event)
+	r.mu.Unlock()
+}
+
+func (r *sqlRecorder) take() []sqlEvent {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	events := r.events
+	r.events = nil
+	return events
+}
+
+type sqlException struct {
+	table, operation, reference string
+	pattern                     *regexp.Regexp
+	count                       int
+}
+
+// Counts apply per request. Balance patterns deliberately exclude usage-statistics updates.
+var sqlExceptions = map[string]sqlException{
+	"wallet":                    {"users", "UPDATE", "待定事项 18 / T08", regexp.MustCompile(`^UPDATE "users" SET "quota"=quota [+-] [^,]+ WHERE `), 1},
+	"token":                     {"tokens", "UPDATE", "待定事项 18 / T08", regexp.MustCompile(`^UPDATE "tokens" SET "accessed_time"=[^,]+,"remain_quota"=remain_quota [+-] [^,]+,"used_quota"=used_quota [+-] [^,]+ WHERE `), 1},
+	"wallet-reserve-and-settle": {"users", "UPDATE", "待定事项 18 / T08 / T17", regexp.MustCompile(`^UPDATE "users" SET "quota"=quota [+-] [^,]+ WHERE `), 2},
+	"token-reserve-and-settle":  {"tokens", "UPDATE", "待定事项 18 / T08 / T17", regexp.MustCompile(`^UPDATE "tokens" SET "accessed_time"=[^,]+,"remain_quota"=remain_quota [+-] [^,]+,"used_quota"=used_quota [+-] [^,]+ WHERE `), 2},
+	"unknown-token":             {"tokens", "SELECT", "问题-T14-1", regexp.MustCompile(`^SELECT \* FROM "tokens" WHERE "key" = \$1 AND "tokens"\."deleted_at" IS NULL ORDER BY "tokens"\."id" LIMIT \$2$`), 1},
+	"unknown-model":             {"abilities", "SELECT", "R09 §4.3", regexp.MustCompile(`^SELECT "channel_id" FROM "abilities" WHERE "group" = \$1 AND "model" = \$2 LIMIT \$3$`), 1},
+}
+
+func checkRequestSQL(t *testing.T, events []sqlEvent, exceptions []string) (request, background int) {
+	t.Helper()
+	counts := make(map[string]int)
+	for _, event := range events {
+		if !event.request {
+			background++
+			continue
+		}
+		request++
+		matched := false
+		for _, name := range exceptions {
+			if exception := sqlExceptions[name]; exception.pattern.MatchString(event.statement) {
+				counts[name]++
+				require.LessOrEqual(t, counts[name], exception.count, "excess SQL (%s): %s", exception.reference, event.statement)
+				matched = true
+				break
+			}
+		}
+		require.True(t, matched, "unexpected request SQL: %s", event.statement)
+	}
+	for _, name := range exceptions {
+		exception := sqlExceptions[name]
+		require.Equal(t, exception.count, counts[name], "%s %s (%s), SQL: %+v", exception.operation, exception.table, exception.reference, events)
+	}
+	return
+}
+
+// The gate cuts this fixture's PostgreSQL connections, leaving the shared
+// instance and all other schemas available. New dials fail until recovery.
+type postgresGate struct {
+	mu          sync.Mutex
+	offline     bool
+	connections []net.Conn
+}
+
+func (g *postgresGate) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.offline {
+		return nil, net.ErrClosed
+	}
+	conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+	if err == nil {
+		g.connections = append(g.connections, conn)
+	}
+	return conn, err
+}
+
+func (g *postgresGate) setOffline(offline bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.offline = offline
+	if offline {
+		for _, conn := range g.connections {
+			_ = conn.Close()
+		}
+		g.connections = nil
+	}
+}
+
+func configureDatabase(t *testing.T, dsn string, recorder *sqlRecorder) *postgresGate {
+	t.Helper()
+	parsed, err := url.Parse(dsn)
+	require.NoError(t, err)
+	require.Contains(t, []string{"postgres", "postgresql"}, parsed.Scheme)
+	require.Equal(t, "t14", parsed.Query().Get("search_path"), "use the dedicated T14 schema")
+	t.Setenv("SQL_DSN", dsn)
+	t.Setenv("LOG_SQL_DSN", "")
+	require.NoError(t, model.InitDB())
+	original, err := model.DB.DB()
+	require.NoError(t, err)
+	require.NoError(t, original.Close())
+
+	pgxConfig, err := pgx.ParseConfig(dsn)
+	require.NoError(t, err)
+	gate := &postgresGate{}
+	pgxConfig.DialFunc = gate.dial
+	pgxConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+	pool := stdlib.OpenDB(*pgxConfig)
+	t.Cleanup(func() { assert.NoError(t, pool.Close()) })
+	db, err := gorm.Open(postgres.New(postgres.Config{Conn: pool}), &gorm.Config{Logger: gormlogger.Default.LogMode(gormlogger.Silent)})
+	require.NoError(t, err)
+	model.DB = db
+	require.NoError(t, model.InitLogDB())
+	var version string
+	require.NoError(t, db.Raw("SHOW server_version").Scan(&version).Error)
+	t.Logf("PostgreSQL %s", version)
+	callbacks := db.Callback()
+	require.NoError(t, callbacks.Create().After("*").Register("t14:record_create", func(tx *gorm.DB) { recorder.recordAttempt(tx, "INSERT") }))
+	require.NoError(t, callbacks.Query().After("*").Register("t14:record_query", recorder.record))
+	require.NoError(t, callbacks.Update().After("*").Register("t14:record_update", func(tx *gorm.DB) { recorder.recordAttempt(tx, "UPDATE") }))
+	require.NoError(t, callbacks.Delete().After("*").Register("t14:record_delete", recorder.record))
+	require.NoError(t, callbacks.Row().After("*").Register("t14:record_row", recorder.record))
+	require.NoError(t, callbacks.Raw().After("*").Register("t14:record_raw", recorder.record))
+	return gate
+}
+
+type scenario struct {
+	name, group, strategy, model string
+	stream                       bool
+	balance, status, requests    int
+	channel, failedChannel       *model.Channel
+	ratio                        int
+	exceptions                   []string
+}
+
+func (s scenario) send(t *testing.T, engine *gin.Engine, key string) *httptest.ResponseRecorder {
+	t.Helper()
+	body := fmt.Sprintf(`{"model":%q,"stream":%t,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hello"}]}`, s.model, s.stream)
+	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	r.Header.Set("Authorization", "Bearer "+key)
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	engine.ServeHTTP(w, r)
+	return w
+}
+
+func (s scenario) verifyResponse(t *testing.T, w *httptest.ResponseRecorder) {
+	t.Helper()
+	require.Equal(t, s.status, w.Code, "%s", w.Body.String())
+	if s.status != http.StatusOK {
+		assert.Contains(t, w.Body.String(), `"error"`)
+		return
+	}
+	assert.Contains(t, w.Body.String(), "t14 reply")
+	if s.stream {
+		assert.Contains(t, w.Header().Get("Content-Type"), "text/event-stream")
+		assert.Contains(t, w.Body.String(), "[DONE]")
+	}
+}
+
+func TestRelayHotPath(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN must target a dedicated T14 PostgreSQL schema")
+	}
+	gin.SetMode(gin.TestMode)
+	gin.DefaultWriter, gin.DefaultErrorWriter = io.Discard, io.Discard
+	*common.LogDir = t.TempDir()
+	spoolDir := filepath.Join(*common.LogDir, "relay-spool")
+	t.Setenv("LOG_WRITER_SPOOL_DIR", spoolDir)
+	t.Setenv("LOG_WRITER_BATCH_ENABLED", "true")
+	t.Setenv("LOG_WRITER_QUEUE_CAPACITY", "4096")
+	t.Setenv("LOG_WRITER_WORKERS", "1")
+	t.Setenv("LOG_WRITER_BATCH_SIZE", "250")
+	t.Setenv("LOG_WRITER_FLUSH_MS", "60000")
+	t.Setenv("SUPPLIER_STATS_REFRESH_SECONDS", "3600")
+	t.Setenv("STREAMING_TIMEOUT", "30")
+	t.Setenv("TRUSTED_PROXIES", "none")
+	common.InitEnv()
+	common.IsMasterNode = true
+	common.MemoryCacheEnabled, common.RedisEnabled = true, true
+	common.BatchUsageUpdateEnabled, common.BatchUpdateEnabled = true, false
+	common.BatchUpdateInterval = 3600
+	common.LogConsumeEnabled, common.DataExportEnabled = true, true
+	common.RetryTimes = 1
+	common.SyncFrequency = 60
+	constant.ErrorLogEnabled = true
+	constant.CountToken = true
+	service.InitHttpClient()
+	require.NoError(t, i18n.Init())
+
+	redisAddr := os.Getenv("TEST_HOTPATH_REDIS_ADDR")
+	if redisAddr == "" {
+		redisAddr = miniredis.RunT(t).Addr()
+	}
+	common.RDB = redis.NewClient(&redis.Options{Addr: redisAddr, DB: 0})
+	t.Cleanup(func() { assert.NoError(t, common.RDB.Close()) })
+	require.NoError(t, common.RDB.Ping(t.Context()).Err())
+
+	recorder := &sqlRecorder{}
+	gate := configureDatabase(t, dsn, recorder)
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"t14-hotpath-chat":1,"t14-hotpath-retry":1}`))
+	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"t14-hotpath-chat":1,"t14-hotpath-retry":1}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"t14-fixed":1,"t14-cheap":2,"t14-fast":3,"t14-disabled":1}`))
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"auto":"Auto","t14-fixed":"Fixed","t14-cheap":"Cheap","t14-fast":"Fast","t14-disabled":"Disabled"}`))
+	require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["t14-disabled","t14-fast","t14-cheap"]`))
+
+	var upstreamCalls sync.Map
+	var totalUpstreamCalls atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		totalUpstreamCalls.Add(1)
+		key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		count, _ := upstreamCalls.LoadOrStore(key, &atomic.Int64{})
+		count.(*atomic.Int64).Add(1)
+		var request struct {
+			Model  string
+			Stream bool
+		}
+		if err := common.DecodeJson(r.Body, &request); err != nil || r.URL.Path != "/v1/chat/completions" {
+			http.Error(w, "unexpected upstream request", http.StatusBadRequest)
+			return
+		}
+		if key == "t14-failing" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `{"error":{"message":"t14 first supplier failed","type":"upstream_error"}}`)
+			return
+		}
+		if request.Stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprintf(w, "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":%q,\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"t14 reply\"},\"finish_reason\":\"stop\"}]}\n\n", request.Model)
+			_, _ = fmt.Fprintf(w, "data: {\"id\":\"fixture\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":%q,\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":20,\"total_tokens\":30}}\n\ndata: [DONE]\n\n", request.Model)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"id":"fixture","object":"chat.completion","created":1,"model":%q,"choices":[{"index":0,"message":{"role":"assistant","content":"t14 reply"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30}}`, request.Model)
+	}))
+	t.Cleanup(upstream.Close)
+
+	addChannel := func(group, models, key string) *model.Channel {
+		channel := &model.Channel{Name: key, Group: group, Models: models, Key: key, Type: constant.ChannelTypeOpenAI,
+			Status: common.ChannelStatusEnabled, BaseURL: common.GetPointer(upstream.URL), AutoBan: common.GetPointer(0)}
+		require.NoError(t, model.DB.Create(channel).Error)
+		t.Cleanup(func() {
+			assert.NoError(t, channel.DeleteAbilities())
+			assert.NoError(t, model.DB.Delete(channel).Error)
+		})
+		require.NoError(t, channel.AddAbilities(nil))
+		return channel
+	}
+	fixed := addChannel("t14-fixed", chatModel, "t14-fixed")
+	cheap := addChannel("t14-cheap", chatModel+","+retryModel, "t14-cheap")
+	fast := addChannel("t14-fast", chatModel+","+retryModel, "t14-fast")
+	disabled := addChannel("t14-disabled", chatModel, "t14-disabled")
+	failing := addChannel("t14-fixed", retryModel, "t14-failing")
+	model.InitChannelCache()
+
+	// Seed a previous bucket so the initial refresh sees established latencies.
+	bucket := time.Now().Truncate(5 * time.Minute).Add(-5 * time.Minute).Unix()
+	for channel, latency := range map[*model.Channel]int64{cheap: 1000, fast: 100, disabled: 1} {
+		row := model.PerfMetric{ModelName: chatModel, Group: channel.Group, BucketTs: bucket,
+			RequestCount: 100, SuccessCount: 100, TotalLatencyMs: 100 * latency}
+		require.NoError(t, model.DB.Create(&row).Error)
+		t.Cleanup(func() { assert.NoError(t, model.DB.Delete(&row).Error) })
+	}
+	supplier_setting.SetMetricsEnabled(true)
+	supplierstats.Start()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for {
+		metric, ready := supplierstats.Get(chatModel, fast.Group)
+		if ready {
+			require.EqualValues(t, 100, metric.AvgLatencyMs)
+			break
+		}
+		require.NoError(t, ctx.Err(), "waiting for first supplier snapshot")
+		runtime.Gosched()
+	}
+
+	engine := gin.New()
+	require.NoError(t, middleware.ConfigureTrustedProxies(engine))
+	engine.Use(middleware.PanicRecover(), middleware.RequestId(), middleware.Version(), middleware.I18n())
+	middleware.SetUpLogger(engine)
+	router.SetRelayRouter(engine)
+
+	settle := []string{"wallet", "token"}
+	reserveAndSettle := []string{"wallet-reserve-and-settle", "token-reserve-and-settle"}
+	cases := []scenario{
+		{name: "fixed", channel: fixed, ratio: 1, exceptions: settle},
+		{name: "stream", channel: fixed, ratio: 1, stream: true, exceptions: settle},
+		{name: "price", group: "auto", strategy: "price", channel: cheap, ratio: 2, exceptions: settle},
+		{name: "speed", group: "auto", strategy: "speed", channel: fast, ratio: 3, exceptions: settle},
+		{name: "retry", group: "auto", model: retryModel, channel: fast, failedChannel: failing, ratio: 3, exceptions: reserveAndSettle},
+		{name: "preconsume", channel: fixed, ratio: 1, balance: lowBalance, exceptions: reserveAndSettle},
+		{name: "invalid-token", status: http.StatusUnauthorized, exceptions: []string{"unknown-token"}},
+		{name: "insufficient", balance: 0, status: http.StatusForbidden},
+		{name: "unknown-model", model: "t14-model-not-present", status: http.StatusNotFound, exceptions: []string{"unknown-model"}},
+		{name: "fixed-2000", channel: fixed, ratio: 1, requests: 2000, exceptions: settle},
+	}
+	backgroundCounts := make(map[string]int)
+	for _, s := range cases {
+		t.Run(s.name, func(t *testing.T) {
+			if s.group == "" {
+				s.group = fixed.Group
+			}
+			if s.model == "" {
+				s.model = chatModel
+			}
+			if s.status == 0 {
+				s.status = http.StatusOK
+			}
+			if s.requests == 0 {
+				s.requests = 200
+			}
+			if s.balance == 0 && s.name != "insufficient" {
+				s.balance = highBalance
+			}
+			user, token := createIdentity(t, s)
+			key := token.Key
+			if s.name == "invalid-token" {
+				key = strings.Repeat("x", 48)
+			}
+			if s.name == "retry" {
+				require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["t14-fixed","t14-fast"]`))
+				t.Cleanup(func() {
+					assert.NoError(t, setting.UpdateAutoGroupsByJsonString(`["t14-disabled","t14-fast","t14-cheap"]`))
+				})
+			}
+			model.StartLogWriter()
+			require.NoError(t, model.InitBatchUpdater())
+			warm := s.send(t, engine, key)
+			model.StopLogWriter()
+			require.NoError(t, model.ShutdownBatchUpdater())
+			model.SaveQuotaDataCache()
+			s.verifyResponse(t, warm)
+			walletBefore, tokenBefore := readBalances(t, user, token)
+			model.StartLogWriter()
+			writerRunning := true
+			t.Cleanup(func() {
+				if writerRunning {
+					model.StopLogWriter()
+				}
+			})
+			require.NoError(t, model.InitBatchUpdater())
+			batchRunning := true
+			t.Cleanup(func() {
+				if batchRunning {
+					assert.NoError(t, model.ShutdownBatchUpdater())
+				}
+			})
+			beforeLogID := lastLogID(t, user.Id)
+			beforeTotal := totalUpstreamCalls.Load()
+			var userBefore model.User
+			var channelBefore model.Channel
+			require.NoError(t, model.DB.First(&userBefore, user.Id).Error)
+			if s.channel != nil {
+				require.NoError(t, model.DB.First(&channelBefore, s.channel.Id).Error)
+			}
+			callsBefore, failedCallsBefore := upstreamCallCount(&upstreamCalls, s.channel), upstreamCallCount(&upstreamCalls, s.failedChannel)
+
+			recorder.enabled.Store(true)
+			defer recorder.enabled.Store(false)
+			var requestSQL, backgroundSQL int
+			for range s.requests {
+				recorder.requestGoroutine.Store(goroutineID())
+				w := s.send(t, engine, key)
+				recorder.requestGoroutine.Store(0)
+				request, background := checkRequestSQL(t, recorder.take(), s.exceptions)
+				requestSQL += request
+				backgroundSQL += background
+				s.verifyResponse(t, w)
+			}
+			model.StopLogWriter()
+			writerRunning = false
+			require.NoError(t, model.ShutdownBatchUpdater())
+			batchRunning = false
+			model.SaveQuotaDataCache()
+			_, background := checkRequestSQL(t, recorder.take(), nil)
+			backgroundSQL += background
+			recorder.enabled.Store(false)
+
+			t.Logf("requests=%d request SQL=%d background SQL=%d", s.requests, requestSQL, backgroundSQL)
+			backgroundCounts[s.name] = backgroundSQL
+			quota := s.requests * 30 * s.ratio
+			walletAfter, tokenAfter := readBalances(t, user, token)
+			assert.Equal(t, quota, walletBefore-walletAfter)
+			assert.Equal(t, quota, tokenBefore-tokenAfter)
+			var logs []model.Log
+			require.NoError(t, model.LOG_DB.Where("user_id = ? AND id > ?", user.Id, beforeLogID).Find(&logs).Error)
+			if s.status != http.StatusOK {
+				assert.Empty(t, logs)
+				assert.Equal(t, beforeTotal, totalUpstreamCalls.Load())
+				return
+			}
+			assert.EqualValues(t, s.requests, upstreamCallCount(&upstreamCalls, s.channel)-callsBefore)
+			expectedErrors := 0
+			if s.failedChannel != nil {
+				// One original attempt and one same-group retry precede the cross-group retry.
+				expectedErrors = 2 * s.requests
+				assert.EqualValues(t, expectedErrors, upstreamCallCount(&upstreamCalls, s.failedChannel)-failedCallsBefore)
+			}
+			assert.EqualValues(t, s.requests+expectedErrors, totalUpstreamCalls.Load()-beforeTotal)
+			counts := map[int]int{}
+			for _, entry := range logs {
+				counts[entry.Type]++
+				if entry.Type == model.LogTypeError && s.failedChannel != nil {
+					assert.Equal(t, s.failedChannel.Id, entry.ChannelId)
+					continue
+				}
+				assert.Equal(t, s.channel.Id, entry.ChannelId)
+				assert.Equal(t, s.channel.Group, entry.Group)
+				assert.Equal(t, s.stream, entry.IsStream)
+				assert.Equal(t, 30*s.ratio, entry.Quota)
+				var other struct {
+					GroupRatio float64 `json:"group_ratio"`
+				}
+				require.NoError(t, common.UnmarshalJsonStr(entry.Other, &other))
+				assert.EqualValues(t, s.ratio, other.GroupRatio)
+			}
+			assert.Equal(t, s.requests, counts[model.LogTypeConsume])
+			assert.Equal(t, expectedErrors, counts[model.LogTypeError])
+			var userAfter model.User
+			var channelAfter model.Channel
+			require.NoError(t, model.DB.First(&userAfter, user.Id).Error)
+			require.NoError(t, model.DB.First(&channelAfter, s.channel.Id).Error)
+			assert.Equal(t, s.requests, userAfter.RequestCount-userBefore.RequestCount)
+			assert.Equal(t, quota, userAfter.UsedQuota-userBefore.UsedQuota)
+			assert.EqualValues(t, quota, channelAfter.UsedQuota-channelBefore.UsedQuota)
+			assert.Equal(t, s.requests+expectedErrors, len(logs))
+		})
+	}
+	small, ranSmall := backgroundCounts["fixed"]
+	large, ranLarge := backgroundCounts["fixed-2000"]
+	if ranSmall && ranLarge {
+		require.Positive(t, small)
+		require.Positive(t, large)
+		// With one user and channel, statistics flush a fixed number of
+		// statements. Log inserts grow from one batch to eight batches.
+		assert.Less(t, large, 4*small, "background SQL must grow by less than 4x when requests grow 10x")
+		t.Logf("background SQL scale: %d / %d = %.3fx", large, small, float64(large)/float64(small))
+	}
+	t.Run("database-outage", func(t *testing.T) { testDatabaseOutage(t, engine, fixed, recorder, gate, spoolDir, &upstreamCalls) })
+}
+
+func createIdentity(t *testing.T, s scenario) (model.User, model.Token) {
+	t.Helper()
+	user := model.User{Username: "t14-" + s.name, AffCode: "t14-" + s.name, Group: "t14-fixed", Quota: s.balance, Status: common.UserStatusEnabled,
+		Setting: `{"disabled_suppliers":{"t14-hotpath-chat":["t14-disabled"]}}`}
+	require.NoError(t, model.DB.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Name: user.Username, Key: fmt.Sprintf("t14%045d", user.Id), Status: common.TokenStatusEnabled,
+		ExpiredTime: -1, RemainQuota: s.balance, Group: s.group, RouteStrategy: s.strategy, CrossGroupRetry: true}
+	if s.name == "insufficient" {
+		token.RemainQuota = highBalance
+	}
+	t.Cleanup(func() {
+		assert.NoError(t, model.LOG_DB.Where("user_id = ?", user.Id).Delete(&model.Log{}).Error)
+		assert.NoError(t, model.DB.Where("user_id = ?", user.Id).Delete(&model.QuotaData{}).Error)
+		assert.NoError(t, model.DB.Unscoped().Where("user_id = ?", user.Id).Delete(&model.Token{}).Error)
+		assert.NoError(t, model.DB.Unscoped().Delete(&user).Error)
+	})
+	require.NoError(t, model.DB.Create(&token).Error)
+	_, err := model.GetUserCache(user.Id)
+	require.NoError(t, err)
+	_, err = model.GetTokenByKey(token.Key, true)
+	require.NoError(t, err)
+	active, err := model.HasActiveUserSubscriptionCached(user.Id)
+	require.NoError(t, err)
+	require.False(t, active)
+	return user, token
+}
+
+func readBalances(t *testing.T, user model.User, token model.Token) (int, int) {
+	t.Helper()
+	require.NoError(t, model.DB.First(&user, user.Id).Error)
+	require.NoError(t, model.DB.First(&token, token.Id).Error)
+	return user.Quota, token.RemainQuota
+}
+
+func lastLogID(t *testing.T, userID int) int {
+	t.Helper()
+	var id int
+	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Where("user_id = ?", userID).Select("COALESCE(MAX(id), 0)").Scan(&id).Error)
+	return id
+}
+
+func upstreamCallCount(calls *sync.Map, channel *model.Channel) int64 {
+	if channel != nil {
+		if count, ok := calls.Load(channel.Key); ok {
+			return count.(*atomic.Int64).Load()
+		}
+	}
+	return 0
+}
+
+func testDatabaseOutage(t *testing.T, engine *gin.Engine, fixed *model.Channel, recorder *sqlRecorder, gate *postgresGate, spoolDir string, calls *sync.Map) {
+	const requests = 200
+	trusted := scenario{name: "outage-trusted", group: fixed.Group, model: chatModel, balance: highBalance, status: http.StatusOK}
+	untrusted := scenario{name: "outage-preconsume", group: fixed.Group, model: chatModel, balance: lowBalance, status: http.StatusOK}
+	trustedUser, trustedToken := createIdentity(t, trusted)
+	untrustedUser, untrustedToken := createIdentity(t, untrusted)
+
+	var dashboardAfterWarmup int
+	var channelAfterWarmup model.Channel
+	model.StartLogWriter()
+	require.NoError(t, model.InitBatchUpdater())
+	warmTrusted := trusted.send(t, engine, trustedToken.Key)
+	warmUntrusted := untrusted.send(t, engine, untrustedToken.Key)
+	model.StopLogWriter()
+	require.NoError(t, model.ShutdownBatchUpdater())
+	model.SaveQuotaDataCache()
+	trusted.verifyResponse(t, warmTrusted)
+	untrusted.verifyResponse(t, warmUntrusted)
+	trustedWallet, trustedQuota := readBalances(t, trustedUser, trustedToken)
+	untrustedWallet, untrustedQuota := readBalances(t, untrustedUser, untrustedToken)
+	require.NoError(t, model.DB.First(&channelAfterWarmup, fixed.Id).Error)
+	require.NoError(t, model.DB.Model(&model.QuotaData{}).Where("user_id = ?", trustedUser.Id).
+		Select("COALESCE(SUM(count), 0)").Scan(&dashboardAfterWarmup).Error)
+	beforeLog := lastLogID(t, trustedUser.Id)
+	beforeCalls := upstreamCallCount(calls, fixed)
+
+	model.StartLogWriter()
+	require.NoError(t, model.InitBatchUpdater())
+	gate.setOffline(true)
+	writerRunning, batchRunning := true, true
+	defer func() {
+		recorder.enabled.Store(false)
+		gate.setOffline(false)
+		if writerRunning {
+			model.StopLogWriter()
+		}
+		if batchRunning {
+			assert.NoError(t, model.ShutdownBatchUpdater())
+		}
+	}()
+
+	untrusted.status = http.StatusForbidden
+	recorder.enabled.Store(true)
+	background := 0
+	for _, test := range []struct {
+		scenario     scenario
+		key, attempt string
+	}{
+		{trusted, trustedToken.Key, "UPDATE users"},
+		{untrusted, untrustedToken.Key, "UPDATE tokens"},
+	} {
+		for range requests {
+			recorder.requestGoroutine.Store(goroutineID())
+			w := test.scenario.send(t, engine, test.key)
+			recorder.requestGoroutine.Store(0)
+			var attempts []sqlEvent
+			for _, event := range recorder.take() {
+				if event.request {
+					attempts = append(attempts, event)
+				} else {
+					background++
+				}
+			}
+			require.Equal(t, []sqlEvent{{statement: test.attempt, failed: true, request: true}}, attempts)
+			test.scenario.verifyResponse(t, w)
+		}
+		t.Logf("%s requests=%d status=%d request SQL built=0 failed attempts=%d (%s)", test.scenario.name, requests, test.scenario.status, requests, test.attempt)
+	}
+	assert.EqualValues(t, requests, upstreamCallCount(calls, fixed)-beforeCalls)
+	require.EqualValues(t, requests, model.GetLogWriterStats().Enqueued)
+
+	// Force both production workers to drain with the connection still down.
+	// The log writer's shutdown cancellation bounds retry before spooling.
+	model.StopLogWriter()
+	writerRunning = false
+	require.NoError(t, model.ShutdownBatchUpdater())
+	batchRunning = false
+	model.SaveQuotaDataCache()
+	_, drained := checkRequestSQL(t, recorder.take(), nil)
+	t.Logf("outage background SQL or failed attempts=%d (includes log-writer retries)", background+drained)
+	recorder.enabled.Store(false)
+
+	logFiles, err := filepath.Glob(filepath.Join(spoolDir, "relay-*.jsonl"))
+	require.NoError(t, err)
+	require.Len(t, logFiles, 1)
+	quotaFiles, err := filepath.Glob(filepath.Join(*common.LogDir, "quota-batch-*.json"))
+	require.NoError(t, err)
+	require.Len(t, quotaFiles, 1)
+
+	replayed := make(chan int64, 1)
+	require.NoError(t, model.LOG_DB.Callback().Create().After("*").Register("t14:replayed_logs", func(tx *gorm.DB) {
+		if tx.Statement.Table == "logs" && tx.Error == nil {
+			select {
+			case replayed <- tx.RowsAffected:
+			default:
+			}
+		}
+	}))
+	t.Cleanup(func() { assert.NoError(t, model.LOG_DB.Callback().Create().Remove("t14:replayed_logs")) })
+	gate.setOffline(false)
+	model.StartLogWriter()
+	writerRunning = true
+	require.NoError(t, model.InitBatchUpdater())
+	batchRunning = true
+	select {
+	case rows := <-replayed:
+		require.EqualValues(t, requests, rows)
+	case <-time.After(10 * time.Second):
+		t.Fatal("relay log replay did not complete")
+	}
+	model.StopLogWriter()
+	writerRunning = false
+	require.NoError(t, model.ShutdownBatchUpdater())
+	batchRunning = false
+	assert.NoFileExists(t, logFiles[0])
+	assert.NoFileExists(t, quotaFiles[0])
+
+	var logs []model.Log
+	require.NoError(t, model.LOG_DB.Where("user_id = ? AND id > ?", trustedUser.Id, beforeLog).Find(&logs).Error)
+	require.Len(t, logs, requests)
+	for _, entry := range logs {
+		assert.Equal(t, model.LogTypeConsume, entry.Type)
+		assert.Equal(t, fixed.Id, entry.ChannelId)
+		assert.Equal(t, fixed.Group, entry.Group)
+		assert.Equal(t, 30, entry.Quota)
+	}
+	assert.Equal(t, 1, countUserLogs(t, untrustedUser.Id), "only the successful warmup may log a charge")
+	trustedWalletAfter, trustedQuotaAfter := readBalances(t, trustedUser, trustedToken)
+	untrustedWalletAfter, untrustedQuotaAfter := readBalances(t, untrustedUser, untrustedToken)
+	assert.Equal(t, trustedWallet, trustedWalletAfter)
+	assert.Equal(t, trustedQuota, trustedQuotaAfter)
+	assert.Equal(t, untrustedWallet, untrustedWalletAfter)
+	assert.Equal(t, untrustedQuota, untrustedQuotaAfter)
+
+	var userAfter model.User
+	var channelAfter model.Channel
+	require.NoError(t, model.DB.First(&userAfter, trustedUser.Id).Error)
+	require.NoError(t, model.DB.First(&channelAfter, fixed.Id).Error)
+	assert.Equal(t, requests+1, userAfter.RequestCount)
+	assert.Equal(t, (requests+1)*30, userAfter.UsedQuota)
+	assert.EqualValues(t, requests*30, channelAfter.UsedQuota-channelAfterWarmup.UsedQuota)
+
+	var dashboardAfterRecovery int
+	require.NoError(t, model.DB.Model(&model.QuotaData{}).Where("user_id = ?", trustedUser.Id).
+		Select("COALESCE(SUM(count), 0)").Scan(&dashboardAfterRecovery).Error)
+	assert.Equal(t, dashboardAfterWarmup, dashboardAfterRecovery, "dashboard flush currently drops aggregates when PostgreSQL is unavailable")
+	t.Logf("replayed consume logs=%d, user/channel usage delta=%d, wallet/token SQL balance delta=0, dashboard count delta=0", requests, requests*30)
+}
+
+func countUserLogs(t *testing.T, userID int) int {
+	t.Helper()
+	var count int64
+	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Where("user_id = ?", userID).Count(&count).Error)
+	return int(count)
+}
