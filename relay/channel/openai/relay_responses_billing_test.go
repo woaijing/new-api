@@ -20,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -758,6 +759,116 @@ func TestOpenAIStreamAttemptTimeout(t *testing.T) {
 
 	const balance = 100_000
 	const reserve = 500
+
+	t.Run("fixed_audio_settlement", func(t *testing.T) {
+		oldPrices, oldGroups := ratio_setting.ModelPrice2JSONString(), ratio_setting.GroupRatio2JSONString()
+		t.Cleanup(func() {
+			assert.NoError(t, ratio_setting.UpdateModelPriceByJSONString(oldPrices))
+			assert.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(oldGroups))
+		})
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"t24-fixed":0.002}`))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"t24-paid":2}`))
+
+		const wantQuota = 2000
+		const delta = "data:" + `{"type":"speech.audio.delta","audio":"AAEC"}` + "\n\n"
+		const done = "data:" + `{"type":"speech.audio.done","usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30}}` + "\n\ndata: [DONE]\n\n"
+		for _, tc := range []struct {
+			name, path, body, contentType string
+			mode                          int
+			stream, timeout               bool
+		}{
+			{"pcm", "/v1/audio/speech", "\x00\x00", "audio/pcm", relayconstant.RelayModeAudioSpeech, false, false},
+			{"complete", "/v1/audio/speech", delta + done, "text/event-stream", relayconstant.RelayModeAudioSpeech, true, false},
+			{"timeout", "/v1/audio/speech", delta, "text/event-stream", relayconstant.RelayModeAudioSpeech, true, true},
+			{"transcription", "/v1/audio/transcriptions", `{"text":"hello","usage":{"input_tokens":10,"total_tokens":10,"input_tokens_details":{"audio_tokens":10}}}`, "application/json", relayconstant.RelayModeAudioTranscription, false, false},
+			{"translation", "/v1/audio/translations", `{"text":"hello"}`, "application/json", relayconstant.RelayModeAudioTranslation, false, false},
+			{"realtime", "/v1/realtime", "", "", relayconstant.RelayModeRealtime, true, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				name := "t24-" + tc.name
+				user := model.User{Username: name, AffCode: name, Quota: balance}
+				require.NoError(t, tx.Create(&user).Error)
+				token := model.Token{UserId: user.Id, Key: name, RemainQuota: balance}
+				require.NoError(t, tx.Create(&token).Error)
+				channel := model.Channel{Name: name}
+				require.NoError(t, tx.Create(&channel).Error)
+
+				c, recorder, resp, info := newImageTestContext(t, tc.body, tc.contentType, tc.stream)
+				c.Request.URL.Path = tc.path
+				info.RelayMode = tc.mode
+				info.RelayFormat = types.RelayFormatOpenAI
+				info.OriginModelName, info.UpstreamModelName = "t24-fixed", "t24-fixed"
+				info.Request = &dto.AudioRequest{ResponseFormat: "pcm"}
+				info.UserId, info.TokenId, info.TokenKey, info.ChannelId = user.Id, token.Id, token.Key, channel.Id
+				info.UsingGroup, info.UserGroup = "t24-paid", "t24-paid"
+				info.UserSetting.BillingPreference = "wallet_only"
+				info.ForcePreConsume = true
+				info.StartTime = time.Now()
+
+				price, err := helper.ModelPriceHelper(c, info, 0, &types.TokenCountMeta{})
+				require.NoError(t, err)
+				require.True(t, price.UsePrice)
+				assert.Zero(t, price.ModelRatio)
+				require.Equal(t, wantQuota, price.QuotaToPreConsume)
+				require.Nil(t, service.PreConsumeBilling(c, price.QuotaToPreConsume, info))
+				require.Equal(t, wantQuota, info.Billing.GetPreConsumedQuota())
+				require.NoError(t, tx.First(&user, user.Id).Error)
+				require.NoError(t, tx.First(&token, token.Id).Error)
+				assert.Equal(t, balance-wantQuota, user.Quota)
+				assert.Equal(t, balance-wantQuota, token.RemainQuota)
+
+				if tc.mode == relayconstant.RelayModeRealtime {
+					info.RelayFormat = types.RelayFormatOpenAIRealtime
+					usage := &dto.RealtimeUsage{InputTokens: 10, TotalTokens: 10}
+					charged, err := service.PreWssConsumeQuota(c, info, usage)
+					require.NoError(t, err)
+					assert.Zero(t, charged)
+					service.PostWssConsumeQuota(c, info, info.UpstreamModelName, usage, nil)
+				} else {
+					if tc.timeout {
+						info.ChannelSetting.AttemptTimeout = 1
+						timeout := types.NewErrorWithStatusCode(fmt.Errorf("Upstream request timed out: %w", context.DeadlineExceeded), types.ErrorCodeChannelTimeout, http.StatusGatewayTimeout)
+						resp.Body = &responsesLifecycleBody{data: strings.NewReader(tc.body), waiting: make(chan struct{}), closed: make(chan struct{}), readErr: timeout}
+					}
+					result, apiErr := (&Adaptor{}).DoResponse(c, resp, info)
+					require.Nil(t, apiErr)
+					usage, ok := result.(*dto.Usage)
+					require.True(t, ok)
+					require.NotNil(t, usage)
+					assert.NotEmpty(t, recorder.Body.String())
+					switch tc.name {
+					case "pcm":
+						assert.Equal(t, 17, usage.CompletionTokenDetails.AudioTokens)
+					case "complete":
+						assert.Equal(t, 30, usage.TotalTokens)
+						assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.EndReason)
+					case "timeout":
+						assert.Positive(t, usage.CompletionTokenDetails.AudioTokens)
+						assert.Equal(t, relaycommon.StreamEndReasonTimeout, info.StreamStatus.EndReason)
+					case "translation":
+						assert.Zero(t, usage.TotalTokens)
+					}
+					service.PostAudioConsumeQuota(c, info, usage, nil)
+				}
+
+				require.NoError(t, tx.First(&user, user.Id).Error)
+				require.NoError(t, tx.First(&token, token.Id).Error)
+				require.NoError(t, tx.First(&channel, channel.Id).Error)
+				assert.Equal(t, balance-wantQuota, user.Quota)
+				assert.Equal(t, balance-wantQuota, token.RemainQuota)
+				assert.EqualValues(t, wantQuota, user.UsedQuota)
+				assert.EqualValues(t, wantQuota, token.UsedQuota)
+				assert.EqualValues(t, wantQuota, channel.UsedQuota)
+				var entry model.Log
+				require.NoError(t, tx.Where("user_id = ? AND type = ?", user.Id, model.LogTypeConsume).Take(&entry).Error)
+				assert.Equal(t, wantQuota, entry.Quota)
+				assert.Equal(t, tc.stream, entry.IsStream)
+				if tc.timeout {
+					assert.Contains(t, entry.Other, `"end_reason":"timeout"`)
+				}
+			})
+		}
+	})
 	const responseDelta = `{"type":"response.output_text.delta","delta":"hello","output_index":0,"content_index":0}`
 	handleAudio := func(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 		info.RelayMode = relayconstant.RelayModeAudioSpeech
@@ -860,6 +971,9 @@ func TestOpenAIStreamAttemptTimeout(t *testing.T) {
 					require.NoError(t, tx.First(&token, token.Id).Error)
 					assert.Equal(t, balance-wantQuota, user.Quota)
 					assert.Equal(t, balance-wantQuota, token.RemainQuota)
+					require.NoError(t, tx.First(&channel, channel.Id).Error)
+					assert.EqualValues(t, wantQuota, channel.UsedQuota)
+					assert.EqualValues(t, wantQuota, token.UsedQuota)
 					var logEntry model.Log
 					require.NoError(t, tx.Where("user_id = ? AND type = ?", user.Id, model.LogTypeConsume).Last(&logEntry).Error)
 					assert.Equal(t, wantQuota, logEntry.Quota)

@@ -91,6 +91,11 @@ func (p *PriceData) OtherRatioMultiplier() float64 {
 	return multiplier
 }
 
+// FixedPriceQuotaValue returns the request charge before quota conversion.
+func (p *PriceData) FixedPriceQuotaValue(quotaPerUnit float64) float64 {
+	return p.ApplyOtherRatiosToFloat(p.ModelPrice * quotaPerUnit * p.GroupRatioInfo.GroupRatio)
+}
+
 func (p *PriceData) ApplyOtherRatiosToFloat(value float64) float64 {
 	return value * p.OtherRatioMultiplier()
 }
