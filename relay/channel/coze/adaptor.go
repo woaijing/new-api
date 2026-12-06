@@ -1,6 +1,8 @@
 package coze
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +10,9 @@ import (
 	"net/http"
 	"time"
 
+	appcommon "github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -63,10 +68,37 @@ func (a *Adaptor) ConvertRerankRequest(c *gin.Context, relayMode int, request dt
 }
 
 // DoRequest implements channel.Adaptor.
-func (a *Adaptor) DoRequest(c *gin.Context, info *common.RelayInfo, requestBody io.Reader) (any, error) {
+func (a *Adaptor) DoRequest(c *gin.Context, info *common.RelayInfo, requestBody io.Reader) (result any, err error) {
 	if info.IsStream {
 		return channel.DoApiRequest(a, c, info, requestBody)
 	}
+	ctx := c.Request.Context()
+	seconds := min(int64(info.ChannelSetting.AttemptTimeout), dto.MaxChannelTimeoutSeconds)
+	if seconds > 0 {
+		// The submit helper takes its context from the Gin request. Restore
+		// the parent before returning so that a retry gets a fresh deadline.
+		clientRequest := c.Request
+		deadline := errors.New("Upstream request timed out")
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeoutCause(ctx, time.Duration(seconds)*time.Second, deadline)
+		c.Request = clientRequest.WithContext(ctx)
+		defer func() {
+			c.Request = clientRequest
+			if context.Cause(ctx) == deadline {
+				if id := info.GetChannelID(); id > 0 {
+					logger.LogError(ctx, appcommon.LogText("channel #%d timed out after %d seconds (%s)", id, seconds, "attempt_timeout"))
+				}
+				message := deadline.Error()
+				if i18n.Init() == nil {
+					message = i18n.T(c, i18n.MsgRelayChannelTimeout)
+				}
+				result = nil
+				err = types.NewErrorWithStatusCode(errors.New(message), types.ErrorCodeChannelTimeout, http.StatusGatewayTimeout)
+			}
+			cancel()
+		}()
+	}
+
 	// 首先发送创建消息请求，成功后再发送获取消息请求
 	// 发送创建消息请求
 	resp, err := channel.DoApiRequest(a, c, info, requestBody)
@@ -76,6 +108,7 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *common.RelayInfo, requestBody 
 	// 解析 resp
 	var cozeResponse CozeChatResponse
 	respBody, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
 	if err != nil {
 		return nil, err
 	}
@@ -87,18 +120,38 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *common.RelayInfo, requestBody 
 	c.Set("coze_chat_id", cozeResponse.Data.Id)
 	// 轮询检查消息是否完成
 	for {
-		err, isComplete := checkIfChatComplete(a, c, info)
+		err, isComplete := checkIfChatComplete(ctx, a, c, info)
 		if err != nil {
 			return nil, err
-		} else {
-			if isComplete {
-				break
-			}
 		}
-		time.Sleep(time.Second * 1)
+		if isComplete {
+			break
+		}
+		if deadline, bounded := ctx.Deadline(); bounded && time.Until(deadline) <= time.Second {
+			<-ctx.Done()
+			return nil, context.Cause(ctx)
+		}
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, context.Cause(ctx)
+		case <-timer.C:
+		}
 	}
 	// 发送获取消息请求
-	return getChatDetail(a, c, info)
+	detail, err := getChatDetail(ctx, a, c, info)
+	if err != nil || seconds <= 0 {
+		return detail, err
+	}
+	// The attempt owns the upstream body until the message list is read.
+	body, err := io.ReadAll(detail.Body)
+	_ = detail.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	detail.Body = io.NopCloser(bytes.NewReader(body))
+	return detail, nil
 }
 
 // DoResponse implements channel.Adaptor.

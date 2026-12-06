@@ -998,7 +998,7 @@ func TestResponsesStreamOutcomesPreserveAccounting(t *testing.T) {
 	}
 }
 
-func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {
+func TestResponsesHTTPHealthCountsAttempts(t *testing.T) {
 	for _, tc := range []struct {
 		name, code            string
 		firstStatus, attempts int
@@ -1053,8 +1053,8 @@ func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {
 				assert.Empty(t, keys)
 				return
 			}
-			requests, successes := waitPerfCounters(t, 1)
-			assert.Equal(t, int64(1), requests)
+			requests, successes := waitPerfCounters(t, int64(tc.attempts))
+			assert.Equal(t, int64(tc.attempts), requests)
 			if tc.success {
 				assert.Equal(t, int64(1), successes)
 			} else {

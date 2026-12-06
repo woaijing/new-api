@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -18,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
@@ -163,6 +165,31 @@ func TestChannelAttemptTimeoutSettlesInterruptedStream(t *testing.T) {
 	}
 }
 
+func TestRelaySupplierAttemptMetrics(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		affordable bool
+	}{
+		{"timeout", true},
+		{"rate-limit", true},
+		{"canceled", true},
+		{"insufficient", false},
+		{"single", true},
+		{"coze-poll", true},
+		{"coze-detail", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testRelaySupplierRetryBilling(t, "metrics-"+tc.name, tc.affordable)
+		})
+	}
+}
+
+type relayAttemptTestTransport func(*http.Request) (*http.Response, error)
+
+func (transport relayAttemptTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return transport(req)
+}
+
 func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool) {
 	t.Helper()
 
@@ -170,6 +197,7 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 		t.Skip("TEST_POSTGRES_DSN is not configured")
 	}
 	t.Setenv("TEST_TASK_DB_DIALECT", string(common.DatabaseTypePostgreSQL))
+	scenario, metricsTest := strings.CutPrefix(timeout, "metrics-")
 	partial := timeout == "ratio" || timeout == "fixed" || timeout == "expression"
 	streaming := partial || timeout == "stream"
 	if streaming {
@@ -177,7 +205,11 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 		constant.StreamingTimeout = 30
 		t.Cleanup(func() { constant.StreamingTimeout = oldStreamingTimeout })
 	}
-	db, dialect := openTaskDialectDatabase(t, &model.Log{}, &model.User{}, &model.Token{}, &model.Channel{}, &model.Ability{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{})
+	tables := []any{&model.Log{}, &model.User{}, &model.Token{}, &model.Channel{}, &model.Ability{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}}
+	if metricsTest {
+		tables = append(tables, &model.PerfMetric{})
+	}
+	db, dialect := openTaskDialectDatabase(t, tables...)
 	oldDB, oldLogDB := model.DB, model.LOG_DB
 	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
 	oldRedis, oldMemory, oldBatch := common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled
@@ -221,19 +253,22 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(4)
-	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"perf_metrics_setting.enabled": "false"}))
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"perf_metrics_setting.enabled": strconv.FormatBool(metricsTest)}))
 	common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled = false, false, false
 	constant.ErrorLogEnabled, common.LogConsumeEnabled = false, partial
 	common.RetryTimes = 1
 	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"r17-a":"A","r17-b":"B","r17-c":"C"}`))
 	require.NoError(t, setting.UpdateMaxTokenAutoGroups("3"))
 	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"r17-a":1,"r17-b":3,"r17-c":4}`))
-	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"r17-chat":0.01}`))
+	modelName := "r17-chat"
+	if metricsTest {
+		modelName = "t22-" + scenario
+	}
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"`+modelName+`":0.01}`))
 	require.NoError(t, operation_setting.AutomaticRetryStatusCodesFromString("429"))
 	require.NoError(t, i18n.Init())
 	service.InitHttpClient()
 
-	const modelName = "r17-chat"
 	const balance = 100_000
 	const initialReserve = 5_000
 	if timeout == "ratio" || timeout == "expression" {
@@ -323,6 +358,11 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 		channels[i] = model.Channel{Name: group, Group: group, Models: modelName, BaseURL: &baseURL, Key: "test-key", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled, AutoBan: common.GetPointer(0)}
 		if i == 0 {
 			switch timeout {
+			case "metrics-coze-poll", "metrics-coze-detail":
+				channels[i].Type = constant.ChannelTypeCoze
+				channels[i].SetSetting(dto.ChannelSettings{AttemptTimeout: 3})
+			case "metrics-timeout":
+				channels[i].SetSetting(dto.ChannelSettings{AttemptTimeout: 2})
 			case "headers":
 				channels[i].SetSetting(dto.ChannelSettings{ResponseHeaderTimeout: 1})
 			case "body", "stream", "ratio", "fixed", "expression":
@@ -351,7 +391,7 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
-	requestBody := `{"model":"r17-chat","messages":[{"role":"user","content":"hello"}]}`
+	requestBody := `{"model":"` + modelName + `","user":"test-user","messages":[{"role":"user","content":"hello"}]}`
 	if streaming {
 		requestBody = `{"model":"r17-chat","stream":true,"max_tokens":100,"messages":[{"role":"user","content":"hello"}]}`
 	}
@@ -376,6 +416,117 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 	common.SetContextKey(c, constant.ContextKeyTokenCrossGroupRetry, true)
 	common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{BillingPreference: "subscription_only"})
 	require.Nil(t, middleware.SetupContextForSelectedChannel(c, &channels[0], modelName))
+
+	if metricsTest {
+		// Keep long-lived janitors and pooled pgx timers out of the virtual clock.
+		require.NoError(t, model.PurgeSubscriptionPlanCache())
+		sqlDB.SetMaxIdleConns(0)
+		var metricsAt time.Time
+		var polls []time.Duration
+		client := service.GetHttpClient()
+		transport := client.Transport
+		t.Cleanup(func() { client.Transport = transport })
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(c.Request.Context())
+			defer cancel()
+			c.Request = c.Request.WithContext(ctx)
+			metricsAt = time.Now()
+			common.SetContextKey(c, constant.ContextKeyRequestStartTime, metricsAt.Add(-10*time.Second))
+			client.Transport = relayAttemptTestTransport(func(req *http.Request) (*http.Response, error) {
+				if err := req.Context().Err(); err != nil {
+					return nil, err
+				}
+				response := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}}
+				body := `{"id":"test","object":"chat.completion","choices":[{"message":{"role":"assistant","content":"settled"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`
+				if strings.HasPrefix(req.URL.String(), *channels[0].BaseURL+"/") {
+					switch req.URL.Path {
+					case "/v3/chat":
+						hits[0].Add(1)
+						// Start the next selection at the backup group once this provider fails.
+						common.SetContextKey(c, constant.ContextKeyAutoGroupIndex, 1)
+						body = `{"code":0,"data":{"conversation_id":"conversation","id":"chat"}}`
+					case "/v3/chat/retrieve":
+						polls = append(polls, time.Since(metricsAt))
+						body = `{"code":0,"data":{"status":"in_progress"}}`
+						if scenario == "coze-detail" {
+							time.Sleep(2 * time.Second)
+							body = `{"code":0,"data":{"status":"completed"}}`
+						}
+					case "/v3/chat/message/list":
+						reader, writer := io.Pipe()
+						go func() {
+							<-req.Context().Done()
+							_ = writer.CloseWithError(req.Context().Err())
+						}()
+						response.Body = reader
+						return response, nil
+					default:
+						hits[0].Add(1)
+						common.SetContextKey(c, constant.ContextKeyAutoGroupIndex, 1)
+						switch scenario {
+						case "timeout":
+							<-req.Context().Done()
+							return nil, req.Context().Err()
+						case "canceled":
+							cancel()
+							return nil, context.Canceled
+						case "rate-limit", "insufficient":
+							time.Sleep(2 * time.Second)
+							response.StatusCode = http.StatusTooManyRequests
+							body = `{"error":{"message":"rate limited","type":"rate_limit_error"}}`
+						}
+					}
+				} else {
+					hits[1].Add(1)
+				}
+				response.Body = io.NopCloser(strings.NewReader(body))
+				return response, nil
+			})
+			Relay(c, types.RelayFormatOpenAI)
+		})
+		if !affordable || scenario == "canceled" {
+			select {
+			case err := <-refunded:
+				require.NoError(t, err)
+			case <-time.After(3 * time.Second):
+				t.Fatal("billing refund did not finish")
+			}
+		}
+		summaries, err := perfmetrics.QuerySupplierSummaries(t.Context(), metricsAt.Add(-time.Hour).Unix(), metricsAt.Add(time.Hour).Unix())
+		require.NoError(t, err)
+		primary := summaries[perfmetrics.SupplierKey{Model: modelName, Group: groups[0]}]
+		backup := summaries[perfmetrics.SupplierKey{Model: modelName, Group: groups[1]}]
+		assert.EqualValues(t, 1, hits[0].Load())
+		switch scenario {
+		case "single":
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			assert.Equal(t, perfmetrics.SupplierSummary{RequestCount: 1, SuccessRate: 1, AvgLatencyMs: 10_000, AvgTps: 0.1}, primary)
+			assert.Zero(t, backup)
+		case "canceled":
+			assert.Zero(t, primary)
+			assert.Zero(t, backup)
+		case "insufficient":
+			require.Equal(t, http.StatusForbidden, recorder.Code, recorder.Body.String())
+			assert.Equal(t, perfmetrics.SupplierSummary{RequestCount: 1, AvgLatencyMs: 2_000}, primary)
+			assert.Zero(t, backup)
+			assert.Zero(t, hits[1].Load())
+		default:
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			assert.EqualValues(t, 1, hits[1].Load())
+			assert.Equal(t, perfmetrics.SupplierSummary{RequestCount: 1, SuccessRate: 1}, backup)
+			elapsed := int64(2_000)
+			switch scenario {
+			case "coze-poll":
+				assert.Equal(t, []time.Duration{0, time.Second, 2 * time.Second}, polls)
+				elapsed = 3_000
+			case "coze-detail":
+				assert.Equal(t, []time.Duration{0}, polls)
+				elapsed = 3_000
+			}
+			assert.Equal(t, perfmetrics.SupplierSummary{RequestCount: 1, AvgLatencyMs: elapsed}, primary)
+		}
+		return
+	}
 
 	Relay(c, types.RelayFormatOpenAI)
 
