@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
@@ -1267,7 +1268,13 @@ func ValidateAccessToken(token string) (*User, error) {
 // GetUserQuota gets quota from Redis first, falls back to DB if needed
 func GetUserQuota(id int, fromDB bool) (quota int, err error) {
 	if !fromDB && common.RedisEnabled {
-		return getUserQuotaCache(id)
+		if common.RedisHealthy() {
+			return getUserQuotaCache(id)
+		}
+		if !relayBalanceAdmission.acquire(time.Now()) {
+			return 0, ErrRelayDatabaseBusy
+		}
+		defer relayBalanceAdmission.release()
 	}
 	err = DB.Model(&User{}).Where("id = ?", id).Select("quota").Find(&quota).Error
 	if err != nil {

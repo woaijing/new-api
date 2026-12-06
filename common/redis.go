@@ -37,20 +37,33 @@ func InitRedisClient() (err error) {
 		FatalLog(LogText("failed to parse Redis connection string: %s", err.Error()))
 	}
 	opt.PoolSize = GetEnvOrDefault("REDIS_POOL_SIZE", 10)
+	opt.MaxRetries = -1
+	opt.DialTimeout = redisOperationTimeout
+	opt.ReadTimeout = redisOperationTimeout
+	opt.WriteTimeout = redisOperationTimeout
+	opt.PoolTimeout = redisOperationTimeout
+	probe := redis.NewClient(opt)
 	RDB = redis.NewClient(opt)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	_, err = RDB.Ping(ctx).Result()
-	if err != nil {
-		FatalLog(LogText("Redis ping test failed: %s", err.Error()))
+	breaker := &redisBreaker{
+		wake:      make(chan struct{}, 1),
+		threshold: int64(max(1, GetEnvOrDefault("REDIS_FAILURE_THRESHOLD", 3))),
 	}
+	redisHealth = breaker
+	RDB.AddHook(breaker)
+	ctx, cancel := context.WithTimeout(context.Background(), redisOperationTimeout)
+	err = probe.Ping(ctx).Err()
+	cancel()
+	if err != nil {
+		breaker.state.Store(-1)
+		breaker.wake <- struct{}{}
+		SysLog("Redis unavailable at startup, entering degraded mode")
+	}
+	go breaker.probe(probe)
 	if DebugEnabled {
 		SysLog(LogText("Redis connected to %s", opt.Addr))
 		SysLog(LogText("Redis database: %d", opt.DB))
 	}
-	return err
+	return nil
 }
 
 func ParseRedisOption() *redis.Options {
@@ -159,18 +172,45 @@ func RedisHSetObj(key string, obj any, expiration time.Duration) error {
 }
 
 func RedisHGetObj(key string, obj any) error {
+	return RedisHGetObjContext(context.Background(), key, obj)
+}
+
+func RedisHGetObjContext(ctx context.Context, key string, obj any) error {
+	return redisHGetObj(ctx, key, obj, false)
+}
+
+func RedisHGetBalanceObj(ctx context.Context, key string, obj any) error {
+	return redisHGetObj(ctx, key, obj, true)
+}
+
+func redisHGetObj(ctx context.Context, key string, obj any, balance bool) error {
 	if DebugEnabled {
 		SysLog(LogText("Redis HGETALL: key=%s", key))
 	}
-	ctx := context.Background()
 
-	result, err := RDB.HGetAll(ctx, key).Result()
+	var result map[string]string
+	var err error
+	if balance {
+		const script = `
+if (redis.call('HGET', KEYS[1], 'BalanceEpoch') or '0') ~= (redis.call('GET', KEYS[2]) or '0') then
+	return {}
+end
+return redis.call('HGETALL', KEYS[1])`
+		var values []any
+		values, err = RDB.Eval(ctx, script, []string{key, RedisBalanceEpochKey}).Slice()
+		result = make(map[string]string, len(values)/2)
+		for i := 0; i+1 < len(values); i += 2 {
+			result[values[i].(string)] = values[i+1].(string)
+		}
+	} else {
+		result, err = RDB.HGetAll(ctx, key).Result()
+	}
 	if err != nil {
 		return fmt.Errorf("failed to load hash from Redis: %w", err)
 	}
 
 	if len(result) == 0 {
-		return fmt.Errorf("key %s not found in Redis", key)
+		return redis.Nil
 	}
 
 	// Handle both pointer and non-pointer values

@@ -2,6 +2,7 @@ package common
 
 import (
 	"container/list"
+	"hash/maphash"
 	"sync"
 	"time"
 )
@@ -76,10 +77,15 @@ type InMemoryRateLimiter struct {
 	reservations       map[string]int
 	mutex              sync.Mutex
 	expirationDuration time.Duration
+	maxEntries         int
 }
 
 // Init initializes the limiter once. Repeated calls leave the first configuration unchanged.
 func (l *InMemoryRateLimiter) Init(expirationDuration time.Duration) {
+	l.init(expirationDuration, 0)
+}
+
+func (l *InMemoryRateLimiter) init(expirationDuration time.Duration, maxEntries int) {
 	l.mutex.Lock()
 	defer l.mutex.Unlock()
 
@@ -91,6 +97,7 @@ func (l *InMemoryRateLimiter) Init(expirationDuration time.Duration) {
 	l.lru = list.New()
 	l.reservations = make(map[string]int)
 	l.expirationDuration = expirationDuration
+	l.maxEntries = maxEntries
 	if expirationDuration > 0 {
 		go l.clearExpiredItems(time.NewTicker(expirationDuration).C)
 	}
@@ -135,6 +142,9 @@ func (l *InMemoryRateLimiter) deleteExpiredEntries(now time.Time) {
 func (l *InMemoryRateLimiter) touchEntry(key string, now time.Time) *rateLimitEntry {
 	entry, ok := l.store[key]
 	if !ok {
+		if l.maxEntries > 0 && len(l.store) >= l.maxEntries {
+			return nil
+		}
 		entry = &rateLimitEntry{
 			key:        key,
 			lastActive: now,
@@ -155,6 +165,9 @@ func (l *InMemoryRateLimiter) Request(key string, maxRequestNum int, duration in
 
 	now := time.Now()
 	entry := l.touchEntry(key, now)
+	if entry == nil {
+		return false
+	}
 	entry.requests.removeExpired(now.Unix(), duration)
 
 	allowed := entry.requests.length < maxRequestNum
@@ -181,6 +194,9 @@ func (l *InMemoryRateLimiter) Reserve(key string, maxRequests int, duration int6
 
 	now := time.Now()
 	entry := l.touchEntry(key, now)
+	if entry == nil {
+		return nil
+	}
 	entry.requests.removeExpired(now.Unix(), duration)
 	if entry.requests.length+l.reservations[key] >= maxRequests {
 		return nil
@@ -205,7 +221,23 @@ func (r *RateLimitReservation) Complete(success bool) {
 		}
 		if success {
 			now := time.Now()
-			l.touchEntry(r.key, now).requests.append(now.Unix())
+			if entry := l.touchEntry(r.key, now); entry != nil {
+				entry.requests.append(now.Unix())
+			}
 		}
 	})
+}
+
+// ShardedRateLimiter bounds the number of active keys and isolates contention
+// between unrelated subjects during Redis degradation.
+type ShardedRateLimiter struct {
+	shards [256]InMemoryRateLimiter
+}
+
+var rateLimitShardSeed = maphash.MakeSeed()
+
+func (l *ShardedRateLimiter) Shard(key string, expiration time.Duration) *InMemoryRateLimiter {
+	shard := &l.shards[maphash.String(rateLimitShardSeed, key)%uint64(len(l.shards))]
+	shard.init(expiration, 1024)
+	return shard
 }

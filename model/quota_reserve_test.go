@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"database/sql/driver"
 	"errors"
 	"math"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
@@ -488,4 +490,157 @@ func TestUsageBatchRequestUpdatesOnlyBalancesSynchronously(t *testing.T) {
 	assert.EqualValues(t, 2, updates.Load())
 	batchUpdate()
 	assert.EqualValues(t, 4, updates.Load())
+}
+
+type relayFaultHook struct{ down atomic.Bool }
+
+func (h *relayFaultHook) BeforeProcess(ctx context.Context, _ redis.Cmder) (context.Context, error) {
+	if h.down.Load() {
+		return ctx, common.ErrRedisUnavailable
+	}
+	return ctx, nil
+}
+func (*relayFaultHook) AfterProcess(context.Context, redis.Cmder) error { return nil }
+func (h *relayFaultHook) BeforeProcessPipeline(ctx context.Context, _ []redis.Cmder) (context.Context, error) {
+	return h.BeforeProcess(ctx, nil)
+}
+func (*relayFaultHook) AfterProcessPipeline(context.Context, []redis.Cmder) error { return nil }
+
+func TestRelayRedisDegradationPostgres(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN is not configured")
+	}
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{
+		NamingStrategy: schema.NamingStrategy{TablePrefix: "t15_redis_test_"},
+	})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, sqlDB.Close()) })
+	tables := []any{&User{}, &Token{}}
+	require.NoError(t, db.AutoMigrate(tables...))
+	t.Cleanup(func() { assert.NoError(t, db.Migrator().DropTable(tables...)) })
+	previous := DB
+	mainType, logType := common.MainDatabaseType(), common.LogDatabaseType()
+	DB = db
+	common.SetDatabaseTypes(common.DatabaseTypePostgreSQL, logType)
+	initCol()
+	t.Cleanup(func() {
+		DB = previous
+		common.SetDatabaseTypes(mainType, logType)
+		initCol()
+	})
+	redisServer := useUserCacheMiniRedis(t)
+	hook := &relayFaultHook{}
+	common.RDB.AddHook(hook)
+
+	user := createReserveTestUser(t, 10)
+	token := createReserveTestToken(t, 10)
+	require.NoError(t, db.Model(&token).Updates(map[string]any{"user_id": user.Id, "route_strategy": "price_first"}).Error)
+	require.NoError(t, populateUserCache(user))
+	_, err = GetTokenByKey(token.Key, true)
+	require.NoError(t, err)
+
+	ctx := common.WithRedisBudget(context.Background())
+	_, err = ValidateRelayToken(ctx, token.Key)
+	require.NoError(t, err)
+	_, err = GetRelayUserCache(ctx, user.Id)
+	require.NoError(t, err)
+
+	var selects atomic.Int64
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("t15:selects", func(*gorm.DB) {
+		selects.Add(1)
+	}))
+	hook.down.Store(true)
+	ctx = common.WithRedisBudget(context.Background())
+	cached, err := ValidateRelayToken(ctx, token.Key)
+	require.NoError(t, err)
+	assert.Zero(t, cached.RemainQuota)
+	base, err := GetRelayUserCache(ctx, user.Id)
+	require.NoError(t, err)
+	assert.Zero(t, base.Quota)
+	assert.Zero(t, selects.Load())
+
+	cold := createReserveTestToken(t, 10)
+	var group sync.WaitGroup
+	for range 2 {
+		group.Go(func() {
+			_, err := ValidateRelayToken(common.WithRedisBudget(context.Background()), cold.Key)
+			assert.NoError(t, err)
+		})
+	}
+	group.Wait()
+	assert.EqualValues(t, 1, selects.Load())
+
+	for _, reserve := range []func() (bool, error){
+		func() (bool, error) { return TryReserveUserQuota(user.Id, 10) },
+		func() (bool, error) { return TryReserveTokenQuota(token.Id, token.Key, 10, false) },
+	} {
+		var admitted atomic.Int64
+		for range 2 {
+			group.Go(func() {
+				ok, err := reserve()
+				assert.NoError(t, err)
+				if ok {
+					admitted.Add(1)
+				}
+			})
+		}
+		group.Wait()
+		assert.EqualValues(t, 1, admitted.Load())
+	}
+	assert.Equal(t, "10", redisServer.HGet(getUserCacheKey(user.Id), "Quota"))
+	assert.Equal(t, "10", redisServer.HGet(getTokenCacheKey(token.Key), "RemainQuota"))
+
+	// Another node can see the old hashes. It uses the new shared epoch
+	// after the recovering node has published it.
+	require.NoError(t, redisServer.Set(common.RedisBalanceEpochKey, "1"))
+	hook.down.Store(false)
+	ok, err := TryReserveUserQuota(user.Id, 1)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	ok, err = TryReserveTokenQuota(token.Id, token.Key, 1, false)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	assert.Zero(t, getUserQuotaFromDB(t, user.Id))
+	assert.Equal(t, 10, getTokenFromDB(t, token.Id).UsedQuota)
+
+	// Advance the expiry boundary deterministically without a timer. The
+	// database changes bypass local invalidation to model another node.
+	hook.down.Store(true)
+	require.NoError(t, db.Model(&user).Update("status", common.UserStatusDisabled).Error)
+	require.NoError(t, db.Model(&cold).Update("expired_time", common.GetTimestamp()-1).Error)
+	userKey := strconv.Itoa(user.Id)
+	userShard := relayUsers.shard(userKey)
+	userShard.mu.Lock()
+	userEntry := userShard.values[userKey]
+	userEntry.until = time.Now().Add(-time.Second)
+	userShard.values[userKey] = userEntry
+	userShard.mu.Unlock()
+	tokenKey := getTokenCacheKey(cold.Key)
+	tokenShard := relayTokens.shard(tokenKey)
+	tokenShard.mu.Lock()
+	tokenEntry := tokenShard.values[tokenKey]
+	tokenEntry.until = time.Now().Add(-time.Second)
+	tokenShard.values[tokenKey] = tokenEntry
+	tokenShard.mu.Unlock()
+	base, err = GetRelayUserCache(common.WithRedisBudget(context.Background()), user.Id)
+	require.NoError(t, err)
+	assert.Equal(t, common.UserStatusDisabled, base.Status)
+	_, err = ValidateRelayToken(common.WithRedisBudget(context.Background()), cold.Key)
+	assert.ErrorIs(t, err, ErrTokenInvalid)
+}
+
+func TestRelayDatabaseAdmissionBounds(t *testing.T) {
+	now := time.Now()
+	admission := newRelayDBAdmission(10, 2, 1)
+	require.True(t, admission.acquire(now))
+	assert.False(t, admission.acquire(now))
+	admission.release()
+	require.True(t, admission.acquire(now))
+	admission.release()
+	assert.False(t, admission.acquire(now))
+	require.True(t, admission.acquire(now.Add(100*time.Millisecond)))
+	admission.release()
 }
