@@ -142,6 +142,45 @@ func TestRelayLogWriterPostgres(t *testing.T) {
 		require.NoError(t, db.Where("model_name = ?", "queued").Delete(&Log{}).Error)
 	})
 
+	t.Run("partial batch flushes before shutdown", func(t *testing.T) {
+		config := common.LogWriterConfig{Enabled: true, Capacity: 2, BatchSize: 2, Interval: 10 * time.Millisecond, Workers: 1, SpoolDir: t.TempDir()}
+		writer := newLogWriter(config, db, nil)
+		t.Cleanup(func() { stopTestLogWriter(t, writer, 2*time.Second) })
+
+		writer.enqueue(queuedLog{Log: Log{RequestId: "timer-flush", Quota: 17}})
+		require.Eventually(t, func() bool { return writer.written.Load() == 1 }, 2*time.Second, 10*time.Millisecond,
+			"a partial batch should be visible without shutdown or another request")
+		var row Log
+		require.NoError(t, db.Where("request_id = ?", "timer-flush").First(&row).Error)
+		assert.Equal(t, 17, row.Quota)
+	})
+
+	t.Run("ip setting resolved in background", func(t *testing.T) {
+		users := db.Session(&gorm.Session{NewDB: true}).Table("t07_writer_users")
+		require.NoError(t, users.Exec("CREATE TABLE t07_writer_users (id integer PRIMARY KEY, setting text, deleted_at timestamp)").Error)
+		t.Cleanup(func() { assert.NoError(t, users.Migrator().DropTable("t07_writer_users")) })
+		require.NoError(t, users.Exec("INSERT INTO t07_writer_users (id, setting) VALUES (?, ?), (?, ?)",
+			41, `{"record_ip_log":true}`, 42, `{"record_ip_log":false}`).Error)
+
+		config := common.LogWriterConfig{Enabled: true, Capacity: 2, BatchSize: 2, Interval: time.Minute, Workers: 1, SpoolDir: t.TempDir()}
+		writer := newLogWriter(config, db, users)
+		previousWriter := activeLogWriter.Swap(writer)
+		t.Cleanup(func() { activeLogWriter.Store(previousWriter) })
+		for _, userID := range []int{41, 42} {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest("POST", "/", nil)
+			c.Set(common.RequestIdKey, fmt.Sprintf("ip-setting-%d", userID))
+			RecordErrorLog(c, userID, 0, "test", "", "upstream failed", 0, 0, false, "", nil)
+		}
+		stopTestLogWriter(t, writer, 2*time.Second)
+
+		var rows []Log
+		require.NoError(t, db.Where("request_id LIKE ?", "ip-setting-%").Order("user_id").Find(&rows).Error)
+		require.Len(t, rows, 2)
+		assert.Equal(t, "192.0.2.1", rows[0].Ip)
+		assert.Empty(t, rows[1].Ip)
+	})
+
 	t.Run("outage overflow shutdown and replay", func(t *testing.T) {
 		var outage atomic.Bool
 		outage.Store(true)
