@@ -4,16 +4,21 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
 )
 
 func configureTokenAutoGroupsTest(t *testing.T, maxCount string, autoGroups string) {
@@ -231,4 +236,116 @@ func TestGetTokenAutoGroupsReturnsFullFilteredGlobalOrderAndLimit(t *testing.T) 
 	require.NoError(t, common.Unmarshal(response.Data, &data))
 	assert.Equal(t, []string{"vip", "default"}, data.Groups)
 	assert.Equal(t, 1, data.MaxCount)
+}
+
+func TestTokenRouteStrategyValidationAndUpdates(t *testing.T) {
+	configureTokenAutoGroupsTest(t, "5", `["vip","default"]`)
+	user := setupTokenAutoGroupsControllerTest(t)
+	body := baseAutoTokenRequest("strategy")
+	body["route_strategy"] = "speed"
+	ctx, rec := newTokenAutoGroupsAuthenticatedContext(t, http.MethodPost, "/api/token/", body, user.Id)
+	AddToken(ctx)
+	response := decodeAPIResponse(t, rec)
+	require.True(t, response.Success, response.Message)
+	var token model.Token
+	require.NoError(t, model.DB.Where("user_id = ?", user.Id).First(&token).Error)
+	assert.Equal(t, "speed", token.RouteStrategy)
+	assert.Equal(t, "speed", buildMaskedTokenResponse(&token).RouteStrategy)
+
+	body["id"] = token.Id
+	for _, tc := range []struct {
+		group    string
+		strategy any
+		success  bool
+		want     string
+	}{
+		{"auto", nil, true, "speed"},
+		{"auto", "unknown", false, "speed"},
+		{"not-permitted", "balanced", false, "speed"},
+		{"vip", "balanced", true, ""},
+	} {
+		body["group"] = tc.group
+		delete(body, "route_strategy")
+		if tc.strategy != nil {
+			body["route_strategy"] = tc.strategy
+		}
+		ctx, rec = newTokenAutoGroupsAuthenticatedContext(t, http.MethodPut, "/api/token/", body, user.Id)
+		UpdateToken(ctx)
+		assert.Equal(t, tc.success, decodeAPIResponse(t, rec).Success)
+		require.NoError(t, model.DB.Take(&token, token.Id).Error)
+		assert.Equal(t, tc.want, token.RouteStrategy)
+	}
+	delete(body, "id")
+	body["group"] = "not-permitted"
+	ctx, rec = newTokenAutoGroupsAuthenticatedContext(t, http.MethodPost, "/api/token/", body, user.Id)
+	AddToken(ctx)
+	assert.False(t, decodeAPIResponse(t, rec).Success)
+}
+
+func TestSupplierPreferenceAPIValidationAndUpdates(t *testing.T) {
+	configureTokenAutoGroupsTest(t, "5", `[]`)
+	var user *model.User
+	if dsn := os.Getenv("TEST_POSTGRES_DSN"); dsn != "" {
+		db, err := gorm.Open(postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true}), &gorm.Config{})
+		require.NoError(t, err)
+		sqlDB, err := db.DB()
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+		tx := db.Begin()
+		require.NoError(t, tx.Error)
+		t.Cleanup(func() { require.NoError(t, tx.Rollback().Error) })
+		previousDB, previousRedis := model.DB, common.RedisEnabled
+		model.DB, common.RedisEnabled = tx, false
+		t.Cleanup(func() { model.DB, common.RedisEnabled = previousDB, previousRedis })
+		require.NoError(t, tx.AutoMigrate(&model.User{}))
+		user = &model.User{Username: "t09-supplier-preferences", Group: "default", AffCode: "t09sprf"}
+		require.NoError(t, tx.Create(user).Error)
+		t.Log("supplier preference writes verified on PostgreSQL")
+	} else {
+		user = setupTokenAutoGroupsControllerTest(t)
+	}
+	path := "/api/user/supplier-preference"
+	for _, tc := range []struct {
+		name, modelName, group string
+		enabled                any
+		initial                map[string][]string
+		success                bool
+		want                   map[string][]string
+	}{
+		{name: "disable", modelName: "model", group: "vip", enabled: false, success: true, want: map[string][]string{"model": {"vip"}}},
+		{name: "enable", modelName: "model", group: "vip", enabled: true, success: true, initial: map[string][]string{"model": {"vip"}}},
+		{name: "unavailable", modelName: "model", group: "unauthorized", enabled: false},
+		{name: "overlong model", modelName: strings.Repeat("模", 256), group: "vip", enabled: false},
+		{name: "missing enabled", modelName: "model", group: "vip"},
+		{name: "supplier limit", modelName: "model", group: "vip", enabled: false, initial: map[string][]string{
+			"model": {"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p"},
+		}},
+		{name: "model limit", modelName: "extra-model", group: "vip", enabled: false, initial: map[string][]string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.name == "model limit" {
+				for i := range 128 {
+					tc.initial[fmt.Sprintf("model-%d", i)] = []string{"vip"}
+				}
+			}
+			require.NoError(t, model.UpdateUserSetting(user.Id, dto.UserSetting{Language: "ja", DisabledSuppliers: tc.initial}))
+			body := map[string]any{"model": tc.modelName, "group": tc.group}
+			if tc.enabled != nil {
+				body["enabled"] = tc.enabled
+			}
+			ctx, rec := newTokenAutoGroupsAuthenticatedContext(t, http.MethodPut, path, body, user.Id)
+			UpdateSupplierPreference(ctx)
+			assert.Equal(t, tc.success, decodeAPIResponse(t, rec).Success)
+			saved, err := model.GetSelfUserById(user.Id)
+			require.NoError(t, err)
+			var settings dto.UserSetting
+			require.NoError(t, common.UnmarshalJsonStr(buildSelfUserData(saved)["setting"].(string), &settings))
+			assert.Equal(t, "ja", settings.Language)
+			if tc.success {
+				assert.Equal(t, tc.want, settings.DisabledSuppliers)
+			} else {
+				assert.Equal(t, tc.initial, settings.DisabledSuppliers)
+			}
+		})
+	}
 }

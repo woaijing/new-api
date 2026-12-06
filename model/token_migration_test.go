@@ -1,7 +1,10 @@
 package model
 
 import (
+	"bytes"
 	"fmt"
+	"gorm.io/gorm/logger"
+	"log"
 	"os"
 	"strings"
 	"testing"
@@ -290,6 +293,91 @@ func TestMigrateTokenKeyUniquenessPostgreSQL(t *testing.T) {
 			var totalRows int64
 			require.NoError(t, tx.Model(&Token{}).Count(&totalRows).Error)
 			assert.EqualValues(t, 1, totalRows)
+		})
+	}
+}
+
+type tokenBeforeRouteStrategy struct {
+	Id                 int            `json:"id"`
+	UserId             int            `json:"user_id" gorm:"index"`
+	Key                string         `json:"key" gorm:"type:varchar(128);uniqueIndex"`
+	Status             int            `json:"status" gorm:"default:1"`
+	Name               string         `json:"name" gorm:"index" `
+	CreatedTime        int64          `json:"created_time" gorm:"bigint"`
+	AccessedTime       int64          `json:"accessed_time" gorm:"bigint"`
+	ExpiredTime        int64          `json:"expired_time" gorm:"bigint;default:-1"` // -1 means never expired
+	RemainQuota        int            `json:"remain_quota" gorm:"default:0"`
+	UnlimitedQuota     bool           `json:"unlimited_quota"`
+	ModelLimitsEnabled bool           `json:"model_limits_enabled"`
+	ModelLimits        string         `json:"model_limits" gorm:"type:text"`
+	AllowIps           *string        `json:"allow_ips" gorm:"default:''"`
+	UsedQuota          int            `json:"used_quota" gorm:"default:0"` // used quota
+	Group              string         `json:"group" gorm:"default:''"`
+	CrossGroupRetry    bool           `json:"cross_group_retry"` // 跨分组重试，仅auto分组有效
+	AutoGroups         string         `json:"-" gorm:"type:text"`
+	DeletedAt          gorm.DeletedAt `gorm:"index"`
+	// 允许用此令牌查询所属用户的额度；新建令牌默认开启，已有令牌升级后保持关闭
+	AllowUserQuotaQuery bool `json:"allow_user_quota_query"`
+}
+
+func TestPostgreSQLTokenRouteStrategyMigration(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN is not configured")
+	}
+
+	var statements bytes.Buffer
+	db, err := gorm.Open(postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true}), &gorm.Config{Logger: logger.New(
+		log.New(&statements, "", 0), logger.Config{LogLevel: logger.Info},
+	)})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	var version, schema string
+	require.NoError(t, db.Raw("SHOW server_version").Scan(&version).Error)
+	require.NoError(t, db.Raw("SELECT current_schema()").Scan(&schema).Error)
+	require.NotEmpty(t, schema)
+	t.Logf("PostgreSQL %s, schema %s", version, schema)
+
+	for _, name := range []string{"fresh", "upgrade"} {
+		t.Run(name, func(t *testing.T) {
+			tx := db.Begin()
+			require.NoError(t, tx.Error)
+			t.Cleanup(func() { require.NoError(t, tx.Rollback().Error) })
+			tableName := fmt.Sprintf("t09_route_%s_%d", name, time.Now().UnixNano())
+			table := tx.Table(tableName)
+			if name == "upgrade" {
+				require.NoError(t, tx.Table(tableName).AutoMigrate(&tokenBeforeRouteStrategy{}))
+				require.False(t, tx.Table(tableName).Migrator().HasColumn(&Token{}, "route_strategy"))
+				require.NoError(t, tx.Table(tableName).Create(&tokenBeforeRouteStrategy{Key: "legacy", Name: "preserved", Group: "auto", AutoGroups: `["vip"]`}).Error)
+			}
+			statements.Reset()
+			require.NoError(t, table.AutoMigrate(&Token{}))
+			assert.Contains(t, statements.String(), "route_strategy")
+			require.True(t, table.Migrator().HasColumn(&Token{}, "route_strategy"))
+			statements.Reset()
+			require.NoError(t, table.AutoMigrate(&Token{}))
+			assert.NotContains(t, statements.String(), "ALTER TABLE")
+			assert.NotContains(t, statements.String(), "CREATE INDEX")
+			assert.NotContains(t, statements.String(), "DROP INDEX")
+			require.True(t, table.Migrator().HasIndex(&Token{}, db.NamingStrategy.IndexName(tableName, "key")))
+			if name == "upgrade" {
+				var token Token
+				require.NoError(t, tx.Table(tableName).Where(map[string]any{"key": "legacy"}).First(&token).Error)
+				assert.Equal(t, "preserved", token.Name)
+				assert.Equal(t, `["vip"]`, token.AutoGroups)
+				assert.Empty(t, token.RouteStrategy)
+			}
+			require.NoError(t, tx.Table(tableName).Create(&Token{Key: "new", RouteStrategy: "balanced"}).Error)
+			var token Token
+			require.NoError(t, tx.Table(tableName).Where(map[string]any{"key": "new"}).First(&token).Error)
+			assert.Equal(t, "balanced", token.RouteStrategy)
+			err := tx.Transaction(func(duplicateTx *gorm.DB) error {
+				return duplicateTx.Table(tableName).Create(&Token{Key: "new"}).Error
+			})
+			assert.Error(t, err)
+			t.Log("second AutoMigrate emitted no ALTER TABLE, CREATE INDEX or DROP INDEX")
 		})
 	}
 }

@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
@@ -1472,4 +1474,94 @@ func UpdateUserSetting(c *gin.Context) {
 	}
 
 	common.ApiSuccessT(c, "Settings updated", nil)
+}
+
+func UpdateSupplierPreference(c *gin.Context) {
+	const (
+		// Match abilities.model and cap the size of the cached settings document.
+		maxModelLength       = 255
+		maxModels            = 128
+		maxSuppliersPerModel = 16
+	)
+	var request struct {
+		Model   string `json:"model"`
+		Group   string `json:"group"`
+		Enabled *bool  `json:"enabled"`
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 8<<10)
+	if err := c.ShouldBindJSON(&request); err != nil || request.Enabled == nil ||
+		strings.TrimSpace(request.Model) == "" || utf8.RuneCountInString(request.Model) > maxModelLength {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+
+	userID := c.GetInt("id")
+	if userID <= 0 {
+		c.AbortWithStatus(http.StatusUnauthorized)
+		return
+	}
+	for range 5 {
+		var user model.User
+		err := model.DB.WithContext(c.Request.Context()).Select("id", "group", "setting").First(&user, userID).Error
+		if err != nil {
+			common.ApiErrorT(c, "Update failed")
+			return
+		}
+		if !service.IsUserSelectableGroup(user.Group, request.Group) {
+			common.ApiErrorT(c, "Auto group {{group}} is unavailable or unauthorized", map[string]any{"group": request.Group})
+			return
+		}
+		settings := user.GetSetting()
+		disabled := settings.DisabledSuppliers[request.Model]
+		index := slices.Index(disabled, request.Group)
+		changed := (index >= 0) == *request.Enabled
+		if changed && *request.Enabled {
+			disabled = slices.Delete(disabled, index, index+1)
+			if len(disabled) == 0 {
+				delete(settings.DisabledSuppliers, request.Model)
+			} else {
+				settings.DisabledSuppliers[request.Model] = disabled
+			}
+		} else if changed {
+			if (len(disabled) == 0 && len(settings.DisabledSuppliers) >= maxModels) ||
+				len(disabled) >= maxSuppliersPerModel {
+				common.ApiErrorT(c, "Invalid parameters")
+				return
+			}
+			if settings.DisabledSuppliers == nil {
+				settings.DisabledSuppliers = make(map[string][]string)
+			}
+			settings.DisabledSuppliers[request.Model] = append(disabled, request.Group)
+		}
+
+		if changed {
+			settingsRaw := user.Setting
+			// Compare the previous settings document so simultaneous edits to
+			// different models or suppliers cannot overwrite one another.
+			user.SetSetting(settings)
+			update := model.DB.WithContext(c.Request.Context()).Model(&model.User{}).
+				Where(map[string]any{"id": userID, "group": user.Group})
+			if settingsRaw == "" {
+				update = update.Where("(setting IS NULL OR setting = ?)", "")
+			} else {
+				update = update.Where("setting = ?", settingsRaw)
+			}
+			result := update.Update("setting", user.Setting)
+			if result.Error != nil {
+				common.ApiErrorT(c, "Update failed")
+				return
+			}
+			if result.RowsAffected == 0 {
+				continue
+			}
+		}
+		// Also refresh on a no-op so a retry can repair a failed cache publish.
+		if err := model.PublishUserAuthCache(userID); err != nil {
+			common.ApiErrorT(c, "Update failed")
+			return
+		}
+		common.ApiSuccessT(c, "Settings updated", nil)
+		return
+	}
+	common.ApiErrorT(c, "Update failed")
 }

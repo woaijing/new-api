@@ -2,14 +2,21 @@ package service
 
 import (
 	"fmt"
+	"math/rand/v2"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service/supplierstats"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -126,4 +133,144 @@ func TestCacheGetRandomSatisfiedChannelUsesTokenAutoGroupsWhenGlobalAutoIsEmpty(
 	assert.Equal(t, 2102, second.Id)
 	assert.Equal(t, "default", selectedGroup)
 	assert.Equal(t, "default", common.GetContextKeyString(ctx, constant.ContextKeyAutoGroup))
+}
+
+func TestOrderSupplierGroups(t *testing.T) {
+	prices := map[string]float64{"a": 3, "b": 1, "c": 1, "d": 2, "e": 2, "f": 1}
+	metrics := map[string]supplierstats.Stats{
+		"a": {RequestCount: 20, SuccessRate: 0.9, AvgTtftMs: 110},
+		"b": {RequestCount: 20, SuccessRate: 0.9, AvgLatencyMs: 100},
+		"d": {RequestCount: 19, SuccessRate: 1, AvgTtftMs: 1},
+		"e": {RequestCount: 20, SuccessRate: 0.89, AvgTtftMs: 1},
+		"f": {RequestCount: 30, SuccessRate: 1, AvgTtftMs: 112},
+	}
+	options := routeStrategyOptions{minSamples: 20, minSuccess: 0.9, tieRatio: 0.1, priceWeight: 0.5, speedWeight: 0.5}
+	for _, tc := range []struct {
+		name, strategy string
+		groups, want   []string
+		tied           int
+	}{
+		{name: "manual", strategy: "manual", groups: []string{"e", "a", "b"}, want: []string{"e", "a", "b"}},
+		{name: "legacy", groups: []string{"a", "b"}, want: []string{"a", "b"}},
+		{name: "stable price", strategy: "price", groups: []string{"a", "c", "b", "f"}, want: []string{"c", "b", "f", "a"}},
+		{name: "speed reliability and tie", strategy: "speed", groups: []string{"a", "c", "b", "e", "d", "f"}, want: []string{"a", "b", "f", "c", "e", "d"}, tied: 2},
+		{name: "balanced price and speed", strategy: "balanced", groups: []string{"a", "c", "b", "e"}, want: []string{"c", "b", "e", "a"}, tied: 2},
+		{name: "no reliable sample", strategy: "speed", groups: []string{"d", "c", "e"}, want: []string{"c", "d", "e"}},
+		{name: "one", strategy: "speed", groups: []string{"e"}, want: []string{"e"}},
+		{name: "empty", strategy: "balanced"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			random := rand.New(rand.NewPCG(1, 2))
+			var tied int
+			got := orderSupplierGroups(tc.strategy, "model", "user", tc.groups,
+				func(user, group, model string) float64 {
+					assert.Equal(t, "user", user)
+					assert.Equal(t, "model", model)
+					return prices[group]
+				}, func(model, group string) (supplierstats.Stats, bool) {
+					assert.Equal(t, "model", model)
+					metric, ok := metrics[group]
+					return metric, ok
+				}, options, func(n int, swap func(int, int)) {
+					tied = n
+					random.Shuffle(n, swap)
+				})
+			assert.Equal(t, tc.tied, tied)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestSupplierRoutingOrderSurvivesRetries(t *testing.T) {
+	db := setupChannelSelectAutoGroupsTest(t)
+	const modelName = "supplier-retry"
+	createChannelSelectAutoGroupsChannel(t, db, 2101, "vip", modelName)
+	createChannelSelectAutoGroupsChannel(t, db, 2102, "default", modelName)
+	model.InitChannelCache()
+	common.RetryTimes = 4
+
+	ctx := newRequestAutoGroupsContext()
+	common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+	common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, []string{"vip", "default"})
+	common.SetContextKey(ctx, constant.ContextKeyTokenRouteStrategy, "speed")
+	latencies := map[string]int64{"default": 100, "vip": 300}
+	rank := func(strategy, modelName, userGroup string, groups []string) []string {
+		return orderSupplierGroups(strategy, modelName, userGroup, groups,
+			func(_, _, _ string) float64 { return 1 },
+			func(_, group string) (supplierstats.Stats, bool) {
+				return supplierstats.Stats{RequestCount: 20, SuccessRate: 1, AvgTtftMs: latencies[group]}, true
+			}, routeStrategyOptions{minSamples: 20, minSuccess: 0.9, tieRatio: 0.1}, rand.Shuffle)
+	}
+	require.Equal(t, []string{"default", "vip"}, requestSupplierGroupOrder(ctx, modelName, rank).allowed)
+
+	param := &RetryParam{Ctx: ctx, TokenGroup: "auto", ModelName: modelName}
+	for attempt := range 4 {
+		if attempt == 1 {
+			latencies["default"], latencies["vip"] = 300, 100
+			assert.Equal(t, []string{"vip", "default"}, rank("speed", modelName, "default", []string{"default", "vip"}))
+		}
+		channel, group, err := CacheGetRandomSatisfiedChannel(param)
+		require.NoError(t, err)
+		require.NotNil(t, channel)
+		assert.Equal(t, "default", group)
+		assert.Equal(t, []string{"default", "vip"}, requestSupplierGroupOrder(ctx, modelName, rank).allowed)
+		param.IncreaseRetry()
+	}
+}
+
+func TestSupplierRoutingPreferencesAndAffinity(t *testing.T) {
+	db := setupChannelSelectAutoGroupsTest(t)
+	const modelName = "supplier-affinity"
+	createChannelSelectAutoGroupsChannel(t, db, 2111, "vip", modelName)
+	createChannelSelectAutoGroupsChannel(t, db, 2112, "default", modelName)
+	model.InitChannelCache()
+
+	setting := operation_setting.GetChannelAffinitySetting()
+	saved := *setting
+	t.Cleanup(func() { *setting = saved })
+	rule := operation_setting.ChannelAffinityRule{
+		Name: "supplier-affinity-rule", ModelRegex: []string{"^supplier-affinity$"},
+		KeySources:      []operation_setting.ChannelAffinityKeySource{{Type: "request_header", Key: "X-Affinity-Key"}},
+		IncludeRuleName: true,
+	}
+	setting.Enabled = true
+	setting.Rules = []operation_setting.ChannelAffinityRule{rule}
+
+	queries := 0
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("supplier_test_query_count", func(*gorm.DB) { queries++ }))
+	for _, tc := range []struct {
+		name     string
+		disabled []string
+		want     int
+	}{
+		{name: "closed affinity supplier", disabled: []string{"vip"}, want: 2112},
+		{name: "all disabled", disabled: []string{"default", "vip"}},
+		{name: "reopened affinity supplier", want: 2111},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := buildChannelAffinityCacheKeySuffix(rule, modelName, "auto", tc.name)
+			cache := getChannelAffinityCache()
+			require.NoError(t, cache.SetWithTTL(key, 2111, time.Minute))
+			t.Cleanup(func() { _, _ = cache.DeleteMany([]string{key}) })
+			ctx := newRequestAutoGroupsContext()
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			ctx.Request.Header.Set("X-Affinity-Key", tc.name)
+			common.SetContextKey(ctx, constant.ContextKeyUserGroup, "default")
+			common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, []string{"vip", "default"})
+			common.SetContextKey(ctx, constant.ContextKeyTokenRouteStrategy, "price")
+			common.SetContextKey(ctx, constant.ContextKeyUserSetting, dto.UserSetting{DisabledSuppliers: map[string][]string{modelName: tc.disabled}})
+			channel, _, err := SelectChannelForRequest(ctx, modelName, &RetryParam{Ctx: ctx, TokenGroup: "auto", ModelName: modelName})
+			if tc.want == 0 {
+				require.NotNil(t, err)
+				assert.Equal(t, http.StatusForbidden, err.StatusCode)
+				require.NoError(t, i18n.Init())
+				assert.Contains(t, i18n.T(ctx, err.MessageID), "Model Marketplace")
+				return
+			}
+			require.Nil(t, err)
+			require.NotNil(t, channel)
+			assert.Equal(t, tc.want, channel.Id)
+		})
+	}
+	assert.Zero(t, queries)
 }

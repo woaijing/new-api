@@ -38,6 +38,10 @@ const (
 	dashboardCredentialPAT
 )
 
+func init() {
+	accessTokenRouteRules["PUT /api/user/supplier-preference"] = accessTokenScopeRule("profile:write")
+}
+
 func validUserInfo(username string, role int) bool {
 	// check username is empty
 	if strings.TrimSpace(username) == "" {
@@ -701,6 +705,7 @@ func SetupContextForToken(c *gin.Context, token *model.Token, parts ...string) e
 	}
 	common.SetContextKey(c, constant.ContextKeyTokenGroup, token.Group)
 	common.SetContextKey(c, constant.ContextKeyTokenCrossGroupRetry, token.CrossGroupRetry)
+	common.SetContextKey(c, constant.ContextKeyTokenRouteStrategy, token.RouteStrategy)
 	if token.AutoGroups != "" {
 		autoGroups, err := token.GetAutoGroups()
 		if err != nil {
