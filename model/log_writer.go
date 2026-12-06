@@ -15,11 +15,16 @@ import (
 	"sync/atomic"
 	"time"
 
+	chproto "github.com/ClickHouse/ch-go/proto"
 	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/QuantumNous/new-api/common"
+	sqlitedriver "github.com/glebarez/go-sqlite"
+	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
+	sqlitecodes "modernc.org/sqlite/lib"
 )
 
 const logWriteTimeout = 3 * time.Second
@@ -44,6 +49,7 @@ type LogWriterStats struct {
 	Written  uint64 `json:"written"`
 	Retries  uint64 `json:"retries"`
 	Spooled  uint64 `json:"spooled"`
+	Isolated uint64 `json:"isolated"`
 	Queued   int64  `json:"queued"`
 }
 
@@ -69,6 +75,7 @@ type logWriter struct {
 	written  atomic.Uint64
 	retries  atomic.Uint64
 	spooled  atomic.Uint64
+	isolated atomic.Uint64
 	queued   atomic.Int64
 	lost     atomic.Int64
 }
@@ -105,6 +112,7 @@ func GetLogWriterStats() LogWriterStats {
 			Written:  w.written.Load(),
 			Retries:  w.retries.Load(),
 			Spooled:  w.spooled.Load(),
+			Isolated: w.isolated.Load(),
 			Queued:   w.queued.Load(),
 		}
 	}
@@ -146,6 +154,7 @@ func (w *logWriter) enqueue(entry queuedLog) {
 	}
 	id := uuid.New()
 	entry.Key = id.String()
+	entry.Log.truncateRelayFields(w.db.Dialector.Name())
 	w.enqueued.Add(1)
 	w.queued.Add(1)
 	queue := w.queues[int(id[0])%len(w.queues)]
@@ -238,7 +247,7 @@ func (w *logWriter) flushBatch(batch []queuedLog) {
 	}
 	w.resolveLogIPs(w.writeCtx, batch)
 	for delay := 50 * time.Millisecond; w.writeCtx.Err() == nil; delay = min(delay*2, 2*time.Second) {
-		if err := w.insert(batch); err == nil {
+		if err := w.insertOrIsolate(batch); err == nil {
 			w.queued.Add(-int64(len(batch)))
 			return
 		} else if delay == 50*time.Millisecond {
@@ -281,6 +290,9 @@ func (w *logWriter) resolveLogIPs(ctx context.Context, batch []queuedLog) {
 		for i := range batch {
 			if batch[i].candidateIP != "" && seen[batch[i].Log.UserId] {
 				batch[i].Log.Ip = batch[i].candidateIP
+				if w.db.Dialector.Name() == "mysql" {
+					batch[i].Log.Ip = truncateLogString(batch[i].Log.Ip, 191)
+				}
 			}
 		}
 	}
@@ -325,6 +337,57 @@ func (w *logWriter) insert(batch []queuedLog) error {
 	return result.Error
 }
 
+// Split only on data or constraint errors. An unavailable or misconfigured
+// database must keep its batches eligible for retry.
+func isRelayLogRowError(err error) bool {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return strings.HasPrefix(pgErr.Code, "22") || strings.HasPrefix(pgErr.Code, "23")
+	}
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) {
+		switch mysqlErr.Number {
+		case 1048, 1062, 1264, 1292, 1366, 1406, 1451, 1452, 3819:
+			// Null, duplicate, out of range, invalid value, length, FK or check.
+			return true
+		}
+	}
+	var sqliteErr *sqlitedriver.Error
+	if errors.As(err, &sqliteErr) {
+		switch sqliteErr.Code() & 0xff {
+		case sqlitecodes.SQLITE_CONSTRAINT, sqlitecodes.SQLITE_MISMATCH, sqlitecodes.SQLITE_TOOBIG:
+			return true
+		}
+	}
+	var chErr *clickhouse.Exception
+	if errors.As(err, &chErr) {
+		switch chproto.Error(chErr.Code) {
+		case chproto.ErrViolatedConstraint, chproto.ErrSizeOfFixedStringDoesntMatch,
+			chproto.ErrValueIsOutOfRangeOfDataType, chproto.ErrCannotInsertNullInOrdinaryColumn:
+			return true
+		}
+	}
+	return false
+}
+
+func (w *logWriter) insertOrIsolate(batch []queuedLog) error {
+	err := w.insert(batch)
+	if err == nil {
+		return nil
+	}
+	if !isRelayLogRowError(err) {
+		return sanitizeDBError(err)
+	}
+	if len(batch) > 1 {
+		mid := len(batch) / 2
+		return errors.Join(w.insertOrIsolate(batch[:mid]), w.insertOrIsolate(batch[mid:]))
+	}
+	if err := w.spoolBatch(batch, filepath.Join(w.config.SpoolDir, "isolated"), batch[0].Key+".jsonl"); err != nil {
+		return fmt.Errorf("isolate relay log %s: %w", batch[0].Key, err)
+	}
+	return nil
+}
+
 func (w *logWriter) spillOverflow() {
 	batch := make([]queuedLog, 0, w.config.BatchSize)
 	for {
@@ -359,7 +422,7 @@ func (w *logWriter) spillOverflow() {
 
 func (w *logWriter) persist(batch []queuedLog) {
 	for delay := 50 * time.Millisecond; ; delay = min(delay*2, time.Second) {
-		if err := w.spoolBatch(batch); err == nil {
+		if err := w.spoolBatch(batch, w.config.SpoolDir, ""); err == nil {
 			w.spooled.Add(uint64(len(batch)))
 			w.queued.Add(-int64(len(batch)))
 			return
@@ -375,13 +438,12 @@ func (w *logWriter) persist(batch []queuedLog) {
 	}
 }
 
-// Each file is one immutable retry batch. Rename publishes it only after the
-// final JSON line is written and synced, so replay cannot see a partial batch.
-func (w *logWriter) spoolBatch(batch []queuedLog) error {
-	if err := os.MkdirAll(w.config.SpoolDir, 0700); err != nil {
+// Publish an immutable file only after the final JSON line is written and synced.
+func (w *logWriter) spoolBatch(batch []queuedLog, dir, isolationName string) error {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(w.config.SpoolDir, "relay-*.tmp")
+	file, err := os.CreateTemp(dir, "relay-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -407,6 +469,17 @@ func (w *logWriter) spoolBatch(batch []queuedLog) error {
 		return err
 	}
 	if err := file.Close(); err != nil {
+		return err
+	}
+	if isolationName != "" {
+		// Publish once per write ID, including after an interrupted replay.
+		err := os.Link(file.Name(), filepath.Join(dir, isolationName))
+		if errors.Is(err, os.ErrExist) {
+			return nil
+		}
+		if err == nil {
+			w.isolated.Add(1)
+		}
 		return err
 	}
 	return os.Rename(file.Name(), strings.TrimSuffix(file.Name(), ".tmp")+".jsonl")
@@ -442,11 +515,11 @@ func (w *logWriter) replay() error {
 	if err != nil {
 		return err
 	}
-	var fileErrors error
+	var firstErr error
 	for _, entry := range files {
 		select {
 		case <-w.stop:
-			return fileErrors
+			return firstErr
 		default:
 		}
 		name := entry.Name()
@@ -455,18 +528,17 @@ func (w *logWriter) replay() error {
 		}
 		path := filepath.Join(w.config.SpoolDir, name)
 		batch, err := readLogSpool(path)
-		if err != nil {
-			fileErrors = errors.Join(fileErrors, err)
-			continue
+		if err == nil {
+			err = w.insertOrIsolate(batch)
 		}
-		if err := w.insert(batch); err != nil {
-			return errors.Join(fileErrors, err)
+		if err == nil {
+			err = os.Remove(path)
 		}
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			fileErrors = errors.Join(fileErrors, err)
+		if firstErr == nil && err != nil && !errors.Is(err, os.ErrNotExist) {
+			firstErr = fmt.Errorf("%s: %w", name, err)
 		}
 	}
-	return fileErrors
+	return firstErr
 }
 
 func readLogSpool(path string) ([]queuedLog, error) {
