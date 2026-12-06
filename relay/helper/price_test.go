@@ -864,6 +864,7 @@ func TestSupplierModelRatioAccounting(t *testing.T) {
 	if dsn == "" {
 		t.Skip("TEST_POSTGRES_DSN is not configured")
 	}
+	require.NoError(t, i18n.Init())
 	db, err := gorm.Open(postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true}), &gorm.Config{})
 	require.NoError(t, err)
 	sqlDB, err := db.DB()
@@ -876,7 +877,7 @@ func TestSupplierModelRatioAccounting(t *testing.T) {
 	tx := db.Begin()
 	require.NoError(t, tx.Error)
 	t.Cleanup(func() { require.NoError(t, tx.Rollback().Error) })
-	require.NoError(t, tx.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.Log{}, &model.Option{}, &model.SystemTask{}, &model.UserSubscription{}))
+	require.NoError(t, tx.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.Log{}, &model.Option{}, &model.SystemTask{}, &model.UserSubscription{}, &model.SubscriptionPlan{}, &model.SubscriptionPreConsumeRecord{}))
 	oldDB, oldLog := model.DB, model.LOG_DB
 	oldMainType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
 	oldLogEnabled := common.LogConsumeEnabled
@@ -899,8 +900,14 @@ func TestSupplierModelRatioAccounting(t *testing.T) {
 	common.SetDatabaseTypes(common.DatabaseTypePostgreSQL, common.DatabaseTypePostgreSQL)
 	common.LogConsumeEnabled = true
 	common.RedisEnabled, common.BatchUpdateEnabled = false, false
+	t.Setenv("LOG_WRITER_BATCH_ENABLED", "true")
+	t.Setenv("LOG_WRITER_WORKERS", "1")
+	t.Setenv("LOG_WRITER_FLUSH_MS", "1")
+	t.Setenv("LOG_WRITER_SPOOL_DIR", t.TempDir())
+	model.StartLogWriter()
+	t.Cleanup(model.StopLogWriter)
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
-		"group_ratio_setting.group_ratio": `{"supplierA":1,"supplierB":1}`,
+		"group_ratio_setting.group_ratio": `{"supplierA":1,"supplierB":1,"supplierLow":1,"supplierFree":0}`,
 		"billing_setting.billing_mode":    `{"supplier-expr":"tiered_expr"}`,
 		"billing_setting.billing_expr":    `{"supplier-expr":"tier(\"base\", p * 4)"}`,
 	}))
@@ -908,7 +915,8 @@ func TestSupplierModelRatioAccounting(t *testing.T) {
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"supplier-call":0.01}`))
 	operation_setting.GetQuotaSetting().PreConsumeMultiplier = 1
 	operation_setting.GetQuotaSetting().TrustQuotaUSD = 0
-	const ratios = `{"supplierA":{"supplier-token":2,"supplier-call":2,"supplier-expr":2},"supplierB":{"supplier-token":3}}`
+	operation_setting.GetQuotaSetting().EnableFreeModelPreConsume = false
+	const ratios = `{"supplierA":{"supplier-token":2,"supplier-call":2,"supplier-expr":2},"supplierB":{"supplier-token":3,"supplier-call":3,"supplier-expr":3},"supplierLow":{"supplier-token":1,"supplier-call":1,"supplier-expr":1},"supplierFree":{"supplier-token":0}}`
 	require.NoError(t, model.UpdateOption(ratio_setting.GroupModelRatioOption, ratios))
 	var stored model.Option
 	require.NoError(t, tx.First(&stored, "key = ?", ratio_setting.GroupModelRatioOption).Error)
@@ -927,15 +935,20 @@ func TestSupplierModelRatioAccounting(t *testing.T) {
 
 	const balance = 100_000
 	for index, tc := range []struct {
-		name, model       string
-		reserved, settled int
-		retry             bool
+		name, model, from, to     string
+		reserved, topped, settled int
+		subscriptionLimit         int64
 	}{
-		{"token", "supplier-token", 400, 400, false},
-		{"token with model modifier", "supplier-token@temperature:0.2", 400, 400, false},
-		{"fixed call", "supplier-call", 10_000, 10_000, false},
-		{"expression", "supplier-expr", 400, 400, false},
-		{"retry to higher priced supplier", "supplier-token", 400, 600, true},
+		{"token", "supplier-token", "supplierA", "", 400, 400, 400, 0},
+		{"token with model modifier", "supplier-token@temperature:0.2", "supplierA", "", 400, 400, 400, 0},
+		{"fixed call", "supplier-call", "supplierA", "", 10_000, 10_000, 10_000, 0},
+		{"expression", "supplier-expr", "supplierA", "", 400, 400, 400, 0},
+		{"token retry to higher priced supplier", "supplier-token", "supplierLow", "supplierB", 200, 600, 600, 0},
+		{"fixed call retry to higher priced supplier", "supplier-call", "supplierLow", "supplierB", 5_000, 15_000, 15_000, 0},
+		{"expression retry to higher priced supplier", "supplier-expr", "supplierLow", "supplierB", 200, 600, 600, 0},
+		{"subscription cannot cover retry", "supplier-token", "supplierLow", "supplierB", 200, 200, 0, 400},
+		{"free to paid", "supplier-token", "supplierFree", "supplierA", 0, 400, 400, 0},
+		{"paid to cheaper", "supplier-token", "supplierB", "supplierLow", 600, 600, 200, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			user := model.User{Username: fmt.Sprintf("t04-billing-%d", index), AffCode: fmt.Sprintf("t04%d", index), Quota: balance, Status: common.UserStatusEnabled}
@@ -947,32 +960,94 @@ func TestSupplierModelRatioAccounting(t *testing.T) {
 			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 			info := &relaycommon.RelayInfo{
-				OriginModelName: tc.model, UserGroup: "default", UsingGroup: "supplierA", StartTime: time.Now(),
+				OriginModelName: tc.model, UserGroup: "default", UsingGroup: tc.from, StartTime: time.Now(),
 				UserId: user.Id, TokenId: token.Id, TokenKey: token.Key,
 				ChannelMeta:         &relaycommon.ChannelMeta{ChannelId: channel.Id},
 				BillingRequestInput: &billingexpr.RequestInput{},
 			}
+			info.RequestId = fmt.Sprintf("t17-billing-%d", user.Id)
+			info.UserSetting.BillingPreference = "wallet_only"
+			var subscription model.UserSubscription
+			if tc.subscriptionLimit > 0 {
+				info.UserSetting.BillingPreference = "subscription_only"
+				plan := model.SubscriptionPlan{Title: "T17 subscription"}
+				require.NoError(t, tx.Create(&plan).Error)
+				subscription = model.UserSubscription{
+					UserId: user.Id, PlanId: plan.Id, AmountTotal: tc.subscriptionLimit,
+					Status: "active", StartTime: time.Now().Unix(), EndTime: time.Now().Add(time.Hour).Unix(),
+				}
+				require.NoError(t, tx.Create(&subscription).Error)
+			}
 			price, err := ModelPriceHelper(ctx, info, 100, &types.TokenCountMeta{})
 			require.NoError(t, err)
 			require.Equal(t, tc.reserved, price.QuotaToPreConsume)
-			require.Nil(t, service.PreConsumeBilling(ctx, price.QuotaToPreConsume, info))
-			require.Equal(t, tc.reserved, info.Billing.GetPreConsumedQuota())
-			wantGroup, wantRatio := "supplierA", 2.0
-			if tc.retry {
+			if price.FreeModel {
+				require.Nil(t, info.Billing)
+			} else {
+				require.Nil(t, service.PreConsumeBilling(ctx, price.QuotaToPreConsume, info))
+				require.Equal(t, tc.reserved, info.Billing.GetPreConsumedQuota())
+			}
+			wantGroup := tc.from
+			if tc.to != "" {
 				response, err := supplierA.Client().Get(supplierA.URL)
 				require.NoError(t, err)
 				require.NoError(t, response.Body.Close())
 				require.Equal(t, http.StatusTooManyRequests, response.StatusCode)
-				wantGroup, wantRatio = "supplierB", 3
+				wantGroup = tc.to
 				common.SetContextKey(ctx, constant.ContextKeyAutoGroup, wantGroup)
 				info.PriceData.GroupRatioInfo = HandleGroupRatio(ctx, info)
-				require.Nil(t, service.PrepareTieredBillingForSelectedGroup(ctx, info))
+				apiErr := PrepareBillingForSelectedGroup(ctx, info)
+				if tc.subscriptionLimit > 0 {
+					require.NotNil(t, apiErr)
+					assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+					assert.Equal(t, types.ErrorCodeInsufficientUserQuota, apiErr.GetErrorCode())
+					require.Equal(t, tc.reserved, info.Billing.GetPreConsumedQuota())
+					require.NoError(t, tx.First(&subscription, subscription.Id).Error)
+					assert.EqualValues(t, tc.reserved, subscription.AmountUsed)
+					require.NoError(t, tx.First(&user, user.Id).Error)
+					assert.Equal(t, balance, user.Quota)
+					// Refund and the fixture share a transaction connection. Wait
+					// for the refund's final update before reading that connection.
+					refundDone := make(chan error, 1)
+					require.NoError(t, tx.Callback().Update().After("*").Register("t17:token_refund", func(db *gorm.DB) {
+						if db.Statement.Table == "tokens" {
+							select {
+							case refundDone <- db.Error:
+							default:
+							}
+						}
+					}))
+					info.Billing.Refund(ctx)
+					select {
+					case err := <-refundDone:
+						require.NoError(t, err)
+					case <-time.After(3 * time.Second):
+						t.Fatal("billing refund did not restore token quota")
+					}
+					require.NoError(t, tx.First(&token, token.Id).Error)
+					assert.Equal(t, balance, token.RemainQuota)
+					require.NoError(t, tx.First(&subscription, subscription.Id).Error)
+					assert.Zero(t, subscription.AmountUsed)
+					require.NoError(t, tx.First(&user, user.Id).Error)
+					assert.Equal(t, balance, user.Quota)
+					return
+				}
+				require.Nil(t, apiErr)
+				require.NotNil(t, info.Billing)
+				require.False(t, info.PriceData.FreeModel)
+				require.Equal(t, tc.topped, info.Billing.GetPreConsumedQuota())
+				require.NoError(t, tx.First(&user, user.Id).Error)
+				require.Equal(t, balance-tc.topped, user.Quota)
 				response, err = supplierB.Client().Get(supplierB.URL)
 				require.NoError(t, err)
 				require.NoError(t, response.Body.Close())
 				require.Equal(t, http.StatusOK, response.StatusCode)
 			}
 			service.PostTextConsumeQuota(ctx, info, &dto.Usage{PromptTokens: 100, TotalTokens: 100}, nil)
+			require.Eventually(t, func() bool {
+				return model.GetLogWriterStats().Queued == 0
+			}, 3*time.Second, time.Millisecond)
+			require.Zero(t, model.GetLogWriterStats().Spooled)
 			require.NoError(t, tx.First(&user, user.Id).Error)
 			assert.Equal(t, balance-tc.settled, user.Quota)
 			require.NoError(t, tx.First(&token, token.Id).Error)
@@ -983,6 +1058,7 @@ func TestSupplierModelRatioAccounting(t *testing.T) {
 			assert.Equal(t, wantGroup, log.Group)
 			var other map[string]any
 			require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+			wantRatio := map[string]float64{"supplierA": 2, "supplierB": 3, "supplierLow": 1}[wantGroup]
 			assert.Equal(t, wantRatio, other["group_ratio"])
 			assert.Equal(t, "group_model", other["group_ratio_source"])
 		})

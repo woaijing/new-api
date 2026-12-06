@@ -3,6 +3,7 @@ package helper
 import (
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -47,6 +48,51 @@ func handleGroupRatioForModel(ctx *gin.Context, relayInfo *relaycommon.RelayInfo
 	return service.ResolveGroupRatio(relayInfo.UserGroup, relayInfo.UsingGroup, modelName)
 }
 
+const legacyPreConsumeEstimateKey = "legacy_pre_consume_estimate"
+
+type legacyPreConsumeEstimate struct {
+	groupRatio        float64
+	preConsumedTokens float64
+}
+
+func (estimate legacyPreConsumeEstimate) quota(price hosttypes.PriceData) (int, error) {
+	groupRatio := price.GroupRatioInfo.GroupRatio
+	if price.UsePrice {
+		return common.QuotaFromFloatStrict(price.ApplyOtherRatiosToFloat(price.ModelPrice * common.QuotaPerUnit * groupRatio))
+	}
+	return common.QuotaFromFloatStrict(estimate.preConsumedTokens * (price.ModelRatio * groupRatio))
+}
+
+// PrepareBillingForSelectedGroup reprices the reservation before forwarding.
+func PrepareBillingForSelectedGroup(c *gin.Context, info *relaycommon.RelayInfo) *types.NewAPIError {
+	if info.TieredBillingSnapshot != nil {
+		return service.PrepareTieredBillingForSelectedGroup(c, info)
+	}
+	// Image billing reserves after the adaptor resolves the final outbound
+	// quantity and the per-attempt request ratios.
+	if _, image := info.Request.(*dto.ImageRequest); image {
+		return nil
+	}
+	value, _ := c.Get(legacyPreConsumeEstimateKey)
+	estimate, ok := value.(legacyPreConsumeEstimate)
+	price := &info.PriceData
+	groupRatio := price.GroupRatioInfo.GroupRatio
+	if !ok || estimate.groupRatio == groupRatio {
+		return nil
+	}
+	quota, err := estimate.quota(*price)
+	if err != nil {
+		return types.NewErrorWithStatusCode(err, types.ErrorCodeModelPriceError, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
+	estimate.groupRatio = groupRatio
+	c.Set(legacyPreConsumeEstimateKey, estimate)
+	paid := groupRatio != 0 && (price.UsePrice && price.ModelPrice != 0 || !price.UsePrice && price.ModelRatio != 0)
+	if !paid {
+		return nil
+	}
+	return service.ReserveBillingForSelectedGroup(c, info, quota)
+}
+
 func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens int, meta *types.TokenCountMeta) (hosttypes.PriceData, error) {
 	if info != nil {
 		if matched := resolveBillingModelName(info.GetOriginModelName()); matched != "" && matched != info.OriginModelName {
@@ -75,12 +121,14 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 	var audioRatio float64
 	var audioCompletionRatio float64
 	var freeModel bool
+	estimate := legacyPreConsumeEstimate{groupRatio: groupRatioInfo.GroupRatio}
 	if !usePrice {
 		preConsumeMultiplier, err := operation_setting.InputPreConsumeMultiplier()
 		if err != nil {
 			return hosttypes.PriceData{}, err
 		}
 		preConsumedTokens := float64(promptTokens) * preConsumeMultiplier
+		estimate.preConsumedTokens = preConsumedTokens
 		var success bool
 		var matchName string
 		modelRatio, success, matchName = ratio_setting.GetModelRatio(billingModelName)
@@ -103,8 +151,7 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 		imageRatio, _ = ratio_setting.GetImageRatio(billingModelName)
 		audioRatio = ratio_setting.GetAudioRatio(billingModelName)
 		audioCompletionRatio = ratio_setting.GetAudioCompletionRatio(billingModelName)
-		ratio := modelRatio * groupRatioInfo.GroupRatio
-		quota, err := common.QuotaFromFloatStrict(preConsumedTokens * ratio)
+		quota, err := estimate.quota(hosttypes.PriceData{ModelRatio: modelRatio, GroupRatioInfo: groupRatioInfo})
 		if err != nil {
 			return hosttypes.PriceData{}, err
 		}
@@ -179,8 +226,7 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 		}
 	}
 	if usePrice {
-		quotaToPreConsume := priceData.ApplyOtherRatiosToFloat(modelPrice * common.QuotaPerUnit * groupRatioInfo.GroupRatio)
-		quota, err := common.QuotaFromFloatStrict(quotaToPreConsume)
+		quota, err := estimate.quota(priceData)
 		if err != nil {
 			return hosttypes.PriceData{}, err
 		}
@@ -191,6 +237,7 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 		logger.LogDebug(c, "model_price_helper result: %s", priceData.ToSetting())
 	}
 	info.PriceData = priceData
+	c.Set(legacyPreConsumeEstimateKey, estimate)
 	return priceData, nil
 }
 
