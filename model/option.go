@@ -1,6 +1,7 @@
 package model
 
 import (
+	"fmt"
 	"maps"
 	"strconv"
 	"strings"
@@ -251,6 +252,24 @@ func SyncOptions(frequency int) {
 }
 
 func validateOptionValue(key string, value string) error {
+	if key == "GroupGroupRatio" || key == "group_ratio_setting.group_group_ratio" {
+		var tiers map[string]common.RawMessage
+		if err := common.UnmarshalJsonStr(value, &tiers); err != nil {
+			return fmt.Errorf("invalid %s: %w", key, err)
+		}
+		if tiers == nil {
+			return fmt.Errorf("%s must be a JSON object", key)
+		}
+		for tier, ratios := range tiers {
+			if common.GetJsonType(ratios) != "object" {
+				return fmt.Errorf("%s for user group %q must be a JSON object", key, tier)
+			}
+			if err := ratio_setting.CheckGroupRatio(string(ratios)); err != nil {
+				return fmt.Errorf("%s for user group %q: %w", key, tier, err)
+			}
+		}
+		return nil
+	}
 	if key == ratio_setting.GroupModelRatioOption {
 		return ratio_setting.CheckGroupModelRatio(value)
 	}
