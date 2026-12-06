@@ -2,21 +2,36 @@ package controller
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 func TestProcessChannelErrorUsesSnapshotWithoutLeakingChannelMetadata(t *testing.T) {
@@ -118,4 +133,160 @@ func flushRelayLogsForTest(t *testing.T) {
 		return model.GetLogWriterStats().Queued == 0
 	}, 3*time.Second, time.Millisecond)
 	require.Zero(t, model.GetLogWriterStats().Spooled)
+}
+
+func TestRelaySupplierRetryRejectsInsufficientSubscription(t *testing.T) {
+	if os.Getenv("TEST_POSTGRES_DSN") == "" {
+		t.Skip("TEST_POSTGRES_DSN is not configured")
+	}
+	t.Setenv("TEST_TASK_DB_DIALECT", string(common.DatabaseTypePostgreSQL))
+	db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.Token{}, &model.Channel{}, &model.Ability{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{})
+	oldDB, oldLogDB := model.DB, model.LOG_DB
+	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
+	oldRedis, oldMemory, oldBatch := common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled
+	oldErrors, oldConsume := constant.ErrorLogEnabled, common.LogConsumeEnabled
+	oldRetries, oldMaster := common.RetryTimes, common.IsMasterNode
+	oldMetrics := strconv.FormatBool(perf_metrics_setting.GetSetting().Enabled)
+	oldGroups, oldRatios := setting.UserUsableGroups2JSONString(), ratio_setting.GroupRatio2JSONString()
+	oldMaxGroups := setting.GetMaxTokenAutoGroups()
+	oldPrices := ratio_setting.ModelPrice2JSONString()
+	oldRetryCodes := operation_setting.AutomaticRetryStatusCodesToString()
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = oldDB, oldLogDB
+		common.SetMainDatabaseType(oldMain)
+		require.NoError(t, model.InitLogDB())
+		model.LOG_DB = oldLogDB
+		common.SetLogDatabaseType(oldLog)
+		common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled = oldRedis, oldMemory, oldBatch
+		constant.ErrorLogEnabled, common.LogConsumeEnabled = oldErrors, oldConsume
+		common.RetryTimes, common.IsMasterNode = oldRetries, oldMaster
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"perf_metrics_setting.enabled": oldMetrics}))
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(oldGroups))
+		require.NoError(t, setting.UpdateMaxTokenAutoGroups(strconv.Itoa(oldMaxGroups)))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(oldRatios))
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(oldPrices))
+		require.NoError(t, operation_setting.AutomaticRetryStatusCodesFromString(oldRetryCodes))
+	})
+	t.Setenv("LOG_SQL_DSN", "")
+	common.IsMasterNode = false
+	model.DB = db
+	common.SetMainDatabaseType(dialect)
+	require.NoError(t, model.InitLogDB())
+	var schema string
+	require.NoError(t, db.Raw("SELECT current_schema()").Scan(&schema).Error)
+	t.Logf("database schema: %s", schema)
+	// Subscription refund opens a second transaction while holding the
+	// pre-consume record lock on the first connection.
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(4)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"perf_metrics_setting.enabled": "false"}))
+	common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled = false, false, false
+	constant.ErrorLogEnabled, common.LogConsumeEnabled = false, false
+	common.RetryTimes = 1
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"r17-a":"A","r17-b":"B","r17-c":"C"}`))
+	require.NoError(t, setting.UpdateMaxTokenAutoGroups("3"))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"r17-a":1,"r17-b":3,"r17-c":4}`))
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"r17-chat":0.01}`))
+	require.NoError(t, operation_setting.AutomaticRetryStatusCodesFromString("429"))
+	require.NoError(t, i18n.Init())
+	service.InitHttpClient()
+
+	const modelName = "r17-chat"
+	const balance = 100_000
+	const initialReserve = 5_000
+	user := model.User{Username: "r17-retry", AffCode: "r17-retry", Quota: balance, Status: common.UserStatusEnabled}
+	require.NoError(t, db.Create(&user).Error)
+	token := model.Token{UserId: user.Id, Key: "r17-retry-test-token", RemainQuota: balance, Status: common.TokenStatusEnabled}
+	require.NoError(t, db.Create(&token).Error)
+	plan := model.SubscriptionPlan{Title: "R17 subscription"}
+	require.NoError(t, db.Create(&plan).Error)
+	now := time.Now()
+	sub := model.UserSubscription{UserId: user.Id, PlanId: plan.Id, AmountTotal: 10_000, Status: "active", StartTime: now.Unix(), EndTime: now.Add(time.Hour).Unix()}
+	require.NoError(t, db.Create(&sub).Error)
+
+	var hits [3]atomic.Int32
+	var firstReservation atomic.Int64
+	firstReservation.Store(-1)
+	channels := make([]model.Channel, 3)
+	groups := []string{"r17-a", "r17-b", "r17-c"}
+	for i, group := range groups {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits[i].Add(1)
+			if i == 0 {
+				var stored model.UserSubscription
+				if assert.NoError(t, db.First(&stored, sub.Id).Error) {
+					firstReservation.Store(stored.AmountUsed)
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"message":"rate limited","type":"rate_limit_error"}}`)
+		}))
+		t.Cleanup(upstream.Close)
+		baseURL := upstream.URL
+		channels[i] = model.Channel{Name: group, Group: group, Models: modelName, BaseURL: &baseURL, Key: "test-key", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled, AutoBan: common.GetPointer(0)}
+		require.NoError(t, db.Create(&channels[i]).Error)
+		require.NoError(t, channels[i].AddAbilities(db))
+	}
+
+	// Refund runs asynchronously. Observe its last SQL update before reading
+	// the balances or tearing down the fixture.
+	refunded := make(chan error, 1)
+	require.NoError(t, db.Callback().Update().After("gorm:commit_or_rollback_transaction").Register("r17:token_refund", func(update *gorm.DB) {
+		if update.Statement.Table == db.NamingStrategy.TableName("Token") {
+			if remaining, ok := update.Statement.Dest.(map[string]any); ok {
+				if expr, ok := remaining["remain_quota"].(clause.Expr); ok && expr.SQL == "remain_quota + ?" {
+					select {
+					case refunded <- update.Error:
+					default:
+					}
+				}
+			}
+		}
+	}))
+
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"r17-chat","messages":[{"role":"user","content":"hello"}]}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	common.SetContextKey(c, common.RequestIdKey, "r17-subscription-retry")
+	common.SetContextKey(c, constant.ContextKeyUserId, user.Id)
+	common.SetContextKey(c, constant.ContextKeyUserGroup, groups[0])
+	common.SetContextKey(c, constant.ContextKeyUsingGroup, groups[0])
+	common.SetContextKey(c, constant.ContextKeyTokenId, token.Id)
+	common.SetContextKey(c, constant.ContextKeyTokenKey, token.Key)
+	common.SetContextKey(c, constant.ContextKeyTokenGroup, "auto")
+	common.SetContextKey(c, constant.ContextKeyTokenAutoGroups, groups)
+	common.SetContextKey(c, constant.ContextKeyTokenCrossGroupRetry, true)
+	common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{BillingPreference: "subscription_only"})
+	require.Nil(t, middleware.SetupContextForSelectedChannel(c, &channels[0], modelName))
+
+	Relay(c, types.RelayFormatOpenAI)
+
+	assert.Equal(t, http.StatusForbidden, recorder.Code, recorder.Body.String())
+	var response struct {
+		Error types.OpenAIError `json:"error"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	assert.Equal(t, string(types.ErrorCodeInsufficientUserQuota), response.Error.Code)
+	assert.EqualValues(t, 2, hits[0].Load())
+	assert.EqualValues(t, initialReserve, firstReservation.Load())
+	assert.Zero(t, hits[1].Load(), "the unaffordable supplier received a request")
+	assert.Zero(t, hits[2].Load(), "the gateway continued to a later supplier")
+	assert.Equal(t, groups[1], common.GetContextKeyString(c, constant.ContextKeyAutoGroup))
+
+	select {
+	case err := <-refunded:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("billing refund did not restore token quota")
+	}
+	require.NoError(t, db.First(&sub, sub.Id).Error)
+	assert.Zero(t, sub.AmountUsed)
+	require.NoError(t, db.First(&user, user.Id).Error)
+	assert.Equal(t, balance, user.Quota)
+	require.NoError(t, db.First(&token, token.Id).Error)
+	assert.Equal(t, balance, token.RemainQuota)
+	assert.Zero(t, token.UsedQuota)
 }
