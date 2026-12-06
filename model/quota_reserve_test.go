@@ -679,6 +679,15 @@ func TestPendingBalanceDebitBlocksExpiredCacheReload(t *testing.T) {
 	_, err = cacheInitTokenContext(staleLoad, token)
 	require.NoError(t, err)
 	require.False(t, server.Exists(getTokenCacheKey(token.Key)))
+	err = writeUserCacheContext(staleLoad, user.ToBaseUser(), true)
+	if err == nil {
+		wallet, readErr := GetRelayUserCache(context.Background(), user.Id)
+		if assert.NoError(t, readErr) {
+			assert.Equal(t, 70, wallet.Quota)
+		}
+	}
+	require.ErrorIs(t, err, errBalanceWritePending)
+	require.False(t, server.Exists(getUserCacheKey(user.Id)))
 	_, err = GetUserCache(user.Id)
 	require.ErrorIs(t, err, errBalanceWritePending)
 	_, err = GetTokenByKey(token.Key, false)
@@ -790,4 +799,55 @@ func TestPendingBalanceDebitRetryAfterCleanupFailure(t *testing.T) {
 			assert.Equal(t, 70, wallet.Quota)
 		})
 	}
+}
+
+func TestCommittedBalanceReloadAfterCleanupAndSpoolFailure(t *testing.T) {
+	truncateTables(t)
+	resetBatchUpdateTestState(t)
+	server := useUserCacheMiniRedis(t)
+	hook := &relayFaultHook{}
+	common.RDB.AddHook(hook)
+	dir := filepath.Join(t.TempDir(), "unavailable")
+	oldDir := *common.LogDir
+	*common.LogDir = dir
+	t.Cleanup(func() { *common.LogDir = oldDir })
+
+	user := createReserveTestUser(t, 100)
+	token := createReserveTestToken(t, 100)
+	_, err := GetUserCache(user.Id)
+	require.NoError(t, err)
+	_, err = GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register("test:orphaned-balance-marker", func(tx *gorm.DB) {
+		hook.down.Store(true)
+	}))
+	t.Cleanup(func() { _ = DB.Callback().Update().Remove("test:orphaned-balance-marker") })
+	require.NoError(t, DecreaseUserQuota(user.Id, 30, false))
+	hook.down.Store(false)
+	require.NoError(t, DecreaseTokenQuota(token.Id, token.Key, 30))
+	hook.down.Store(false)
+	require.NoError(t, DB.Callback().Update().Remove("test:orphaned-balance-marker"))
+	require.Equal(t, 70, getUserQuotaFromDB(t, user.Id))
+	require.Equal(t, 70, getTokenFromDB(t, token.Id).RemainQuota)
+
+	// Redis is reachable again, but neither committed debit has a cleanup file.
+	require.NoError(t, os.Mkdir(dir, 0700))
+	require.NoError(t, replayQuotaBatches(DB.WithContext(t.Context()), dir))
+	server.FastForward(61 * time.Second)
+	_, err = GetUserCache(user.Id)
+	require.ErrorIs(t, err, errBalanceWritePending)
+	_, err = GetTokenByKey(token.Key, false)
+	require.ErrorIs(t, err, errBalanceWritePending)
+
+	server.FastForward(time.Duration(balancePendingTTLSeconds()) * time.Second)
+	wallet, err := GetUserCache(user.Id)
+	require.NoError(t, err)
+	assert.Equal(t, 70, wallet.Quota)
+	reloaded, err := GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+	assert.Equal(t, 70, reloaded.RemainQuota)
+	assert.Equal(t, 30, reloaded.UsedQuota)
+	require.NoError(t, replayQuotaBatches(DB.WithContext(t.Context()), dir))
+	assert.Equal(t, 70, getUserQuotaFromDB(t, user.Id))
+	assert.Equal(t, 70, getTokenFromDB(t, token.Id).RemainQuota)
 }
