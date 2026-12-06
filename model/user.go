@@ -1407,31 +1407,22 @@ func increaseUserQuota(id int, quota int) (err error) {
 	return ErrWalletQuotaLimitExceeded
 }
 
-func DecreaseUserQuota(id int, quota int, db bool) (err error) {
+func DecreaseUserQuota(id int, quota int, db bool) error {
 	if quota < 0 {
 		return errors.New("quota cannot be negative")
 	}
-	if common.RedisEnabled {
-		gopool.Go(func() {
-			err := cacheDecrUserQuota(id, int64(quota))
-			if err != nil {
-				common.SysLog(common.LogText("failed to decrease user quota: %s", err.Error()))
-			}
-		})
-	}
 	if !db && common.BatchUpdateEnabled {
+		if common.RedisEnabled {
+			gopool.Go(func() {
+				if err := cacheDecrUserQuota(id, int64(quota)); err != nil {
+					common.SysLog(common.LogText("failed to decrease user quota: %s", err.Error()))
+				}
+			})
+		}
 		addNewRecord(BatchUpdateTypeUserQuota, id, -quota)
 		return nil
 	}
-	return decreaseUserQuota(id, quota)
-}
-
-func decreaseUserQuota(id int, quota int) (err error) {
-	err = DB.Model(&User{}).Where("id = ?", id).Update("quota", gorm.Expr("quota - ?", quota)).Error
-	if err != nil {
-		return err
-	}
-	return err
+	return debitBalance(batchUsers, id, quota, getUserCacheKey(id))
 }
 
 func DeltaUpdateUserQuota(id int, delta int) (err error) {

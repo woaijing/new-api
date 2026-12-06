@@ -644,3 +644,64 @@ func TestRelayDatabaseAdmissionBounds(t *testing.T) {
 	require.True(t, admission.acquire(now.Add(100*time.Millisecond)))
 	admission.release()
 }
+
+func TestPendingBalanceDebitBlocksExpiredCacheReload(t *testing.T) {
+	truncateTables(t)
+	resetBatchUpdateTestState(t)
+	server := useUserCacheMiniRedis(t)
+	oldDir := *common.LogDir
+	*common.LogDir = t.TempDir()
+	t.Cleanup(func() { *common.LogDir = oldDir })
+
+	user := createReserveTestUser(t, 100)
+	token := createReserveTestToken(t, 100)
+	_, err := GetUserCache(user.Id)
+	require.NoError(t, err)
+	_, err = GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register("test:pending-debit", func(tx *gorm.DB) {
+		tx.AddError(driver.ErrBadConn)
+	}))
+	t.Cleanup(func() { _ = DB.Callback().Update().Remove("test:pending-debit") })
+	reserved, err := TryReserveTokenQuota(token.Id, token.Key, 10, true)
+	require.Error(t, err)
+	assert.False(t, reserved)
+	require.NoError(t, DecreaseUserQuota(user.Id, 30, false))
+	require.NoError(t, DecreaseTokenQuota(token.Id, token.Key, 30))
+	require.NoError(t, DB.Callback().Update().Remove("test:pending-debit"))
+	assert.Equal(t, 100, getUserQuotaFromDB(t, user.Id))
+	assert.Equal(t, 100, getTokenFromDB(t, token.Id).RemainQuota)
+
+	server.FastForward(61 * time.Second)
+	_, err = GetUserCache(user.Id)
+	require.ErrorIs(t, err, errBalanceWritePending)
+	_, err = GetTokenByKey(token.Key, false)
+	require.ErrorIs(t, err, errBalanceWritePending)
+	_, err = getRelayToken(context.Background(), token.Key)
+	require.ErrorIs(t, err, errBalanceWritePending)
+	_, err = GetRelayUserCache(context.Background(), user.Id)
+	require.ErrorIs(t, err, errBalanceWritePending)
+	_, err = TryReserveUserQuota(user.Id, 80)
+	require.ErrorIs(t, err, errBalanceWritePending)
+	_, err = TryReserveTokenQuota(token.Id, token.Key, 80, false)
+	require.ErrorIs(t, err, errBalanceWritePending)
+
+	require.NoError(t, InitBatchUpdater())
+	require.NoError(t, ShutdownBatchUpdater())
+	wallet, err := GetUserCache(user.Id)
+	require.NoError(t, err)
+	assert.Equal(t, 70, wallet.Quota)
+	reloaded, err := GetTokenByKey(token.Key, false)
+	require.NoError(t, err)
+	assert.Equal(t, 70, reloaded.RemainQuota)
+	assert.Equal(t, 30, reloaded.UsedQuota)
+}
+
+func TestSubscriptionPostConsumeSaturatesOnOverflow(t *testing.T) {
+	truncateTables(t)
+	sub := UserSubscription{AmountUsed: math.MaxInt64 - 1, AmountTotal: math.MaxInt64}
+	require.NoError(t, DB.Create(&sub).Error)
+	require.NoError(t, PostConsumeUserSubscriptionDelta(sub.Id, 2))
+	require.NoError(t, DB.First(&sub, sub.Id).Error)
+	assert.EqualValues(t, math.MaxInt64, sub.AmountUsed)
+}

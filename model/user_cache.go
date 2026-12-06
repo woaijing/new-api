@@ -104,18 +104,29 @@ func GetUserCache(userId int) (*UserBase, error) {
 	// Try getting from Redis first
 	userCache, err := cacheGetUserBase(userId)
 	if err == nil {
-		return userCache, nil
+		if err = checkPendingBalance(context.Background(), getUserCacheKey(userId), true); err == nil {
+			return userCache, nil
+		}
+		if errors.Is(err, errBalanceWritePending) {
+			return nil, err
+		}
 	}
 
 	// Redis misses and read failures both fall back to the shared database. A
 	// version fence newer than the database is the one exception: allowing that
 	// snapshot would re-authorize a user while a restrictive update is pending.
 	ctx := withBalanceLoadEpoch(context.Background())
+	if err := checkPendingBalance(ctx, getUserCacheKey(userId), false); errors.Is(err, errBalanceWritePending) {
+		return nil, err
+	}
 	user, err := GetUserById(userId, false)
 	if err != nil {
 		return nil, err
 	}
 	if common.RedisEnabled {
+		if err := checkPendingBalance(ctx, getUserCacheKey(userId), false); errors.Is(err, errBalanceWritePending) {
+			return nil, err
+		}
 		floor, floorErr := getUserAuthVersionFloor(userId)
 		if floorErr == nil && floor > user.AuthVersion {
 			return nil, ErrUserAuthCachePending
@@ -142,6 +153,9 @@ func cacheGetUserBaseContext(ctx context.Context, userId int) (*UserBase, error)
 	// Try getting from Redis first
 	err := common.RedisHGetBalanceObj(ctx, getUserCacheKey(userId), &userCache)
 	if err != nil {
+		if pending := checkPendingBalance(ctx, getUserCacheKey(userId), false); errors.Is(pending, errBalanceWritePending) {
+			return nil, errors.Join(ErrUserAuthCachePending, pending)
+		}
 		return nil, err
 	}
 	if userCache.Id != userId || userCache.CacheSchema != userCacheSchemaVersion || userCache.AuthVersion <= 0 {
