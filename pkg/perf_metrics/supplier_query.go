@@ -1,0 +1,190 @@
+package perfmetrics
+
+import (
+	"context"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting"
+)
+
+type SupplierKey struct {
+	Model string
+	Group string
+}
+
+type SupplierSummary struct {
+	RequestCount int64
+	SuccessRate  float64
+	AvgTtftMs    int64
+	AvgLatencyMs int64
+	AvgTps       float64
+}
+
+type liveSupplierBucket struct {
+	local counters
+	redis counters
+}
+
+// QuerySupplierSummaries merges a bucket-aligned window in one SQL query.
+// Redis and SQL plus local memory are overlapping views of each bucket.
+func QuerySupplierSummaries(ctx context.Context, startTs, endTs int64) (map[SupplierKey]SupplierSummary, error) {
+	const maxPairs = 20_000
+	const maxLiveBuckets = 650_000
+	const batchSize = 512
+
+	live := make(map[bucketKey]liveSupplierBucket)
+	var overflow bool
+	hotBuckets.Range(func(key, value any) bool {
+		k := key.(bucketKey)
+		if k.bucketTs >= startTs && k.bucketTs <= endTs && len(k.model) <= 512 && len(k.group) <= 256 {
+			if sample := value.(*atomicBucket).snapshot(); sample.requestCount > 0 {
+				if len(live) == maxLiveBuckets {
+					overflow = true
+					return false
+				}
+				live[k] = liveSupplierBucket{local: sample}
+			}
+		}
+		return ctx.Err() == nil
+	})
+	if overflow {
+		return nil, fmt.Errorf("supplier metrics exceed %d live buckets", maxLiveBuckets)
+	}
+	if common.RedisEnabled && common.RDB != nil {
+		var cursor uint64
+		// Most groups lack a colon. Resolve configured colon-bearing suffixes
+		// before falling back to the final separator used by ordinary groups.
+		var colonGroups []string
+		for group := range setting.GetUserUsableGroupsCopy() {
+			if strings.Contains(group, ":") {
+				colonGroups = append(colonGroups, group)
+			}
+		}
+		for {
+			keys, next, err := common.RDB.Scan(ctx, cursor, "perf:*", batchSize).Result()
+			if err != nil {
+				return nil, err
+			}
+			for offset := 0; offset < len(keys); offset += batchSize {
+				pipe := common.RDB.Pipeline()
+				pending := make(map[bucketKey]func() (map[string]string, error))
+				for _, raw := range keys[offset:min(offset+batchSize, len(keys))] {
+					separator := strings.LastIndexByte(raw, ':')
+					if separator <= len("perf:") {
+						continue
+					}
+					ts, err := strconv.ParseInt(raw[separator+1:], 10, 64)
+					if err != nil || ts < startTs || ts > endTs {
+						continue
+					}
+					pair := raw[len("perf:"):separator]
+					split := strings.LastIndexByte(pair, ':')
+					if split <= 0 {
+						continue
+					}
+					for _, group := range colonGroups {
+						if candidate := len(pair) - len(group) - 1; candidate > 0 && candidate < split && strings.HasSuffix(pair, ":"+group) {
+							split = candidate
+						}
+					}
+					key := bucketKey{model: pair[:split], group: pair[split+1:], bucketTs: ts}
+					if len(key.model) > 512 || len(key.group) > 256 {
+						continue
+					}
+					pending[key] = pipe.HGetAll(ctx, raw).Result
+				}
+				if len(pending) == 0 {
+					continue
+				}
+				if _, err := pipe.Exec(ctx); err != nil {
+					return nil, err
+				}
+				for key, result := range pending {
+					values, err := result()
+					if err != nil {
+						return nil, err
+					}
+					redis := redisCounters(values)
+					if redis.requestCount <= 0 {
+						continue
+					}
+					bucket, exists := live[key]
+					if !exists && len(live) == maxLiveBuckets {
+						return nil, fmt.Errorf("supplier metrics exceed %d live buckets", maxLiveBuckets)
+					}
+					bucket.redis = redis
+					live[key] = bucket
+				}
+			}
+			cursor = next
+			if cursor == 0 {
+				break
+			}
+		}
+	}
+
+	totals := make(map[bucketKey]counters)
+	rows, err := model.DB.WithContext(ctx).Model(&model.PerfMetric{}).
+		Where("bucket_ts >= ? AND bucket_ts <= ?", startTs, endTs).Rows()
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var row model.PerfMetric
+		if err := model.DB.ScanRows(rows, &row); err != nil {
+			return nil, err
+		}
+		key := bucketKey{model: row.ModelName, group: row.Group, bucketTs: row.BucketTs}
+		bucket := live[key]
+		delete(live, key)
+		value := bucket.local
+		value.requestCount += row.RequestCount
+		value.successCount += row.SuccessCount
+		value.totalLatencyMs += row.TotalLatencyMs
+		value.ttftSumMs += row.TtftSumMs
+		value.ttftCount += row.TtftCount
+		value.outputTokens += row.OutputTokens
+		value.generationMs += row.GenerationMs
+		if bucket.redis.requestCount > 0 && bucket.redis.requestCount >= value.requestCount {
+			value = bucket.redis
+		}
+		mergeCounters(totals, bucketKey{model: key.model, group: key.group}, value)
+		if len(totals) > maxPairs {
+			return nil, fmt.Errorf("supplier metrics exceed %d model/group pairs", maxPairs)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for key, bucket := range live {
+		value := bucket.local
+		if bucket.redis.requestCount >= value.requestCount {
+			value = bucket.redis
+		}
+		mergeCounters(totals, bucketKey{model: key.model, group: key.group}, value)
+		if len(totals) > maxPairs {
+			return nil, fmt.Errorf("supplier metrics exceed %d model/group pairs", maxPairs)
+		}
+	}
+
+	result := make(map[SupplierKey]SupplierSummary, len(totals))
+	for key, total := range totals {
+		if total.requestCount <= 0 {
+			continue
+		}
+		result[SupplierKey{Model: key.model, Group: key.group}] = SupplierSummary{
+			RequestCount: total.requestCount,
+			SuccessRate:  min(1, max(0, float64(total.successCount)/float64(total.requestCount))),
+			AvgTtftMs:    avg(total.ttftSumMs, total.ttftCount),
+			AvgLatencyMs: avg(total.totalLatencyMs, total.requestCount),
+			AvgTps:       avgTps(total),
+		}
+	}
+	return result, nil
+}
