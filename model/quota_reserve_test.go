@@ -317,6 +317,34 @@ func TestQuotaBatchPostgres(t *testing.T) {
 		assert.Equal(t, int64(3300), channel.UsedQuota)
 	})
 
+	t.Run("retry after commit result is unknown", func(t *testing.T) {
+		channel := Channel{Id: 3, Key: "unknown-commit"}
+		require.NoError(t, db.Create(&channel).Error)
+		var batch batchAccumulator
+		batch.add(batchChannels, batchDelta{ID: channel.Id, Used: 23})
+
+		// Commit the real transaction here so the commit inside apply returns
+		// sql.ErrTxDone even though the receipt and increment are durable.
+		commitAttempted := false
+		var commitErr error
+		require.NoError(t, db.Callback().Update().After("gorm:update").Register("test:early_commit", func(tx *gorm.DB) {
+			if tx.Error == nil {
+				commitAttempted = true
+				commitErr = tx.Commit().Error
+			}
+		}))
+		batch.flush(db)
+		require.NoError(t, db.Callback().Update().Remove("test:early_commit"))
+		require.True(t, commitAttempted)
+		require.NoError(t, commitErr)
+		require.NoError(t, db.First(&channel, channel.Id).Error)
+		require.Equal(t, int64(23), channel.UsedQuota)
+
+		batch.flush(db)
+		require.NoError(t, db.First(&channel, channel.Id).Error)
+		assert.Equal(t, int64(23), channel.UsedQuota)
+	})
+
 	t.Run("failed shutdown and replay with a surviving file", func(t *testing.T) {
 		var batch batchAccumulator
 		require.NoError(t, db.Create(&Channel{Id: 2, Key: "shutdown"}).Error)
