@@ -13,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/supplier_setting"
 	"github.com/alicebob/miniredis/v2"
@@ -35,7 +36,7 @@ func TestSupplierProfilesAndSnapshots(t *testing.T) {
 	t.Cleanup(func() { assert.NoError(t, sqlDB.Close()) })
 	var schema, version string
 	require.NoError(t, db.Raw("SELECT current_schema()").Scan(&schema).Error)
-	require.Equal(t, "t05", schema)
+	require.NotEmpty(t, schema)
 	require.NoError(t, db.Raw("SHOW server_version").Scan(&version).Error)
 	t.Logf("PostgreSQL %s, schema %s", version, schema)
 	require.NoError(t, db.AutoMigrate(&model.PerfMetric{}, &model.Option{}, &model.SystemTask{}))
@@ -44,10 +45,20 @@ func TestSupplierProfilesAndSnapshots(t *testing.T) {
 	t.Cleanup(func() { model.DB, common.OptionMap = oldDB, oldOptions })
 
 	t.Run("profiles", func(t *testing.T) {
+		oldDBForProfiles := model.DB
+		db := db.Begin()
+		require.NoError(t, db.Error)
+		model.DB = db
+		t.Cleanup(func() {
+			model.DB = oldDBForProfiles
+			assert.NoError(t, db.Rollback().Error)
+		})
+		oldGroups := setting.UserUsableGroups2JSONString()
+		t.Cleanup(func() { assert.NoError(t, setting.UpdateUserUsableGroupsByJSONString(oldGroups)) })
+		require.NoError(t, model.UpdateOption("UserUsableGroups", `{"default":"Default","vip":"VIP"}`))
 		key := supplier_setting.ProfilesOption
 		require.NoError(t, supplier_setting.LoadProfiles("{}"))
 		t.Cleanup(func() {
-			assert.NoError(t, db.Delete(&model.Option{}, "key = ?", key).Error)
 			assert.NoError(t, supplier_setting.LoadProfiles("{}"))
 		})
 		assert.Equal(t, supplier_setting.Profile{}, supplier_setting.GetProfile("default"))
@@ -88,6 +99,15 @@ func TestSupplierProfilesAndSnapshots(t *testing.T) {
 				assert.Len(t, supplier_setting.GetProfiles(), 2)
 			})
 		}
+
+		require.NoError(t, model.UpdateOption("UserUsableGroups", `{"default":"Default"}`))
+		require.NoError(t, supplier_setting.LoadProfiles("{}"))
+		require.NoError(t, model.LoadOptionsFromDatabase())
+		assert.Equal(t, []string{"fast"}, supplier_setting.GetProfile("default").Tags)
+		assert.Equal(t, supplier_setting.Profile{}, supplier_setting.GetProfile("vip"))
+		assert.Len(t, supplier_setting.GetProfiles(), 1)
+		require.NoError(t, db.First(&stored, "key = ?", key).Error)
+		assert.JSONEq(t, payload, stored.Value)
 
 		require.NoError(t, model.UpdateOption(key, "{}"))
 		assert.Empty(t, supplier_setting.GetProfiles())
