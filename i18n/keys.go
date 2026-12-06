@@ -4,6 +4,11 @@ package i18n
 // errors returned to AI clients, emails and notifications. Web console messages
 // are not listed here; the web console translates them (see common.Message).
 
+const (
+	MsgRelayDatabaseBusy                  = "relay.database_busy"
+	MsgQuotaWalletReservationInsufficient = "quota.wallet_reservation_insufficient"
+)
+
 // Errors returned to AI clients
 const (
 	MsgDatabaseError          = "common.database_error"

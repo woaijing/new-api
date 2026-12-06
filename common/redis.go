@@ -2,8 +2,10 @@ package common
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"reflect"
 	"strconv"
@@ -42,6 +44,14 @@ func InitRedisClient() (err error) {
 	opt.ReadTimeout = redisOperationTimeout
 	opt.WriteTimeout = redisOperationTimeout
 	opt.PoolTimeout = redisOperationTimeout
+	if opt.TLSConfig != nil {
+		// go-redis v8's default TLS dialer ignores the command context.
+		dialer := &tls.Dialer{
+			NetDialer: &net.Dialer{Timeout: opt.DialTimeout, KeepAlive: 5 * time.Minute},
+			Config:    opt.TLSConfig,
+		}
+		opt.Dialer = dialer.DialContext
+	}
 	probe := redis.NewClient(opt)
 	RDB = redis.NewClient(opt)
 	breaker := &redisBreaker{

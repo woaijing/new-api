@@ -2,6 +2,7 @@ package hotpath
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -184,7 +185,7 @@ func configureDatabase(t *testing.T, dsn string, recorder *sqlRecorder) *postgre
 	parsed, err := url.Parse(dsn)
 	require.NoError(t, err)
 	require.Contains(t, []string{"postgres", "postgresql"}, parsed.Scheme)
-	require.Equal(t, "t14", parsed.Query().Get("search_path"), "use the dedicated T14 schema")
+	require.Contains(t, []string{"t14", "t15"}, parsed.Query().Get("search_path"), "use the dedicated T14 or T15 schema")
 	t.Setenv("SQL_DSN", dsn)
 	t.Setenv("LOG_SQL_DSN", "")
 	require.NoError(t, model.InitDB())
@@ -223,6 +224,7 @@ type scenario struct {
 	channel, failedChannel       *model.Channel
 	ratio                        int
 	exceptions                   []string
+	language                     string
 }
 
 func (s scenario) send(t *testing.T, engine *gin.Engine, key string) *httptest.ResponseRecorder {
@@ -231,6 +233,9 @@ func (s scenario) send(t *testing.T, engine *gin.Engine, key string) *httptest.R
 	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
 	r.Header.Set("Authorization", "Bearer "+key)
 	r.Header.Set("Content-Type", "application/json")
+	if s.language != "" {
+		r.Header.Set("Accept-Language", s.language)
+	}
 	w := httptest.NewRecorder()
 	engine.ServeHTTP(w, r)
 	return w
@@ -250,10 +255,29 @@ func (s scenario) verifyResponse(t *testing.T, w *httptest.ResponseRecorder) {
 	}
 }
 
+type redisOutageHook struct {
+	down atomic.Bool
+}
+
+func (h *redisOutageHook) BeforeProcess(ctx context.Context, _ redis.Cmder) (context.Context, error) {
+	if h.down.Load() {
+		return ctx, common.ErrRedisUnavailable
+	}
+	return ctx, nil
+}
+
+func (*redisOutageHook) AfterProcess(context.Context, redis.Cmder) error { return nil }
+
+func (h *redisOutageHook) BeforeProcessPipeline(ctx context.Context, _ []redis.Cmder) (context.Context, error) {
+	return h.BeforeProcess(ctx, nil)
+}
+
+func (*redisOutageHook) AfterProcessPipeline(context.Context, []redis.Cmder) error { return nil }
+
 func TestRelayHotPath(t *testing.T) {
 	dsn := os.Getenv("TEST_POSTGRES_DSN")
 	if dsn == "" {
-		t.Skip("TEST_POSTGRES_DSN must target a dedicated T14 PostgreSQL schema")
+		t.Skip("TEST_POSTGRES_DSN must target a dedicated T14 or T15 PostgreSQL schema")
 	}
 	gin.SetMode(gin.TestMode)
 	gin.DefaultWriter, gin.DefaultErrorWriter = io.Discard, io.Discard
@@ -286,6 +310,8 @@ func TestRelayHotPath(t *testing.T) {
 		redisAddr = miniredis.RunT(t).Addr()
 	}
 	common.RDB = redis.NewClient(&redis.Options{Addr: redisAddr, DB: 0})
+	redisOutage := &redisOutageHook{}
+	common.RDB.AddHook(redisOutage)
 	t.Cleanup(func() { assert.NoError(t, common.RDB.Close()) })
 	require.NoError(t, common.RDB.Ping(t.Context()).Err())
 
@@ -384,7 +410,7 @@ func TestRelayHotPath(t *testing.T) {
 		{name: "speed", group: "auto", strategy: "speed", channel: fast, ratio: 3, exceptions: settle},
 		{name: "retry", group: "auto", model: retryModel, channel: fast, failedChannel: failing, ratio: 3, exceptions: reserveAndSettle},
 		{name: "preconsume", channel: fixed, ratio: 1, balance: lowBalance, exceptions: reserveAndSettle},
-		{name: "invalid-token", status: http.StatusUnauthorized, exceptions: []string{"unknown-token"}},
+		{name: "invalid-token", status: http.StatusUnauthorized}, // The warmup installs the negative snapshot.
 		{name: "insufficient", balance: 0, status: http.StatusForbidden},
 		{name: "unknown-model", model: "t14-model-not-present", status: http.StatusNotFound, exceptions: []string{"unknown-model"}},
 		{name: "fixed-2000", channel: fixed, ratio: 1, requests: 2000, exceptions: settle},
@@ -532,6 +558,148 @@ func TestRelayHotPath(t *testing.T) {
 		t.Logf("background SQL scale: %d / %d = %.3fx", large, small, float64(large)/float64(small))
 	}
 	t.Run("database-outage", func(t *testing.T) { testDatabaseOutage(t, engine, fixed, recorder, gate, spoolDir, &upstreamCalls) })
+	t.Run("redis-outage", func(t *testing.T) {
+		testRedisOutage(t, engine, fixed, fast, failing, recorder, redisOutage, &upstreamCalls)
+	})
+}
+
+func testRedisOutage(t *testing.T, engine *gin.Engine, fixed, fast, failing *model.Channel, recorder *sqlRecorder, outage *redisOutageHook, calls *sync.Map) {
+	t.Helper()
+	cases := []struct {
+		scenario
+		unlimited bool
+	}{
+		{scenario: scenario{name: "redis-fault-retry", group: "auto", model: retryModel, status: http.StatusOK, balance: highBalance, ratio: 3}},
+		{scenario: scenario{name: "redis-fault", group: fixed.Group, model: chatModel, status: http.StatusOK, balance: highBalance, ratio: 1}, unlimited: true},
+	}
+	require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["t14-fixed","t14-fast"]`))
+	t.Cleanup(func() {
+		assert.NoError(t, setting.UpdateAutoGroupsByJsonString(`["t14-disabled","t14-fast","t14-cheap"]`))
+	})
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			user, token := createIdentity(t, tc.scenario)
+			if tc.unlimited {
+				require.NoError(t, model.DB.Model(&token).Updates(map[string]any{"unlimited_quota": true, "remain_quota": 0}).Error)
+				require.NoError(t, common.RDB.Del(t.Context(), "token:"+common.GenerateHMAC(token.Key)).Err())
+				_, err := model.GetTokenByKey(token.Key, true)
+				require.NoError(t, err)
+			}
+			model.StartLogWriter()
+			t.Cleanup(model.StopLogWriter)
+			require.NoError(t, model.InitBatchUpdater())
+			t.Cleanup(func() { assert.NoError(t, model.ShutdownBatchUpdater()) })
+			tc.verifyResponse(t, tc.send(t, engine, token.Key))
+			walletBefore, tokenBefore := readBalances(t, user, token)
+			fastBefore, failingBefore := upstreamCallCount(calls, fast), upstreamCallCount(calls, failing)
+			outage.down.Store(true)
+			defer outage.down.Store(false)
+
+			recorder.enabled.Store(true)
+			defer recorder.enabled.Store(false)
+			recorder.requestGoroutine.Store(goroutineID())
+			response := tc.send(t, engine, token.Key)
+			recorder.requestGoroutine.Store(0)
+			tc.verifyResponse(t, response)
+			events := recorder.take()
+			var reserves, balances int
+			for _, event := range events {
+				if !event.request {
+					continue
+				}
+				require.False(t, event.failed, "%s", event.statement)
+				require.True(t, sqlExceptions["wallet"].pattern.MatchString(event.statement) ||
+					sqlExceptions["token"].pattern.MatchString(event.statement), "unexpected request SQL: %s", event.statement)
+				balances++
+				if strings.Contains(event.statement, "quota >=") || strings.Contains(event.statement, "unlimited_quota =") {
+					reserves++
+				}
+			}
+			wantReserves := 2
+			if tc.model == retryModel {
+				wantReserves = 4
+				assert.EqualValues(t, 1, upstreamCallCount(calls, fast)-fastBefore)
+				assert.EqualValues(t, 2, upstreamCallCount(calls, failing)-failingBefore)
+			}
+			assert.Equal(t, wantReserves, reserves)
+			assert.Equal(t, wantReserves+2, balances)
+			t.Logf("auth SELECT=0 admitted reserves=%d balance SQL=%d", reserves, balances)
+			walletAfter, tokenAfter := readBalances(t, user, token)
+			assert.Equal(t, 30*tc.ratio, walletBefore-walletAfter)
+			assert.Equal(t, 30*tc.ratio, tokenBefore-tokenAfter)
+
+			if tc.unlimited {
+				checkRedisOutageAdmission(t, tc.scenario, engine, token, fixed, calls)
+			}
+		})
+	}
+}
+
+func checkRedisOutageAdmission(t *testing.T, s scenario, engine *gin.Engine, token model.Token, fixed *model.Channel, calls *sync.Map) {
+	t.Helper()
+	limit := max(1, common.GetEnvOrDefault("REDIS_BALANCE_DB_CONCURRENCY", 16))
+	rate := max(1, common.GetEnvOrDefault("REDIS_BALANCE_DB_RATE", 100))
+	release := make(chan struct{})
+	blocked := make(chan struct{}, limit)
+	const callback = "t15:hold_token_reservation"
+	requestGoroutine := goroutineID()
+	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Table == "tokens" && goroutineID() != requestGoroutine {
+			blocked <- struct{}{}
+			<-release
+		}
+	}))
+	defer func() { assert.NoError(t, model.DB.Callback().Update().Remove(callback)) }()
+	ctx, cancel := context.WithTimeout(common.WithRedisBudget(t.Context()), 5*time.Second)
+	common.MarkRedisRequestDegraded(ctx)
+	var pending sync.WaitGroup
+	defer func() {
+		cancel()
+		close(release)
+		pending.Wait()
+	}()
+	// Occupy every balance slot at the model boundary. Retry setup if the
+	// preceding scenarios spent part of the rate allowance. The HTTP request
+	// starts only after the callbacks confirm that all slots are held.
+	setupErrors := make(chan error, limit)
+	for range limit {
+		pending.Go(func() {
+			ticker := time.NewTicker(max(time.Nanosecond, time.Second/time.Duration(rate)))
+			defer ticker.Stop()
+			for {
+				reserved, err := model.TryReserveTokenQuotaContext(ctx, token.Id, token.Key, 1, true)
+				if !errors.Is(err, model.ErrRelayDatabaseBusy) {
+					if err != nil {
+						setupErrors <- err
+					} else if !reserved {
+						setupErrors <- fmt.Errorf("unlimited token reservation rejected")
+					}
+					return
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		})
+	}
+	for range limit {
+		select {
+		case <-blocked:
+		case err := <-setupErrors:
+			require.NoError(t, err)
+		case <-ctx.Done():
+			t.Fatal("balance reservations did not occupy every admission slot")
+		}
+	}
+	upstreamBefore := upstreamCallCount(calls, fixed)
+	s.language = "zh-CN"
+	response := s.send(t, engine, token.Key)
+	require.Equal(t, http.StatusServiceUnavailable, response.Code, response.Body.String())
+	assert.Equal(t, "1", response.Header().Get("Retry-After"))
+	assert.Contains(t, response.Body.String(), i18n.Translate("zh-CN", i18n.MsgRelayDatabaseBusy, nil))
+	assert.Equal(t, upstreamBefore, upstreamCallCount(calls, fixed))
 }
 
 func createIdentity(t *testing.T, s scenario) (model.User, model.Token) {

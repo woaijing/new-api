@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -29,6 +30,7 @@ import (
 // 实现 relaycommon.BillingSettler 接口。
 type BillingSession struct {
 	relayInfo        *relaycommon.RelayInfo
+	redisCtx         context.Context
 	funding          FundingSource
 	preConsumedQuota int    // 实际预扣额度（信任用户可能为 0）
 	tokenConsumed    int    // 令牌额度实际扣减量
@@ -143,6 +145,9 @@ func (s *BillingSession) needsRefundLocked() bool {
 	if s.tokenConsumed > 0 {
 		return true
 	}
+	if wallet, ok := s.funding.(*WalletFunding); ok && wallet.consumed > 0 {
+		return true
+	}
 	// 订阅可能在 tokenConsumed=0 时仍预扣了额度
 	if sub, ok := s.funding.(*SubscriptionFunding); ok && sub.preConsumed > 0 {
 		return true
@@ -207,6 +212,11 @@ func (s *BillingSession) reserve(targetQuota int, requireAvailableQuota bool) er
 // 任一步骤失败时原子回滚已完成的步骤。
 func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIError {
 	effectiveQuota := quota
+	if s.funding.Source() == BillingSourceWallet && s.redisDegraded() {
+		// Paid requests with a zero estimate still need an authoritative
+		// balance check. Settlement refunds any unused reservation.
+		effectiveQuota = max(1, effectiveQuota)
+	}
 
 	// ---- 信任额度旁路 ----
 	if s.shouldTrust(c) {
@@ -219,7 +229,10 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 
 	// ---- 1) 预扣令牌额度 ----
 	if effectiveQuota > 0 {
-		if err := PreConsumeTokenQuota(s.relayInfo, effectiveQuota); err != nil {
+		if err := PreConsumeTokenQuota(s.redisCtx, s.relayInfo, effectiveQuota); err != nil {
+			if errors.Is(err, model.ErrRelayDatabaseBusy) {
+				return billingDatabaseBusy(err)
+			}
 			return types.NewErrorWithStatusCode(err, types.ErrorCodePreConsumeTokenQuotaFailed, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
 		}
 		s.tokenConsumed = effectiveQuota
@@ -236,13 +249,12 @@ func (s *BillingSession) preConsume(c *gin.Context, quota int) *types.NewAPIErro
 			s.tokenConsumed = 0
 		}
 		// TODO: model 层应定义哨兵错误（如 ErrNoActiveSubscription），用 errors.Is 替代字符串匹配
+		if errors.Is(err, model.ErrRelayDatabaseBusy) {
+			return billingDatabaseBusy(err)
+		}
 		if errors.Is(err, ErrInsufficientWalletQuota) {
-			userQuota, quotaErr := model.GetUserQuota(s.relayInfo.UserId, false)
-			if quotaErr != nil {
-				userQuota = 0
-			}
 			return types.NewErrorWithStatusCode(
-				errors.New(i18n.T(c, i18n.MsgQuotaUserInsufficient, map[string]any{"Remaining": logger.FormatQuota(userQuota)})),
+				errors.New(i18n.T(c, i18n.MsgQuotaWalletReservationInsufficient)),
 				types.ErrorCodeInsufficientUserQuota, http.StatusForbidden,
 				types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
 		}
@@ -268,6 +280,9 @@ func (s *BillingSession) reserveFunding(delta int, requireAvailableQuota bool) e
 			// Image quantities and task retry prices are known before
 			// submission. Reserve atomically instead of admitting wallet debt.
 			if err := funding.PreConsume(delta); err != nil {
+				if errors.Is(err, model.ErrRelayDatabaseBusy) {
+					return billingDatabaseBusy(err)
+				}
 				if errors.Is(err, ErrInsufficientWalletQuota) {
 					return types.NewErrorWithStatusCode(err, types.ErrorCodeInsufficientUserQuota, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
 				}
@@ -319,16 +334,28 @@ func (s *BillingSession) reserveToken(delta int) error {
 	if delta <= 0 || s.relayInfo.IsPlayground {
 		return nil
 	}
-	if err := PreConsumeTokenQuota(s.relayInfo, delta); err != nil {
+	if err := PreConsumeTokenQuota(s.redisCtx, s.relayInfo, delta); err != nil {
+		if errors.Is(err, model.ErrRelayDatabaseBusy) {
+			return billingDatabaseBusy(err)
+		}
 		return types.NewErrorWithStatusCode(err, types.ErrorCodePreConsumeTokenQuotaFailed, http.StatusForbidden, types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
 	}
 	return nil
 }
 
+func billingDatabaseBusy(err error) *types.NewAPIError {
+	return types.NewErrorWithStatusCode(err, types.ErrorCodeUpdateDataError, http.StatusServiceUnavailable,
+		types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
+}
+
+func (s *BillingSession) redisDegraded() bool {
+	return common.RedisEnabled && s.redisCtx != nil && common.RedisRequestDegraded(s.redisCtx)
+}
+
 // shouldTrust 统一信任额度检查，适用于钱包和订阅。
 func (s *BillingSession) shouldTrust(c *gin.Context) bool {
 	// 异步任务（ForcePreConsume=true）必须预扣全额，不允许信任旁路
-	if s.relayInfo.ForcePreConsume {
+	if s.relayInfo.ForcePreConsume || s.redisDegraded() {
 		return false
 	}
 
@@ -393,30 +420,50 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 
 	pref := common.NormalizeBillingPreference(relayInfo.UserSetting.BillingPreference)
 
-	// 钱包路径需要先检查用户额度
-	tryWallet := func() (*BillingSession, *types.NewAPIError) {
-		userQuota, err := model.GetUserQuota(relayInfo.UserId, false)
-		if err != nil {
-			return nil, types.NewError(err, types.ErrorCodeQueryDataError, types.ErrOptionWithSkipRetry())
-		}
-		if userQuota <= 0 {
-			return nil, types.NewErrorWithStatusCode(
-				errors.New(i18n.T(c, i18n.MsgQuotaUserInsufficient, map[string]any{"Remaining": logger.FormatQuota(userQuota)})),
-				types.ErrorCodeInsufficientUserQuota, http.StatusForbidden,
-				types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
-		}
-		if userQuota-preConsumedQuota < 0 {
-			return nil, types.NewErrorWithStatusCode(
-				errors.New(i18n.T(c, i18n.MsgQuotaPreConsumeInsufficient, map[string]any{"Remaining": logger.FormatQuota(userQuota), "Required": logger.FormatQuota(preConsumedQuota)})),
-				types.ErrorCodeInsufficientUserQuota, http.StatusForbidden,
-				types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
-		}
-		relayInfo.UserQuota = userQuota
+	redisCtx := common.WithRedisBudget(c.Request.Context())
 
+	tryWallet := func() (*BillingSession, *types.NewAPIError) {
 		session := &BillingSession{
 			relayInfo: relayInfo,
-			funding:   &WalletFunding{userId: relayInfo.UserId},
+			redisCtx:  redisCtx,
+			funding:   &WalletFunding{userId: relayInfo.UserId, redisCtx: redisCtx},
 			lang:      i18n.StatedLang(c),
+		}
+		if !session.redisDegraded() {
+			var userQuota int
+			var err error
+			if common.RedisEnabled {
+				var user *model.UserBase
+				user, err = model.GetRelayUserCache(redisCtx, relayInfo.UserId)
+				if err == nil {
+					userQuota = user.Quota
+				}
+			} else {
+				userQuota, err = model.GetUserQuota(relayInfo.UserId, false)
+			}
+			// Redis may fail during the read. In that case the conditional
+			// reservation checks the balance without using the snapshot.
+			if !session.redisDegraded() {
+				if errors.Is(err, model.ErrRelayDatabaseBusy) {
+					return nil, billingDatabaseBusy(err)
+				}
+				if err != nil {
+					return nil, types.NewError(err, types.ErrorCodeQueryDataError, types.ErrOptionWithSkipRetry())
+				}
+				if userQuota <= 0 {
+					return nil, types.NewErrorWithStatusCode(
+						errors.New(i18n.T(c, i18n.MsgQuotaUserInsufficient, map[string]any{"Remaining": logger.FormatQuota(userQuota)})),
+						types.ErrorCodeInsufficientUserQuota, http.StatusForbidden,
+						types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
+				}
+				if userQuota < preConsumedQuota {
+					return nil, types.NewErrorWithStatusCode(
+						errors.New(i18n.T(c, i18n.MsgQuotaPreConsumeInsufficient, map[string]any{"Remaining": logger.FormatQuota(userQuota), "Required": logger.FormatQuota(preConsumedQuota)})),
+						types.ErrorCodeInsufficientUserQuota, http.StatusForbidden,
+						types.ErrOptionWithSkipRetry(), types.ErrOptionWithNoRecordErrorLog())
+				}
+				relayInfo.UserQuota = userQuota
+			}
 		}
 		if apiErr := session.preConsume(c, preConsumedQuota); apiErr != nil {
 			return nil, apiErr
@@ -431,6 +478,7 @@ func NewBillingSession(c *gin.Context, relayInfo *relaycommon.RelayInfo, preCons
 		}
 		session := &BillingSession{
 			relayInfo: relayInfo,
+			redisCtx:  redisCtx,
 			lang:      i18n.StatedLang(c),
 			funding: &SubscriptionFunding{
 				requestId: relayInfo.RequestId,

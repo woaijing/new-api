@@ -38,7 +38,13 @@ func RedisHealthy() bool {
 
 func RedisRequestDegraded(ctx context.Context) bool {
 	budget, _ := ctx.Value(redisBudgetKey{}).(*redisBudget)
-	return !RedisHealthy() || budget != nil && (budget.failed.Load() || time.Duration(budget.spent.Load()) >= redisRequestTimeout)
+	if !RedisHealthy() {
+		if RedisEnabled && budget != nil {
+			budget.failed.Store(true)
+		}
+		return true
+	}
+	return budget != nil && (budget.failed.Load() || time.Duration(budget.spent.Load()) >= redisRequestTimeout)
 }
 
 func MarkRedisRequestDegraded(ctx context.Context) {
@@ -66,6 +72,7 @@ var redisHealth *redisBreaker
 
 type redisOperation struct {
 	start      time.Time
+	reserved   time.Duration
 	parent     context.Context
 	cancel     context.CancelFunc
 	budget     *redisBudget
@@ -83,14 +90,21 @@ func (b *redisBreaker) before(ctx context.Context) (context.Context, error) {
 	timeout := redisOperationTimeout
 	budget, _ := ctx.Value(redisBudgetKey{}).(*redisBudget)
 	if budget != nil {
-		timeout = min(timeout, redisRequestTimeout-time.Duration(budget.spent.Load()))
-		if timeout <= 0 || budget.failed.Load() {
-			return ctx, ErrRedisUnavailable
+		for {
+			used := budget.spent.Load()
+			timeout = min(redisOperationTimeout, redisRequestTimeout-time.Duration(used))
+			if timeout <= 0 || budget.failed.Load() {
+				return ctx, ErrRedisUnavailable
+			}
+			if budget.spent.CompareAndSwap(used, used+int64(timeout)) {
+				break
+			}
 		}
 	}
-	limited, cancel := context.WithTimeout(ctx, timeout)
+	start := time.Now()
+	limited, cancel := context.WithDeadline(ctx, start.Add(timeout))
 	return context.WithValue(limited, redisOperationKey{}, &redisOperation{
-		start: time.Now(), parent: ctx, cancel: cancel, budget: budget, generation: b.generation.Load(),
+		start: start, reserved: timeout, parent: ctx, cancel: cancel, budget: budget, generation: b.generation.Load(),
 	}), nil
 }
 
@@ -150,7 +164,7 @@ func (b *redisBreaker) after(ctx context.Context, err error) {
 	}
 	op.cancel()
 	if op.budget != nil {
-		op.budget.spent.Add(int64(time.Since(op.start)))
+		op.budget.spent.Add(-int64(max(0, op.reserved-time.Since(op.start))))
 		if RedisUnavailable(err) {
 			op.budget.failed.Store(true)
 		}

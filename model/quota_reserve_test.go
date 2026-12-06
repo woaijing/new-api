@@ -606,6 +606,31 @@ func TestRelayRedisDegradationPostgres(t *testing.T) {
 	assert.Zero(t, getUserQuotaFromDB(t, user.Id))
 	assert.Equal(t, 10, getTokenFromDB(t, token.Id).UsedQuota)
 
+	t.Run("unlimited token uses degraded write admission", func(t *testing.T) {
+		unlimited := createReserveTestToken(t, 0)
+		require.NoError(t, db.Model(&unlimited).Update("unlimited_quota", true).Error)
+
+		original := relayBalanceAdmission
+		relayBalanceAdmission = newRelayDBAdmission(1, 2, 1)
+		t.Cleanup(func() { relayBalanceAdmission = original })
+		now := time.Now()
+		require.True(t, relayBalanceAdmission.acquire(now))
+		ctx := common.WithRedisBudget(t.Context())
+		common.MarkRedisRequestDegraded(ctx)
+		ok, err := TryReserveTokenQuotaContext(ctx, unlimited.Id, unlimited.Key, 7, true)
+		relayBalanceAdmission.release()
+		require.ErrorIs(t, err, ErrRelayDatabaseBusy)
+		assert.False(t, ok)
+		assert.Zero(t, getTokenFromDB(t, unlimited.Id).UsedQuota)
+
+		ok, err = TryReserveTokenQuotaContext(ctx, unlimited.Id, unlimited.Key, 7, true)
+		require.NoError(t, err)
+		require.True(t, ok)
+		charged := getTokenFromDB(t, unlimited.Id)
+		assert.Equal(t, -7, charged.RemainQuota)
+		assert.Equal(t, 7, charged.UsedQuota)
+	})
+
 	// Advance the expiry boundary deterministically without a timer. The
 	// database changes bypass local invalidation to model another node.
 	hook.down.Store(true)

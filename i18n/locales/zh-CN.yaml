@@ -100,3 +100,6 @@ channel.upstream_update_failed_channels: "失败渠道 ID（展示 {{.Shown}}/{{
 channel.upstream_update_more_omitted: "（其余 {{.Count}} 个已省略）"
 
 channel.notify_scheduled_subject: "渠道“{{.Name}}” (#{{.Id}}) 插件通知"
+
+relay.database_busy: "计费服务暂时繁忙，请稍后重试。"
+quota.wallet_reservation_insufficient: "钱包余额不足以支付此请求。"

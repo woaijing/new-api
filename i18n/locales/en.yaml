@@ -99,3 +99,6 @@ channel.upstream_update_failed_channels: "Failed channel IDs (showing {{.Shown}}
 channel.upstream_update_more_omitted: " ({{.Count}} more omitted)"
 
 channel.notify_scheduled_subject: "Channel \"{{.Name}}\" (#{{.Id}}) plugin notification"
+
+relay.database_busy: "Billing is temporarily busy. Please retry shortly."
+quota.wallet_reservation_insufficient: "Wallet quota is insufficient for this request."
