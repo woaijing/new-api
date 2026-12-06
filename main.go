@@ -328,6 +328,7 @@ func InitResources() error {
 	common.InitEnv()
 
 	logger.SetupLogger()
+	common.InitSourceCodeInfo()
 
 	// Initialize model settings
 	ratio_setting.InitRatioSettings()

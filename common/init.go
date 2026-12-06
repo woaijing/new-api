@@ -1,11 +1,13 @@
 package common
 
 import (
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"log"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -27,6 +29,25 @@ func printHelp() {
 	fmt.Println("Original Project: OneAPI by JustSong - https://github.com/songquanpeng/one-api")
 	fmt.Println("Maintainer: QuantumNous - https://github.com/QuantumNous/new-api")
 	fmt.Println("Usage: newapi [--port <port>] [--log-dir <log directory>] [--version] [--help]")
+}
+
+func InitSourceCodeInfo() {
+	SourceCodeURL = os.Getenv("SOURCE_CODE_URL")
+	if SourceCodeURL != "" {
+		sourceURL, err := url.Parse(SourceCodeURL)
+		if err != nil || sourceURL.Hostname() == "" || sourceURL.User != nil ||
+			!(strings.HasPrefix(SourceCodeURL, "https://") || strings.HasPrefix(SourceCodeURL, "http://")) {
+			SourceCodeURL = ""
+			SysError(LogText("WARNING: Ignoring invalid SOURCE_CODE_URL. Set it to a public HTTP or HTTPS URL without credentials."))
+		}
+	}
+
+	if _, err := hex.DecodeString(Commit); len(Commit) != 40 || err != nil {
+		Commit = ""
+	}
+	if SourceCodeURL == "" || Commit == "" {
+		SysError(LogText("WARNING: SOURCE_CODE_URL or the build commit is missing. Serving this build over a network without offering its corresponding source does not satisfy AGPLv3 Section 13."))
+	}
 }
 
 func InitEnv() {

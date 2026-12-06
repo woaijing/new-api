@@ -50,6 +50,10 @@ func GetStatus(c *gin.Context) {
 
 	data := gin.H{
 		"version":                     common.Version,
+		"commit":                      common.Commit,
+		"source_url":                  common.SourceCodeURL,
+		"upstream_url":                "https://github.com/QuantumNous/new-api",
+		"license":                     "AGPL-3.0",
 		"start_time":                  common.StartTime,
 		"email_verification":          common.EmailVerificationEnabled,
 		"github_oauth":                common.GitHubOAuthEnabled,
