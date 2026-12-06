@@ -846,6 +846,15 @@ func TestSupplierModelRatioPriorityAndValidation(t *testing.T) {
 			require.Error(t, model.UpdateOption(ratio_setting.GroupModelRatioOption, value))
 		})
 	}
+	t.Run("removed supplier ignores stale model override", func(t *testing.T) {
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString("{}"))
+		t.Cleanup(func() {
+			require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"supplier":1.5}`))
+		})
+		resolved := service.ResolveGroupRatio("default", "supplier", "Exact")
+		assert.Equal(t, 1.0, resolved.GroupRatio)
+		assert.Equal(t, "group", resolved.Source)
+	})
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{ratio_setting.GroupModelRatioOption: "{}"}))
 	assert.Equal(t, 1.5, service.ResolveGroupRatio("default", "supplier", "Exact").GroupRatio)
 }
@@ -923,6 +932,7 @@ func TestSupplierModelRatioAccounting(t *testing.T) {
 		retry             bool
 	}{
 		{"token", "supplier-token", 400, 400, false},
+		{"token with model modifier", "supplier-token@temperature:0.2", 400, 400, false},
 		{"fixed call", "supplier-call", 10_000, 10_000, false},
 		{"expression", "supplier-expr", 400, 400, false},
 		{"retry to higher priced supplier", "supplier-token", 400, 600, true},
