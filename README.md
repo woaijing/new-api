@@ -54,6 +54,8 @@
 
 </div>
 
+This repository contains a modified version of New API. For the official version, see the [upstream repository](https://github.com/QuantumNous/new-api). The [modification record](./MODIFICATIONS.md) documents changes made here.
+
 ---
 
 ## 📝 Project Description

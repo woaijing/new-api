@@ -54,6 +54,8 @@
 
 </div>
 
+本仓库提供 New API 的修改版。官方版本请参见[上游仓库](https://github.com/QuantumNous/new-api)，本仓库的改动见[修改记录](./MODIFICATIONS.md)。
+
 ---
 
 ## 📝 项目说明
