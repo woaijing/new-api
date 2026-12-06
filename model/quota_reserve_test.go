@@ -1,6 +1,7 @@
 package model
 
 import (
+	"database/sql/driver"
 	"errors"
 	"math"
 	"os"
@@ -266,40 +267,124 @@ func TestQuotaBatchPostgres(t *testing.T) {
 	t.Cleanup(func() { assert.NoError(t, db.Migrator().DropTable(tables...)) })
 	require.NoError(t, db.AutoMigrate(tables...))
 
-	t.Run("partial failure then retry", func(t *testing.T) {
+	t.Run("retry after transient update failure", func(t *testing.T) {
 		var batch batchAccumulator
-		for id := 1; id <= 10; id++ {
-			require.NoError(t, db.Create(&User{Id: id, Username: "batch-user-" + strconv.Itoa(id), AffCode: strconv.Itoa(id)}).Error)
-			batch.add(batchUsers, batchDelta{ID: id, Used: 7, Requests: 1})
+		dir := t.TempDir()
+		for id := range 3 {
+			require.NoError(t, db.Create(&User{Id: id + 1, Username: "batch-user-" + strconv.Itoa(id), AffCode: strconv.Itoa(id)}).Error)
+			batch.add(batchUsers, batchDelta{ID: id + 1, Used: 7, Requests: 1})
 		}
-		require.NoError(t, db.Exec("ALTER TABLE t08_batch_test_users ADD CONSTRAINT quota_batch_injected_failure CHECK (id NOT IN (2, 5, 9) OR used_quota = 0)").Error)
-		batch.flush(db)
-		var once []User
-		require.NoError(t, db.Order("id").Find(&once).Error)
-		require.Len(t, once, 10)
-		for _, user := range once {
-			if user.Id == 2 || user.Id == 5 || user.Id == 9 {
-				assert.Zero(t, user.UsedQuota)
-				assert.Zero(t, user.RequestCount)
-				continue
-			}
-			assert.Equal(t, 7, user.UsedQuota)
-			assert.Equal(t, 1, user.RequestCount)
+		require.NoError(t, db.Callback().Update().After("gorm:update").Register("test:transient", func(tx *gorm.DB) {
+			tx.AddError(driver.ErrBadConn)
+		}))
+		batch.flush(db, dir)
+		require.NoError(t, db.Callback().Update().Remove("test:transient"))
+		var users []User
+		require.NoError(t, db.Order("id").Find(&users).Error)
+		require.Len(t, users, 3)
+		for _, user := range users {
+			assert.Zero(t, user.UsedQuota)
+			assert.Zero(t, user.RequestCount)
 		}
-		require.NoError(t, db.Exec("ALTER TABLE t08_batch_test_users DROP CONSTRAINT quota_batch_injected_failure").Error)
-		batch.flush(db)
-		var final []User
-		require.NoError(t, db.Order("id").Find(&final).Error)
-		require.Len(t, final, 10)
-		for _, user := range final {
+		files, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		assert.Empty(t, files)
+		batch.flush(db, dir)
+		require.NoError(t, db.Order("id").Find(&users).Error)
+		for _, user := range users {
 			assert.Equal(t, 7, user.UsedQuota)
 			assert.Equal(t, 1, user.RequestCount)
 		}
 	})
 
+	for _, replay := range []bool{false, true} {
+		name := "periodic flush isolates a permanent row error"
+		if replay {
+			name = "spool replay isolates a permanent row error"
+		}
+		t.Run(name, func(t *testing.T) {
+			require.NoError(t, db.Model(&User{}).Where("id IN ?", []int{1, 2, 3}).Updates(map[string]any{"used_quota": 0, "request_count": 0}).Error)
+			const addConstraint = "ALTER TABLE t08_batch_test_users ADD CONSTRAINT quota_batch_bad_row CHECK (id <> 1 OR used_quota = 0)"
+			const dropConstraint = "ALTER TABLE t08_batch_test_users DROP CONSTRAINT IF EXISTS quota_batch_bad_row"
+			require.NoError(t, db.Exec(addConstraint).Error)
+			t.Cleanup(func() { assert.NoError(t, db.Exec(dropConstraint).Error) })
+
+			dir := t.TempDir()
+			var batch batchAccumulator
+			for id := 1; id <= 3; id++ {
+				batch.add(batchUsers, batchDelta{ID: id, Used: 11, Requests: 1})
+			}
+			before := quarantinedBatchRows.Load()
+			if replay {
+				require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:offline", func(tx *gorm.DB) {
+					tx.AddError(driver.ErrBadConn)
+				}))
+				require.NoError(t, batch.shutdown(db, dir))
+				require.NoError(t, db.Callback().Update().Remove("test:offline"))
+				files, err := os.ReadDir(dir)
+				require.NoError(t, err)
+				require.Len(t, files, 1)
+				path := filepath.Join(dir, files[0].Name())
+				original, err := os.ReadFile(path)
+				require.NoError(t, err)
+				var work []batchWork
+				require.NoError(t, common.Unmarshal(original, &work))
+				require.Len(t, work, 1)
+				blocked := filepath.Join(dir, batchQuarantinePrefix+(batchWork{Receipt: work[0].derivedReceipt("left")}).derivedReceipt("quarantine")+".json")
+				require.NoError(t, os.Mkdir(blocked, 0700))
+				require.Error(t, replayQuotaBatches(db, dir))
+				require.FileExists(t, path)
+				var healthy User
+				require.NoError(t, db.First(&healthy, 2).Error)
+				assert.Equal(t, 11, healthy.UsedQuota)
+
+				// Simulate recovery after healthy rows committed but the quarantine
+				// write failed. Even if the constraint changed, the original file
+				// must keep the same split decision and skip committed increments.
+				require.NoError(t, db.Exec(dropConstraint).Error)
+				require.NoError(t, os.Remove(blocked))
+				require.NoError(t, replayQuotaBatches(db, dir))
+				require.NoError(t, os.WriteFile(path, original, 0600))
+				require.NoError(t, replayQuotaBatches(db, dir))
+				assert.NoFileExists(t, path)
+			} else {
+				batch.flush(db, dir)
+				batch.flush(db, dir)
+			}
+
+			var users []User
+			require.NoError(t, db.Order("id").Find(&users).Error)
+			require.Len(t, users, 3)
+			assert.Zero(t, users[0].UsedQuota)
+			assert.Zero(t, users[0].RequestCount)
+			for _, user := range users[1:] {
+				assert.Equal(t, 11, user.UsedQuota)
+				assert.Equal(t, 1, user.RequestCount)
+			}
+			files, err := os.ReadDir(dir)
+			require.NoError(t, err)
+			require.Len(t, files, 1)
+			require.Contains(t, files[0].Name(), batchQuarantinePrefix)
+			data, err := os.ReadFile(filepath.Join(dir, files[0].Name()))
+			require.NoError(t, err)
+			var isolated []batchWork
+			require.NoError(t, common.Unmarshal(data, &isolated))
+			require.Len(t, isolated, 1)
+			assert.Equal(t, batchUsers, isolated[0].Kind)
+			require.Len(t, isolated[0].Deltas, 1)
+			expected := batchDelta{ID: 1, Used: 11, Requests: 1}
+			if replay {
+				expected.Failures = 1
+			}
+			assert.Equal(t, expected, isolated[0].Deltas[0])
+			assert.Equal(t, before+1, quarantinedBatchRows.Load())
+		})
+	}
+
 	t.Run("independent nodes and concurrent accumulation", func(t *testing.T) {
 		require.NoError(t, db.Create(&Channel{Id: 1, Key: "batch"}).Error)
 		var first, second batchAccumulator
+		dir := t.TempDir()
 		var producers sync.WaitGroup
 		for range 1000 {
 			producers.Go(func() {
@@ -309,8 +394,8 @@ func TestQuotaBatchPostgres(t *testing.T) {
 		producers.Wait()
 		second.add(batchChannels, batchDelta{ID: 1, Used: 300})
 		var flushers sync.WaitGroup
-		flushers.Go(func() { first.flush(db) })
-		flushers.Go(func() { second.flush(db) })
+		flushers.Go(func() { first.flush(db, dir) })
+		flushers.Go(func() { second.flush(db, dir) })
 		flushers.Wait()
 		var channel Channel
 		require.NoError(t, db.First(&channel, 1).Error)
@@ -321,6 +406,7 @@ func TestQuotaBatchPostgres(t *testing.T) {
 		channel := Channel{Id: 3, Key: "unknown-commit"}
 		require.NoError(t, db.Create(&channel).Error)
 		var batch batchAccumulator
+		dir := t.TempDir()
 		batch.add(batchChannels, batchDelta{ID: channel.Id, Used: 23})
 
 		// Commit the real transaction here so the commit inside apply returns
@@ -333,14 +419,14 @@ func TestQuotaBatchPostgres(t *testing.T) {
 				commitErr = tx.Commit().Error
 			}
 		}))
-		batch.flush(db)
+		batch.flush(db, dir)
 		require.NoError(t, db.Callback().Update().Remove("test:early_commit"))
 		require.True(t, commitAttempted)
 		require.NoError(t, commitErr)
 		require.NoError(t, db.First(&channel, channel.Id).Error)
 		require.Equal(t, int64(23), channel.UsedQuota)
 
-		batch.flush(db)
+		batch.flush(db, dir)
 		require.NoError(t, db.First(&channel, channel.Id).Error)
 		assert.Equal(t, int64(23), channel.UsedQuota)
 	})
