@@ -441,4 +441,26 @@ func TestBillingSessionSubscriptionCache(t *testing.T) {
 		require.NoError(t, err)
 		t.Logf("wallet and token charged %d each, subscription charged 0", initialQuota-quota)
 	})
+
+	t.Run("positive cache expires with subscription", func(t *testing.T) {
+		previousSyncFrequency := common.SyncFrequency
+		common.SyncFrequency = 60
+		t.Cleanup(func() { common.SyncFrequency = previousSyncFrequency })
+
+		_, err := model.AdminBindSubscription(user.Id, plan.Id, "")
+		require.NoError(t, err)
+		var sub model.UserSubscription
+		require.NoError(t, db.Where("user_id = ? AND status = ?", user.Id, "active").First(&sub).Error)
+		expiry := time.Unix(time.Now().Unix()+4, 0)
+		require.NoError(t, db.Model(&sub).Update("end_time", expiry.Unix()).Error)
+		queries.Store(0)
+		check(t, true)
+		check(t, true)
+		require.Equal(t, int64(1), queries.Load())
+
+		// Cross the stored deadline without calling a writer that invalidates the cache.
+		<-time.After(time.Until(expiry))
+		check(t, false)
+		require.Equal(t, int64(2), queries.Load())
+	})
 }
