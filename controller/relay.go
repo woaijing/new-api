@@ -166,14 +166,20 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}
 	relayInfo.SetRequestPluginIngress(ingressSteps, ingressRecord)
 
+	var attemptStart, attemptEnd time.Time
+	attemptRecorded, retried := false, false
 	defer func() {
 		recovered := recover()
 		resultErr := newAPIError
 		if recovered != nil {
 			resultErr = types.NewError(fmt.Errorf("relay panic: %v", recovered), types.ErrorCodeBadResponse)
 		}
-		if relayFormat != types.RelayFormatOpenAIRealtime {
-			perfmetrics.RecordRelayResult(c.Request.Context(), relayInfo, resultErr)
+		if relayFormat != types.RelayFormatOpenAIRealtime && !attemptRecorded {
+			if !retried {
+				perfmetrics.RecordRelayResult(c.Request.Context(), relayInfo, resultErr)
+			} else {
+				perfmetrics.RecordRelayAttempt(c.Request.Context(), relayInfo, resultErr, attemptStart, attemptEnd)
+			}
 		}
 		if recovered != nil {
 			panic(recovered)
@@ -234,6 +240,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 		// The request plugins' reply checks read the answer this attempt
 		// writes; without a reply instance nothing changes.
+		retried = retried || attemptRecorded
+		attemptRecorded = false
+		attemptEnd = time.Time{}
+		attemptStart = time.Now()
 		finishReply := requestplugin.Reply(c, relayFormat, relayInfo)
 		switch relayFormat {
 		case types.RelayFormatOpenAIRealtime:
@@ -246,6 +256,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			newAPIError = relayHandler(c, relayInfo)
 		}
 		finishReply()
+		attemptEnd = time.Now()
 
 		if newAPIError == nil {
 			service.MarkRequestPolicySuccess(c, relayInfo.StreamStatus)
@@ -257,6 +268,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		relayInfo.LastError = newAPIError
 
 		decision := service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
+		if decision.Action == "retry" && relayFormat != types.RelayFormatOpenAIRealtime {
+			perfmetrics.RecordRelayAttempt(c.Request.Context(), relayInfo, newAPIError, attemptStart, attemptEnd)
+			attemptRecorded = true
+		}
 		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)
 		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, relayInfo)
 

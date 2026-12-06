@@ -3,6 +3,7 @@ package perfmetrics
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -99,7 +100,8 @@ func rootAPIError(apiErr *types.NewAPIError) *types.NewAPIError {
 func classifyFailure(local bool, code, errorType string, status int) Outcome {
 	code, errorType = strings.ToLower(code), strings.ToLower(errorType)
 	if local {
-		if strings.HasPrefix(code, "violation_fee.") {
+		if strings.HasPrefix(code, "violation_fee.") ||
+			(types.ErrorCode(code) == types.ErrorCodeUpdateDataError && status == http.StatusServiceUnavailable) {
 			return OutcomeIgnored
 		}
 		switch types.ErrorCode(code) {

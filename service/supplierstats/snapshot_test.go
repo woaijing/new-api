@@ -13,6 +13,8 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/supplier_setting"
@@ -152,7 +154,22 @@ func TestSupplierProfilesAndSnapshots(t *testing.T) {
 		// Add a second node's sample to the shared view of the current bucket.
 		require.NoError(t, client.HSet(ctx, redisKey(streamModel), "req", 2, "lat", 4000).Err())
 		require.NoError(t, client.HSet(ctx, redisKey(nonstreamModel), "req", 1, "ok", 1, "lat", 400, "out", 8, "gen_ms", 400).Err())
-		require.NoError(t, client.HSet(ctx, redisKey(failedModel), "req", 1, "lat", 800).Err())
+		require.NoError(t, db.Create(&model.PerfMetric{
+			ModelName: failedModel, Group: "default", BucketTs: bucket - 3600,
+			RequestCount: 1, SuccessCount: 1, TotalLatencyMs: 800,
+		}).Error)
+		require.NoError(t, refresh(ctx, now, time.Hour))
+		healthy, ok := Get(failedModel, "default")
+		require.True(t, ok)
+		require.Equal(t, 1.0, healthy.SuccessRate)
+
+		perfmetrics.RecordRelayAttempt(ctx, &relaycommon.RelayInfo{
+			OriginModelName: failedModel, UsingGroup: "default",
+		}, types.NewErrorWithStatusCode(context.DeadlineExceeded, types.ErrorCodeChannelTimeout, 504),
+			now.Add(-800*time.Millisecond), now)
+		require.Eventually(t, func() bool {
+			return client.HGet(ctx, redisKey(failedModel), "req").Val() == "1"
+		}, time.Second, time.Millisecond)
 
 		require.NoError(t, refresh(ctx, now, time.Hour))
 		seconds := now.Unix() - bucket + 3600
@@ -162,7 +179,7 @@ func TestSupplierProfilesAndSnapshots(t *testing.T) {
 		}{
 			{streamModel, Stats{3, 2.0 / 3, 200, 1666, 30, seconds}},
 			{nonstreamModel, Stats{1, 1, 0, 400, 20, seconds}},
-			{failedModel, Stats{1, 0, 0, 800, 0, seconds}},
+			{failedModel, Stats{2, 0.5, 0, 800, 0, seconds}},
 			{"t05:missing", Stats{}},
 		} {
 			t.Run(tc.model, func(t *testing.T) {

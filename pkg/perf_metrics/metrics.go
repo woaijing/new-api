@@ -33,26 +33,32 @@ func Init() {
 	go flushLoop()
 }
 
-// RecordRelayResult samples one finished relay exactly once, at the request
-// boundary, regardless of how many channel attempts it took.
+// RecordRelayResult records the terminal result of a relay with no retries.
 func RecordRelayResult(ctx context.Context, info *relaycommon.RelayInfo, apiErr *types.NewAPIError) {
-	if info == nil {
-		return
+	if info != nil {
+		RecordRelayAttempt(ctx, info, apiErr, info.StartTime, time.Time{})
 	}
+}
+
+// RecordRelayAttempt records a finished attempt before the relay state is reset.
+// A zero end time uses the time of recording.
+func RecordRelayAttempt(ctx context.Context, info *relaycommon.RelayInfo, apiErr *types.NewAPIError, start, end time.Time) {
 	outcome := ClassifyRelayOutcome(ctx, info, apiErr)
 	if outcome == OutcomeIgnored {
 		return
 	}
-	now := time.Now()
-	hasTtft := info.IsStream && info.HasSendResponse()
+	if end.IsZero() {
+		end = time.Now()
+	}
+	hasTtft := info.IsStream && info.FirstResponseTime.After(start)
 	ttftMs := int64(0)
 	if hasTtft {
-		ttftMs = info.FirstResponseTime.Sub(info.StartTime).Milliseconds()
+		ttftMs = info.FirstResponseTime.Sub(start).Milliseconds()
 	}
-	latencyMs := now.Sub(info.StartTime).Milliseconds()
+	latencyMs := end.Sub(start).Milliseconds()
 	generationMs := latencyMs
 	if hasTtft {
-		generationMs = now.Sub(info.FirstResponseTime).Milliseconds()
+		generationMs = end.Sub(info.FirstResponseTime).Milliseconds()
 	}
 	if generationMs <= 0 {
 		generationMs = latencyMs
@@ -141,9 +147,11 @@ func Record(sample Sample) {
 	}
 	actual, _ := hotBuckets.LoadOrStore(key, &atomicBucket{})
 	actual.(*atomicBucket).add(sample)
-	gopool.Go(func() {
-		recordRedis(key, sample)
-	})
+	if common.RedisEnabled && common.RDB != nil {
+		gopool.Go(func() {
+			recordRedis(key, sample)
+		})
+	}
 }
 
 // queryWindow covers the current partial hour plus the preceding complete
