@@ -97,12 +97,12 @@ func GetProfiles() map[string]Profile {
 }
 
 func ValidateProfiles(value string, groups map[string]string) error {
-	_, err := parseProfiles(value, groups)
+	_, err := parseProfiles(value, groups, false)
 	return err
 }
 
 func LoadProfiles(value string) error {
-	next, err := parseProfiles(value, setting.GetUserUsableGroupsCopy())
+	next, err := parseProfiles(value, setting.GetUserUsableGroupsCopy(), true)
 	if err != nil {
 		return err
 	}
@@ -110,7 +110,7 @@ func LoadProfiles(value string) error {
 	return nil
 }
 
-func parseProfiles(value string, groups map[string]string) (profiles, error) {
+func parseProfiles(value string, groups map[string]string, skipUnknownGroups bool) (profiles, error) {
 	var next profiles
 	if err := common.UnmarshalJsonStr(value, &next); err != nil {
 		return nil, err
@@ -118,9 +118,15 @@ func parseProfiles(value string, groups map[string]string) (profiles, error) {
 	if next == nil {
 		next = make(profiles)
 	}
+	var skippedGroups []string
 	for group, profile := range next {
 		if _, exists := groups[group]; !exists || group == "" {
-			return nil, fmt.Errorf("unknown supplier group %q", group)
+			if !skipUnknownGroups {
+				return nil, fmt.Errorf("unknown supplier group %q", group)
+			}
+			delete(next, group)
+			skippedGroups = append(skippedGroups, group)
+			continue
 		}
 		if utf8.RuneCountInString(profile.DisplayName) > 128 || utf8.RuneCountInString(profile.Description) > 1024 {
 			return nil, fmt.Errorf("supplier profile text is too long for group %q", group)
@@ -133,6 +139,10 @@ func parseProfiles(value string, groups map[string]string) (profiles, error) {
 			}
 		}
 		next[group] = profile
+	}
+	if len(skippedGroups) > 0 {
+		slices.Sort(skippedGroups)
+		common.SysLog(common.LogText("skipping supplier profiles for unknown groups: %q", skippedGroups))
 	}
 	return next, nil
 }
