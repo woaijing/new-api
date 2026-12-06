@@ -3,16 +3,29 @@ package controller
 import (
 	"net/http"
 	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/supplierstats"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/supplier_setting"
 
 	"github.com/gin-gonic/gin"
 )
+
+type pricingSupplier struct {
+	DisplayName string   `json:"display_name"`
+	Description string   `json:"description"`
+	Icon        string   `json:"icon"`
+	Tags        []string `json:"tags"`
+	Sort        int      `json:"sort"`
+}
 
 func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string]string) []model.Pricing {
 	if len(pricing) == 0 {
@@ -43,6 +56,36 @@ func GetPricing(c *gin.Context) {
 	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
 	usableGroup := service.GetUserUsableGroups(userGroup)
 	pricing := filterPricingByUsableGroups(model.GetPricing(), usableGroup)
+	profiles := supplier_setting.GetProfiles()
+	suppliers := make(map[string]pricingSupplier, len(usableGroup))
+	for group := range usableGroup {
+		profile := profiles[group]
+		if group == "auto" || profile.Hidden {
+			continue
+		}
+		if profile.DisplayName == "" {
+			profile.DisplayName = group
+		}
+		if profile.Tags == nil {
+			profile.Tags = []string{}
+		}
+		suppliers[group] = pricingSupplier{
+			DisplayName: profile.DisplayName, Description: profile.Description,
+			Icon: profile.Icon, Tags: profile.Tags, Sort: profile.Sort,
+		}
+	}
+
+	// The config's JSON representation contains only explicit model overrides.
+	// Decode a private copy so filtering cannot mutate the billing snapshot.
+	var groupModelRatio map[string]map[string]float64
+	configured, err := ratio_setting.GetGroupRatioSetting().GroupModelRatio.MarshalJSON()
+	if err == nil {
+		err = common.Unmarshal(configured, &groupModelRatio)
+	}
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	groupRatio := ratio_setting.GetGroupRatioCopy()
 	for group := range groupRatio {
 		if _, ok := usableGroup[group]; !ok {
@@ -52,7 +95,13 @@ func GetPricing(c *gin.Context) {
 		if userGroup != "" {
 			if ratio, ok := ratio_setting.GetGroupGroupRatio(userGroup, group); ok {
 				groupRatio[group] = ratio
+				delete(groupModelRatio, group)
 			}
+		}
+	}
+	for group := range groupModelRatio {
+		if _, ok := groupRatio[group]; !ok || len(groupModelRatio[group]) == 0 {
+			delete(groupModelRatio, group)
 		}
 	}
 
@@ -61,11 +110,60 @@ func GetPricing(c *gin.Context) {
 		"data":               pricing,
 		"vendors":            model.GetVendors(),
 		"group_ratio":        groupRatio,
+		"group_model_ratio":  groupModelRatio,
+		"suppliers":          suppliers,
 		"usable_group":       usableGroup,
 		"supported_endpoint": model.GetSupportedEndpointMap(),
 		"auto_groups":        service.GetUserAutoGroup(userGroup),
 		"model_order":        service.BuildModelSquareOrder(pricing),
 		"pricing_version":    "a42d372ccf0b5dd13ecf71203521f9d2",
+	})
+}
+
+type pricingSupplierStats struct {
+	RequestCount int64   `json:"request_count"`
+	SuccessRate  float64 `json:"success_rate"`
+	AvgTtftMs    int64   `json:"avg_ttft_ms"`
+	AvgLatencyMs int64   `json:"avg_latency_ms"`
+	AvgTps       float64 `json:"avg_tps"`
+	WindowSec    int64   `json:"window_sec"`
+}
+
+func GetPricingSupplierStats(c *gin.Context) {
+	getPricingSupplierStats(c, supplierstats.Get)
+}
+
+func getPricingSupplierStats(c *gin.Context, lookup func(string, string) (supplierstats.Stats, bool)) {
+	const maxModelNameLength = 128
+	modelName := c.Query("model")
+	if strings.TrimSpace(modelName) == "" || !utf8.ValidString(modelName) || utf8.RuneCountInString(modelName) > maxModelNameLength {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+
+	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+	usableGroups := service.GetUserUsableGroups(userGroup)
+	stats := make(map[string]pricingSupplierStats)
+	visible := false
+	for _, group := range model.GetCachedModelEnableGroups(modelName) {
+		_, usable := usableGroups[group]
+		visible = visible || usable || group == "all"
+		if !usable || group == "auto" || supplier_setting.GetProfile(group).Hidden {
+			continue
+		}
+		if value, ok := lookup(modelName, group); ok {
+			stats[group] = pricingSupplierStats(value)
+		}
+	}
+	if !visible {
+		common.ApiErrorStatus(c, http.StatusNotFound, common.NewMessage("Model not found"))
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"success":          true,
+		"data":             stats,
+		"snapshot_age_sec": supplierstats.SnapshotAge() / time.Second,
 	})
 }
 

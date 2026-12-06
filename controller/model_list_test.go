@@ -13,15 +13,20 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service/supplierstats"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/supplier_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
@@ -709,4 +714,182 @@ func TestSetupLoginDoesNotTouchPasswordWhenPasswordFieldOmitted(t *testing.T) {
 	var stored model.User
 	require.NoError(t, db.First(&stored, user.Id).Error)
 	assert.Equal(t, hashedPassword, stored.Password)
+}
+
+func TestPricingSupplierQuotesAndStats(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("set TEST_POSTGRES_DSN to run supplier pricing tests")
+	}
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	tx := db.Begin()
+	require.NoError(t, tx.Error)
+	t.Cleanup(func() { require.NoError(t, tx.Rollback().Error) })
+
+	var version string
+	require.NoError(t, tx.Raw("SHOW server_version").Scan(&version).Error)
+	t.Logf("PostgreSQL %s", version)
+	require.NoError(t, tx.AutoMigrate(&model.Ability{}, &model.Channel{}, &model.Model{}, &model.Vendor{}))
+	previousDB, previousExport := model.DB, common.DataExportEnabled
+	model.DB, common.DataExportEnabled = tx, false
+	model.InvalidatePricingCache()
+	t.Cleanup(func() {
+		model.DB, common.DataExportEnabled = previousDB, previousExport
+		model.InvalidatePricingCache()
+	})
+
+	ratios := ratio_setting.GetGroupRatioSetting()
+	restoreModelRatios, err := ratios.GroupModelRatio.MarshalJSON()
+	require.NoError(t, err)
+	restoreProfiles, err := common.Marshal(supplier_setting.GetProfiles())
+	require.NoError(t, err)
+	previousUsable := setting.UserUsableGroups2JSONString()
+	previousRatio := ratio_setting.GroupRatio2JSONString()
+	previousSpecial := ratio_setting.GroupGroupRatio2JSONString()
+	previousTierGroups := ratios.GroupSpecialUsableGroup.ReadAll()
+	t.Cleanup(func() {
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(previousUsable))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(previousRatio))
+		require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(previousSpecial))
+		require.NoError(t, ratios.GroupModelRatio.UnmarshalJSON(restoreModelRatios))
+		require.NoError(t, supplier_setting.LoadProfiles(string(restoreProfiles)))
+		ratios.GroupSpecialUsableGroup.Clear()
+		ratios.GroupSpecialUsableGroup.AddAll(previousTierGroups)
+	})
+
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"t10-special":"Special","t10-model":"Model","t10-base":"Base","t10-hidden":"Hidden","t10-private":"Private"}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"t10-special":2,"t10-model":2,"t10-base":2,"t10-hidden":2,"t10-private":2}`))
+	require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(`{"t10-tier":{"t10-special":0.5}}`))
+	ratios.GroupSpecialUsableGroup.Set("t10-tier", map[string]string{"-:t10-private": ""})
+	require.NoError(t, ratios.GroupModelRatio.UnmarshalJSON([]byte("{}")))
+	require.NoError(t, supplier_setting.LoadProfiles("{}"))
+
+	const modelName = "t10-pricing-model"
+	var abilities []model.Ability
+	for _, group := range []string{"t10-special", "t10-model", "t10-base", "t10-hidden", "t10-private"} {
+		abilities = append(abilities, model.Ability{Group: group, Model: modelName, ChannelId: 100010, Enabled: true})
+	}
+	abilities = append(abilities, model.Ability{Group: "t10-private", Model: "t10-private-model", ChannelId: 100010, Enabled: true})
+	require.NoError(t, tx.Create(&abilities).Error)
+
+	request := func(handler gin.HandlerFunc, path, userGroup string) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Request = httptest.NewRequest(http.MethodGet, path, nil)
+		common.SetContextKey(ctx, constant.ContextKeyUserGroup, userGroup)
+		handler(ctx)
+		return recorder
+	}
+	readPricing := func(userGroup string) map[string]any {
+		response := request(GetPricing, "/api/pricing", userGroup)
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		var body map[string]any
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &body))
+		require.Equal(t, true, body["success"])
+		return body
+	}
+
+	baseline := readPricing("t10-tier")
+	assert.Equal(t, map[string]any{}, baseline["group_model_ratio"])
+	assert.Equal(t, map[string]any{"display_name": "t10-base", "description": "", "icon": "", "tags": []any{}, "sort": float64(0)}, baseline["suppliers"].(map[string]any)["t10-base"])
+	assert.Equal(t, map[string]any{"t10-special": 0.5, "t10-model": 2.0, "t10-base": 2.0, "t10-hidden": 2.0}, baseline["group_ratio"])
+	assert.Equal(t, map[string]any{"t10-special": "Special", "t10-model": "Model", "t10-base": "Base", "t10-hidden": "Hidden", "t10-tier": "User group"}, baseline["usable_group"])
+	assert.Equal(t, "a42d372ccf0b5dd13ecf71203521f9d2", baseline["pricing_version"])
+	found := false
+	for _, row := range baseline["data"].([]any) {
+		item := row.(map[string]any)
+		assert.NotEqual(t, "t10-private-model", item["model_name"])
+		if item["model_name"] == modelName {
+			found = true
+			assert.ElementsMatch(t, []any{"t10-special", "t10-model", "t10-base", "t10-hidden"}, item["enable_groups"])
+		}
+	}
+	assert.True(t, found)
+
+	require.NoError(t, supplier_setting.LoadProfiles(`{"t10-model":{"display_name":"Named","description":"Description","icon":"https://example.com/icon.png","tags":["tag"],"sort":3},"t10-hidden":{"hidden":true},"t10-private":{"display_name":"Private"}}`))
+	require.NoError(t, ratios.GroupModelRatio.UnmarshalJSON([]byte(`{"t10-special":{"t10-pricing-model":1.5},"t10-model":{"t10-pricing-model":1.25},"t10-private":{"t10-pricing-model":1.75}}`)))
+	pricing := readPricing("t10-tier")
+	suppliers := pricing["suppliers"].(map[string]any)
+	assert.NotContains(t, suppliers, "t10-hidden")
+	assert.NotContains(t, suppliers, "t10-private")
+	assert.Equal(t, map[string]any{"display_name": "Named", "description": "Description", "icon": "https://example.com/icon.png", "tags": []any{"tag"}, "sort": float64(3)}, suppliers["t10-model"])
+	overrides := pricing["group_model_ratio"].(map[string]any)
+	assert.Equal(t, map[string]any{"t10-model": map[string]any{modelName: 1.25}}, overrides)
+
+	for _, group := range []string{"t10-special", "t10-model", "t10-base"} {
+		ratio := pricing["group_ratio"].(map[string]any)[group]
+		if models, ok := overrides[group].(map[string]any); ok {
+			if override, exists := models[modelName]; exists {
+				ratio = override
+			}
+		}
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		actual := helper.HandleGroupRatio(ctx, &relaycommon.RelayInfo{UserGroup: "t10-tier", UsingGroup: group, OriginModelName: modelName})
+		assert.Equal(t, actual.GroupRatio, ratio, group)
+	}
+
+	anonymous := readPricing("")
+	assert.Contains(t, anonymous["suppliers"], "t10-private")
+	assert.NotContains(t, anonymous["suppliers"], "t10-hidden")
+	assert.Equal(t, map[string]any{modelName: 1.5}, anonymous["group_model_ratio"].(map[string]any)["t10-special"])
+	delete(pricing, "suppliers")
+	delete(pricing, "group_model_ratio")
+	delete(baseline, "suppliers")
+	delete(baseline, "group_model_ratio")
+	assert.Equal(t, baseline, pricing)
+
+	// Invalidate the pricing TTL to catch any implicit cache refresh in the stats handler.
+	model.InvalidatePricingCache()
+	sqlCalls := 0
+	countSQL := func(*gorm.DB) { sqlCalls++ }
+	const callback = "t10:count_sql"
+	require.NoError(t, tx.Callback().Query().Before("gorm:query").Register(callback, countSQL))
+	require.NoError(t, tx.Callback().Row().Before("gorm:row").Register(callback, countSQL))
+	require.NoError(t, tx.Callback().Raw().Before("gorm:raw").Register(callback, countSQL))
+	t.Cleanup(func() {
+		assert.NoError(t, tx.Callback().Query().Remove(callback))
+		assert.NoError(t, tx.Callback().Row().Remove(callback))
+		assert.NoError(t, tx.Callback().Raw().Remove(callback))
+	})
+
+	const statsPath = "/api/pricing/supplier-stats?model="
+	value := supplierstats.Stats{RequestCount: 4, SuccessRate: 0.75, AvgTtftMs: 20, AvgLatencyMs: 400, AvgTps: 12.5, WindowSec: 3600}
+	statsResponse := request(func(c *gin.Context) {
+		getPricingSupplierStats(c, func(name, group string) (supplierstats.Stats, bool) {
+			assert.Equal(t, modelName, name)
+			assert.NotContains(t, []string{"t10-hidden", "t10-private"}, group)
+			return value, group == "t10-model"
+		})
+	}, statsPath+modelName, "t10-tier")
+	require.Equal(t, http.StatusOK, statsResponse.Code)
+	var body struct {
+		Data map[string]pricingSupplierStats `json:"data"`
+		Age  *int64                          `json:"snapshot_age_sec"`
+	}
+	require.NoError(t, common.Unmarshal(statsResponse.Body.Bytes(), &body))
+	assert.Equal(t, map[string]pricingSupplierStats{"t10-model": pricingSupplierStats(value)}, body.Data)
+	assert.NotNil(t, body.Age)
+	assert.Contains(t, statsResponse.Body.String(), `"avg_ttft_ms":20`)
+
+	for _, tc := range []struct {
+		name string
+		want int
+	}{
+		{modelName, http.StatusOK},
+		{"unknown", http.StatusNotFound},
+		{"t10-private-model", http.StatusNotFound},
+		{strings.Repeat("a", 129), http.StatusBadRequest},
+		{"", http.StatusBadRequest},
+	} {
+		response := request(GetPricingSupplierStats, statsPath+tc.name, "t10-tier")
+		assert.Equal(t, tc.want, response.Code, response.Body.String())
+		if tc.want == http.StatusOK {
+			assert.Contains(t, response.Body.String(), `"data":{}`)
+		}
+	}
+	assert.Zero(t, sqlCalls)
 }
