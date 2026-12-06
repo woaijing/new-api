@@ -199,12 +199,12 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 				}
 			}
 			t.Setenv("SQL_DSN", dsn)
-			oldDB, oldPath, oldMaster, oldRedis := model.DB, common.SQLitePath, common.IsMasterNode, common.RedisEnabled
+			oldDB, oldPath, oldMaster := model.DB, common.SQLitePath, common.IsMasterNode
 			oldType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
-			common.SQLitePath, common.IsMasterNode, common.RedisEnabled = filepath.Join(t.TempDir(), "perf.db"), false, false
+			common.SQLitePath, common.IsMasterNode = filepath.Join(t.TempDir(), "perf.db"), false
 			hotBuckets.Clear()
 			t.Cleanup(func() {
-				model.DB, common.SQLitePath, common.IsMasterNode, common.RedisEnabled = oldDB, oldPath, oldMaster, oldRedis
+				model.DB, common.SQLitePath, common.IsMasterNode = oldDB, oldPath, oldMaster
 				common.SetDatabaseTypes(oldType, oldLogType)
 				hotBuckets.Clear()
 			})

@@ -4,6 +4,7 @@ import (
 	"maps"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -14,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/performance_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/supplier_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"gorm.io/gorm"
 )
@@ -198,6 +200,8 @@ func InitOptionMap() {
 // LoadOptionsFromDatabase applies every stored option. A failed read keeps
 // the options in memory as they are.
 func LoadOptionsFromDatabase() error {
+	supplierProfilesOptionMutex.Lock()
+	defer supplierProfilesOptionMutex.Unlock()
 	requestPolicyOptionMutex.Lock()
 	defer requestPolicyOptionMutex.Unlock()
 	passkeyOptionMutex.Lock()
@@ -212,7 +216,12 @@ func LoadOptionsFromDatabase() error {
 		}
 	}()
 	passkeyOptions := make(map[string]string)
+	var supplierProfiles *Option
 	for _, option := range options {
+		if option.Key == supplier_setting.ProfilesOption {
+			supplierProfiles = option
+			continue
+		}
 		if IsPasskeyDomainOption(option.Key) {
 			passkeyOptions[option.Key] = option.Value
 			continue
@@ -220,6 +229,11 @@ func LoadOptionsFromDatabase() error {
 		err := updateOptionMap(option.Key, option.Value)
 		if err != nil {
 			common.SysLog(common.LogText("failed to update option map: %s", err.Error()))
+		}
+	}
+	if supplierProfiles != nil {
+		if err := updateOptionMap(supplierProfiles.Key, supplierProfiles.Value); err != nil {
+			common.SysError(common.LogText("failed to update supplier profiles: %s", err.Error()))
 		}
 	}
 	applyPasskeyDomainOptions(passkeyOptions)
@@ -288,7 +302,12 @@ func validateOptionValue(key string, value string) error {
 	return nil
 }
 
+var supplierProfilesOptionMutex sync.Mutex
+
 func UpdateOption(key string, value string) error {
+	if key == supplier_setting.ProfilesOption || key == "UserUsableGroups" {
+		return UpdateOptionsBulk(map[string]string{key: value})
+	}
 	if IsRequestPolicyOption(key) {
 		return UpdateRequestPolicyOptions(map[string]string{key: value})
 	}
@@ -338,6 +357,24 @@ func UpdateOptionsBulk(values map[string]string) error {
 			return err
 		}
 	}
+	profiles, updateProfiles := values[supplier_setting.ProfilesOption]
+	groupJSON, updateGroups := values["UserUsableGroups"]
+	if updateProfiles || updateGroups {
+		supplierProfilesOptionMutex.Lock()
+		defer supplierProfilesOptionMutex.Unlock()
+	}
+	if updateProfiles {
+		groups := setting.GetUserUsableGroupsCopy()
+		if updateGroups {
+			groups = nil
+			if err := common.UnmarshalJsonStr(groupJSON, &groups); err != nil {
+				return err
+			}
+		}
+		if err := supplier_setting.ValidateProfiles(profiles, groups); err != nil {
+			return err
+		}
+	}
 	var policySnapshot *RequestPolicySnapshot
 	for key := range values {
 		if IsRequestPolicyOption(key) {
@@ -376,7 +413,15 @@ func UpdateOptionsBulk(values map[string]string) error {
 	}
 	BumpSyncTopic(SyncTopicOptions)
 	for k, v := range values {
+		if k == supplier_setting.ProfilesOption {
+			continue
+		}
 		if err := updateOptionMap(k, v); err != nil {
+			return err
+		}
+	}
+	if updateProfiles {
+		if err := updateOptionMap(supplier_setting.ProfilesOption, profiles); err != nil {
 			return err
 		}
 	}
@@ -395,6 +440,13 @@ func updateOptionMap(key string, value string) (err error) {
 	}
 	common.OptionMapRWMutex.Lock()
 	defer common.OptionMapRWMutex.Unlock()
+	if key == supplier_setting.ProfilesOption {
+		if err := supplier_setting.LoadProfiles(value); err != nil {
+			return err
+		}
+		common.OptionMap[key] = value
+		return nil
+	}
 	common.OptionMap[key] = value
 
 	// 检查是否是模型配置 - 使用更规范的方式处理
@@ -743,6 +795,11 @@ func handleConfigUpdate(key, value string) bool {
 		configKey: value,
 	}
 	config.UpdateConfigFromMap(cfg, configMap)
+	if key == supplier_setting.PerfMetricsEnabledOption {
+		if enabled, err := strconv.ParseBool(value); err == nil {
+			supplier_setting.SetMetricsEnabled(enabled)
+		}
+	}
 
 	// 特定配置的后处理
 	if configName == "performance_setting" {
