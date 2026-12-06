@@ -1,15 +1,19 @@
 package relay
 
 import (
+	"bytes"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
 	"github.com/QuantumNous/new-api/relay/channel/gemini"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
@@ -18,9 +22,13 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
 )
 
 func TestResponseModelComparisonAndLog(t *testing.T) {
@@ -262,4 +270,139 @@ func TestResponseModelDoesNotRecordSynthesizedModel(t *testing.T) {
 	})
 	require.Nil(t, apiErr)
 	assert.Nil(t, info.ResponseModel)
+}
+
+func TestFixedAudioRequestBilling(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN is not configured")
+	}
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, sqlDB.Close()) })
+	tx := db.Begin()
+	require.NoError(t, tx.Error)
+	t.Cleanup(func() { assert.NoError(t, tx.Rollback().Error) })
+
+	oldDB, oldLogDB := model.DB, model.LOG_DB
+	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
+	oldLogs, oldRedis, oldCount := common.LogConsumeEnabled, common.RedisEnabled, constant.CountToken
+	oldBatch, oldBatchUsage := common.BatchUpdateEnabled, common.BatchUsageUpdateEnabled
+	quotaSetting := operation_setting.GetQuotaSetting()
+	oldTrust := quotaSetting.TrustQuotaUSD
+	oldPrices, oldGroups := ratio_setting.ModelPrice2JSONString(), ratio_setting.GroupRatio2JSONString()
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = oldDB, oldLogDB
+		common.SetDatabaseTypes(oldMain, oldLog)
+		common.LogConsumeEnabled, common.RedisEnabled, constant.CountToken = oldLogs, oldRedis, oldCount
+		common.BatchUpdateEnabled, common.BatchUsageUpdateEnabled = oldBatch, oldBatchUsage
+		quotaSetting.TrustQuotaUSD = oldTrust
+		assert.NoError(t, ratio_setting.UpdateModelPriceByJSONString(oldPrices))
+		assert.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(oldGroups))
+	})
+	model.DB, model.LOG_DB = tx, tx
+	common.SetDatabaseTypes(common.DatabaseTypePostgreSQL, common.DatabaseTypePostgreSQL)
+	common.LogConsumeEnabled, common.RedisEnabled, constant.CountToken = true, false, false
+	common.BatchUpdateEnabled, common.BatchUsageUpdateEnabled = false, false
+	quotaSetting.TrustQuotaUSD = 0.02
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"r24-audio":0.002}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"r24-audio-group":2}`))
+	require.NoError(t, tx.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.Log{},
+		&model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}))
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, err := io.WriteString(w, `{"text":"hello"}`)
+		assert.NoError(t, err)
+	}))
+	t.Cleanup(upstream.Close)
+
+	const balance = 100_000
+	const charge = 2000
+	for _, tc := range []struct {
+		name, preference, path string
+		mode                   int
+	}{
+		{"wallet", "wallet_only", "/v1/audio/transcriptions", relayconstant.RelayModeAudioTranscription},
+		{"subscription", "subscription_only", "/v1/audio/translations", relayconstant.RelayModeAudioTranslation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "r24-audio-" + tc.name
+			user := model.User{Username: name, AffCode: name, Quota: balance}
+			require.NoError(t, tx.Create(&user).Error)
+			token := model.Token{UserId: user.Id, Key: name, RemainQuota: balance}
+			require.NoError(t, tx.Create(&token).Error)
+			channel := model.Channel{Name: name}
+			require.NoError(t, tx.Create(&channel).Error)
+
+			walletAfterReserve := balance - charge
+			var subscription model.UserSubscription
+			if tc.preference == "subscription_only" {
+				walletAfterReserve = balance
+				plan := model.SubscriptionPlan{Title: "R24 audio"}
+				require.NoError(t, tx.Create(&plan).Error)
+				subscription = model.UserSubscription{
+					UserId: user.Id, PlanId: plan.Id, AmountTotal: balance, Status: "active",
+					StartTime: time.Now().Unix(), EndTime: time.Now().Add(time.Hour).Unix(),
+				}
+				require.NoError(t, tx.Create(&subscription).Error)
+			}
+
+			var body bytes.Buffer
+			form := multipart.NewWriter(&body)
+			file, err := form.CreateFormFile("file", "test.wav")
+			require.NoError(t, err)
+			_, err = io.WriteString(file, "upstream fixture ignores the audio bytes")
+			require.NoError(t, err)
+			require.NoError(t, form.Close())
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, tc.path, &body)
+			c.Request.Header.Set("Content-Type", form.FormDataContentType())
+			c.Set("token_quota", balance)
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+			common.SetContextKey(c, constant.ContextKeyChannelId, channel.Id)
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "r24-audio")
+			info := &relaycommon.RelayInfo{
+				Request:   &dto.AudioRequest{Model: "r24-audio", ResponseFormat: "json"},
+				RelayMode: tc.mode, RelayFormat: types.RelayFormatOpenAI, StartTime: time.Now(),
+				OriginModelName: "r24-audio", UserGroup: "r24-audio-group", UsingGroup: "r24-audio-group",
+				RequestId: name, UserId: user.Id, TokenId: token.Id, TokenKey: token.Key,
+			}
+			info.UserSetting.BillingPreference = tc.preference
+
+			require.Nil(t, PrepareRequestBilling(c, info))
+			require.NotNil(t, info.Billing)
+			assert.Equal(t, charge, info.Billing.GetPreConsumedQuota())
+			require.NoError(t, tx.First(&user, user.Id).Error)
+			require.NoError(t, tx.First(&token, token.Id).Error)
+			assert.Equal(t, walletAfterReserve, user.Quota)
+			assert.Equal(t, balance-charge, token.RemainQuota)
+			if subscription.Id != 0 {
+				require.NoError(t, tx.First(&subscription, subscription.Id).Error)
+				assert.EqualValues(t, charge, subscription.AmountUsed)
+			}
+
+			require.Nil(t, AudioHelper(c, info))
+			assert.JSONEq(t, `{"text":"hello"}`, recorder.Body.String())
+			require.NoError(t, tx.First(&user, user.Id).Error)
+			require.NoError(t, tx.First(&token, token.Id).Error)
+			require.NoError(t, tx.First(&channel, channel.Id).Error)
+			assert.Equal(t, walletAfterReserve, user.Quota)
+			assert.Equal(t, balance-charge, token.RemainQuota)
+			assert.EqualValues(t, charge, user.UsedQuota)
+			assert.EqualValues(t, charge, token.UsedQuota)
+			assert.EqualValues(t, charge, channel.UsedQuota)
+			if subscription.Id != 0 {
+				require.NoError(t, tx.First(&subscription, subscription.Id).Error)
+				assert.EqualValues(t, charge, subscription.AmountUsed)
+			}
+			var entry model.Log
+			require.NoError(t, tx.Where("user_id = ? AND type = ?", user.Id, model.LogTypeConsume).Take(&entry).Error)
+			assert.Equal(t, charge, entry.Quota)
+		})
+	}
 }

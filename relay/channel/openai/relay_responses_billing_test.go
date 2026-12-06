@@ -732,19 +732,25 @@ func TestOpenAIStreamAttemptTimeout(t *testing.T) {
 	t.Logf("PostgreSQL %s, schema %s", version, schema)
 
 	oldDB, oldLogDB := model.DB, model.LOG_DB
-	oldDialect := common.MainDatabaseType()
+	oldDialect, oldLogDialect := common.MainDatabaseType(), common.LogDatabaseType()
+	oldMaster := common.IsMasterNode
 	oldTimeout := constant.StreamingTimeout
 	oldLogs, oldBatch, oldBatchUsage := common.LogConsumeEnabled, common.BatchUpdateEnabled, common.BatchUsageUpdateEnabled
 	oldRedis := common.RedisEnabled
 	t.Cleanup(func() {
 		model.DB, model.LOG_DB = oldDB, oldLogDB
-		common.SetMainDatabaseType(oldDialect)
+		common.SetDatabaseTypes(oldDialect, oldLogDialect)
+		common.IsMasterNode = oldMaster
 		constant.StreamingTimeout = oldTimeout
 		common.LogConsumeEnabled, common.BatchUpdateEnabled, common.BatchUsageUpdateEnabled = oldLogs, oldBatch, oldBatchUsage
 		common.RedisEnabled = oldRedis
 	})
 	model.DB, model.LOG_DB = tx, tx
 	common.SetMainDatabaseType(common.DatabaseTypePostgreSQL)
+	// Initialize the model's PostgreSQL column quoting for token lookups.
+	t.Setenv("LOG_SQL_DSN", "")
+	common.IsMasterNode = false
+	require.NoError(t, model.InitLogDB())
 	constant.StreamingTimeout = 30
 	common.LogConsumeEnabled, common.BatchUpdateEnabled, common.BatchUsageUpdateEnabled = true, false, false
 	common.RedisEnabled = false
@@ -820,9 +826,14 @@ func TestOpenAIStreamAttemptTimeout(t *testing.T) {
 				if tc.mode == relayconstant.RelayModeRealtime {
 					info.RelayFormat = types.RelayFormatOpenAIRealtime
 					usage := &dto.RealtimeUsage{InputTokens: 10, TotalTokens: 10}
-					charged, err := service.PreWssConsumeQuota(c, info, usage)
-					require.NoError(t, err)
-					assert.Zero(t, charged)
+					usage.InputTokenDetails.AudioTokens = 10
+					for range 2 {
+						charged, err := service.PreWssConsumeQuota(c, info, usage)
+						require.NoError(t, err)
+						assert.Zero(t, charged)
+					}
+					usage.InputTokens, usage.TotalTokens = 20, 20
+					usage.InputTokenDetails.AudioTokens = 20
 					service.PostWssConsumeQuota(c, info, info.UpstreamModelName, usage, nil)
 				} else {
 					if tc.timeout {
@@ -963,6 +974,8 @@ func TestOpenAIStreamAttemptTimeout(t *testing.T) {
 						assert.Equal(t, 1, usage.CompletionTokenDetails.AudioTokens)
 						// gpt-4o-mini-tts: audio ratio 25, audio completion ratio 1.
 						wantQuota = 2 * (10 + 25)
+						// The pricing mode wins when the snapshot also carries an inactive fixed price.
+						info.PriceData.ModelPrice = 0.002
 						service.PostAudioConsumeQuota(c, info, usage, nil)
 					} else {
 						service.PostTextConsumeQuota(c, info, usage, nil)
