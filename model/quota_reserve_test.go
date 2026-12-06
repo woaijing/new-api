@@ -604,14 +604,16 @@ func TestRelayRedisDegradationPostgres(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, ok)
 	assert.Zero(t, getUserQuotaFromDB(t, user.Id))
-	assert.Equal(t, 10, getTokenFromDB(t, token.Id).UsedQuota)
+	chargedToken := getTokenFromDB(t, token.Id)
+	assert.Zero(t, chargedToken.RemainQuota)
+	assert.Equal(t, 10, chargedToken.UsedQuota)
 
 	t.Run("unlimited token uses degraded write admission", func(t *testing.T) {
 		unlimited := createReserveTestToken(t, 0)
 		require.NoError(t, db.Model(&unlimited).Update("unlimited_quota", true).Error)
 
 		original := relayBalanceAdmission
-		relayBalanceAdmission = newRelayDBAdmission(1, 2, 1)
+		relayBalanceAdmission = newRelayDBAdmission(1, 4, 1)
 		t.Cleanup(func() { relayBalanceAdmission = original })
 		now := time.Now()
 		require.True(t, relayBalanceAdmission.acquire(now))
@@ -629,6 +631,27 @@ func TestRelayRedisDegradationPostgres(t *testing.T) {
 		charged := getTokenFromDB(t, unlimited.Id)
 		assert.Equal(t, -7, charged.RemainQuota)
 		assert.Equal(t, 7, charged.UsedQuota)
+
+		for _, tc := range []struct {
+			name    string
+			status  int
+			expires int64
+		}{
+			{name: "disabled", status: common.TokenStatusDisabled, expires: -1},
+			{name: "expired", status: common.TokenStatusEnabled, expires: common.GetTimestamp() - 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				require.NoError(t, db.Model(&unlimited).Updates(map[string]any{
+					"status": tc.status, "expired_time": tc.expires,
+				}).Error)
+				reserved, err := TryReserveTokenQuotaContext(ctx, unlimited.Id, unlimited.Key, 7, true)
+				require.NoError(t, err)
+				assert.False(t, reserved)
+				current := getTokenFromDB(t, unlimited.Id)
+				assert.Equal(t, charged.RemainQuota, current.RemainQuota)
+				assert.Equal(t, charged.UsedQuota, current.UsedQuota)
+			})
+		}
 	})
 
 	// Advance the expiry boundary deterministically without a timer. The
