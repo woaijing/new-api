@@ -14,3 +14,8 @@
 | 2026-12-06 | T06 | 订阅资格检查改为进程内缓存，写入点即时失效 | `model/subscription*.go`、`service/billing_session.go` |
 | 2026-12-06 | T07 | 消费日志与转发错误日志改为异步批量写入，故障落盘、回放去重、坏行隔离 | `model/log*.go`、`model/usedata.go`、`common/`、`main.go` |
 | 2026-12-06 | T08 | 额度统计批量更新分片、失败重试、退出落盘与重放去重、坏行隔离，默认开启（余额仍同步写） | `model/utils.go`、`model/user.go`、`model/channel.go`、`common/`、`main.go` |
+| 2026-12-06 | T09 | 每密钥路由策略（手动、价格、速度、均衡）与账户级供应商开关；`tokens.route_strategy` 列 | `service/`、`controller/`、`model/token*.go`、`middleware/auth.go`、`relaykit/dto/`、`relay/responses_websocket.go`、`router/`、`i18n/` |
+| 2026-12-06 | T10 | `/api/pricing` 返回供应商资料与模型倍率；新增 `/api/pricing/supplier-stats`；倍率加载跳过非法值 | `controller/pricing.go`、`model/pricing.go`、`router/`、`middleware/access_token_routes.go`、`setting/ratio_setting/` |
+| 2026-12-06 | T13 | 管理端供应商资料与供应商模型倍率设置界面 | `web/src/features/system-settings/models/`、`web/src/i18n/` |
+| 2026-12-06 | T17 | 跨供应商重试换到更贵的供应商时，发送前按新价补足预扣 | `controller/relay.go`、`relay/helper/price.go`、`service/tiered_settle.go` |
+| 2026-12-06 | T18 | 计费模型名归一函数共用于转发计价、路由排序和定价接口；等级专属倍率保存时拒绝非法值 | `service/group.go`、`service/route_strategy.go`、`relay/helper/price.go`、`controller/pricing.go`、`model/option.go` |
