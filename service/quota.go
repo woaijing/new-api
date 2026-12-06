@@ -33,8 +33,6 @@ type QuotaInfo struct {
 	InputDetails  TokenDetails
 	OutputDetails TokenDetails
 	ModelName     string
-	UsePrice      bool
-	ModelPrice    float64
 	ModelRatio    float64
 	GroupRatio    float64
 }
@@ -47,14 +45,9 @@ func hasCustomModelRatio(modelName string, currentRatio float64) bool {
 	return currentRatio != defaultRatio
 }
 
-func calculateAudioQuota(info QuotaInfo) (int, *common.QuotaClamp) {
-	if info.UsePrice {
-		modelPrice := decimal.NewFromFloat(info.ModelPrice)
-		quotaPerUnit := decimal.NewFromFloat(common.QuotaPerUnit)
-		groupRatio := decimal.NewFromFloat(info.GroupRatio)
-
-		quota := modelPrice.Mul(quotaPerUnit).Mul(groupRatio)
-		return common.QuotaFromDecimalChecked(quota)
+func calculateAudioQuota(info QuotaInfo, price *types.PriceData) (int, *common.QuotaClamp) {
+	if price.UsePrice {
+		return common.QuotaFromFloatChecked(price.FixedPriceQuotaValue(common.QuotaPerUnit))
 	}
 
 	completionRatio := decimal.NewFromFloat(ratio_setting.GetCompletionRatio(info.ModelName))
@@ -89,7 +82,7 @@ func calculateAudioQuota(info QuotaInfo) (int, *common.QuotaClamp) {
 // PreWssConsumeQuota charges the usage of one Realtime response and returns
 // the quota it charged.
 func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usage *dto.RealtimeUsage) (int, error) {
-	if relayInfo.UsePrice {
+	if relayInfo.PriceData.UsePrice {
 		return 0, nil
 	}
 	userQuota, err := model.GetUserQuota(relayInfo.UserId, false)
@@ -127,12 +120,11 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 			AudioTokens: audioOutTokens,
 		},
 		ModelName:  modelName,
-		UsePrice:   relayInfo.UsePrice,
 		ModelRatio: modelRatio,
 		GroupRatio: ratioInfo.GroupRatio,
 	}
 
-	quota, clamp := calculateAudioQuota(quotaInfo)
+	quota, clamp := calculateAudioQuota(quotaInfo, &relayInfo.PriceData)
 	noteQuotaClamp(relayInfo, clamp)
 
 	if userQuota < quota {
@@ -191,12 +183,11 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 			AudioTokens: audioOutTokens,
 		},
 		ModelName:  modelName,
-		UsePrice:   usePrice,
 		ModelRatio: modelRatio,
 		GroupRatio: groupRatio,
 	}
 
-	quota, clamp := calculateAudioQuota(quotaInfo)
+	quota, clamp := calculateAudioQuota(quotaInfo, &relayInfo.PriceData)
 	noteQuotaClamp(relayInfo, clamp)
 	if tieredOk {
 		quota = tieredQuota
@@ -220,7 +211,7 @@ func PostWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, mod
 	}
 
 	// record all the consume log even if quota is 0
-	if totalTokens == 0 {
+	if totalTokens == 0 && !usePrice {
 		// in this case, must be some error happened
 		// we cannot just return, because we may have to return the pre-consumed quota
 		quota = 0
@@ -330,12 +321,11 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 			AudioTokens: audioOutTokens,
 		},
 		ModelName:  billingModelName,
-		UsePrice:   usePrice,
 		ModelRatio: modelRatio,
 		GroupRatio: groupRatio,
 	}
 
-	quota, clamp := calculateAudioQuota(quotaInfo)
+	quota, clamp := calculateAudioQuota(quotaInfo, &relayInfo.PriceData)
 	noteQuotaClamp(relayInfo, clamp)
 	if tieredOk {
 		quota = tieredQuota
@@ -359,7 +349,7 @@ func PostAudioConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, u
 	}
 
 	// record all the consume log even if quota is 0
-	if totalTokens == 0 && !fixedPriceBilling {
+	if totalTokens == 0 && !usePrice && !fixedPriceBilling {
 		// in this case, must be some error happened
 		// we cannot just return, because we may have to return the pre-consumed quota
 		quota = 0

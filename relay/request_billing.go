@@ -7,6 +7,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -49,6 +50,13 @@ func PrepareRequestBilling(c *gin.Context, info *relaycommon.RelayInfo) *types.N
 	if priceData.FreeModel {
 		logger.LogInfo(c, common.LogText("model %s is free, skipping pre-consume", info.OriginModelName))
 		return nil
+	}
+	if priceData.UsePrice {
+		switch info.RelayMode {
+		case relayconstant.RelayModeAudioSpeech, relayconstant.RelayModeAudioTranscription,
+			relayconstant.RelayModeAudioTranslation, relayconstant.RelayModeRealtime:
+			info.ForcePreConsume = true
+		}
 	}
 	return service.PreConsumeBilling(c, priceData.QuotaToPreConsume, info)
 }

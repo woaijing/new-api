@@ -55,7 +55,7 @@ type legacyPreConsumeEstimate struct {
 func (estimate legacyPreConsumeEstimate) quota(price hosttypes.PriceData) (int, error) {
 	groupRatio := price.GroupRatioInfo.GroupRatio
 	if price.UsePrice {
-		return common.QuotaFromFloatStrict(price.ApplyOtherRatiosToFloat(price.ModelPrice * common.QuotaPerUnit * groupRatio))
+		return common.QuotaFromFloatStrict(price.FixedPriceQuotaValue(common.QuotaPerUnit))
 	}
 	return common.QuotaFromFloatStrict(estimate.preConsumedTokens * (price.ModelRatio * groupRatio))
 }
