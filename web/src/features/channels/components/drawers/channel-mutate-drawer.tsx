@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
 import {
   ArrowRight,
   ArrowLeft,
@@ -73,6 +74,11 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@/components/ui/collapsible'
+import {
   Form,
   FormControl,
   FormDescription,
@@ -102,10 +108,13 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet'
-import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { SecureVerificationDialog } from '@/features/auth/secure-verification'
+import { useSystemOptions } from '@/features/system-settings/hooks/use-system-options'
+import type { SupplierProfile } from '@/features/system-settings/models/supplier-profile-form'
+import { PROFILES_OPTION } from '@/features/system-settings/models/supplier-settings-data'
+import { safeJsonParse } from '@/features/system-settings/utils/json-parser'
 import { PluginIcon } from '@/features/task-plugins/components/plugin-icon'
 import type { PluginIconInput } from '@/features/task-plugins/lib/plugin-icon'
 import { fromRequestPluginConfigDraft } from '@/features/task-plugins/lib/request-plugins'
@@ -200,6 +209,7 @@ import {
   supportsChannelPluginExtensions,
   supportsNewAPIUpstream,
 } from '../../lib/channel-plugin-extensions'
+import { getPricedChannelModels } from '../../lib/channel-pricing'
 import { getChannelTypeConfig } from '../../lib/channel-type-config'
 import {
   collectInvalidStatusCodeEntries,
@@ -255,6 +265,7 @@ import {
   ChannelEditorLoadingState,
   ChannelModelsSection,
 } from './sections'
+import { ChannelSupplierField } from './sections/channel-basic-section'
 
 type ChannelMutateDrawerProps = {
   open: boolean
@@ -566,6 +577,7 @@ export function ChannelMutateDrawer({
   const showProviderPicker =
     choosingProvider && (!isEditing || Boolean(providerTarget))
   const providerControlRef = useRef<HTMLButtonElement>(null)
+  const supplierFieldRef = useRef<HTMLDivElement>(null)
   const previousProviderPicker = useRef(false)
   useEffect(() => {
     if (open && previousProviderPicker.current && !showProviderPicker) {
@@ -603,8 +615,11 @@ export function ChannelMutateDrawer({
   const { data: groupsData, isLoading: isLoadingGroups } = useQuery({
     queryKey: ['groups'],
     queryFn: async () => requireServerSuccess(await getGroups()),
-    enabled: open && !showProviderPicker,
+    enabled: open,
   })
+  const { data: systemOptions } = useSystemOptions(
+    open && currentUser?.role === ROLE.SUPER_ADMIN
+  )
 
   // Fetch all available models
   const { data: allModelsData } = useQuery({
@@ -800,21 +815,42 @@ export function ChannelMutateDrawer({
     [prefillGroupsData]
   )
 
-  // Transform groups to multi-select options
   const groupOptions = useMemo(() => {
-    if (!groupsData?.data) return []
-    const allGroups = new Set([...groupsData.data, ...(currentGroups || [])])
-    return [...allGroups].map((group) => ({
-      value: group,
-      label: group,
-    }))
-  }, [groupsData, currentGroups])
+    const profiles =
+      safeJsonParse<Record<string, SupplierProfile> | null>(
+        systemOptions?.data.find((option) => option.key === PROFILES_OPTION)
+          ?.value,
+        { fallback: {}, context: 'supplier profiles' }
+      ) ?? {}
+    const groups = new Set([
+      ...(groupsData?.data ?? []),
+      ...(currentGroups ?? []),
+    ])
+    return [...groups].map((group) => {
+      const profile = Object.hasOwn(profiles, group)
+        ? profiles[group]
+        : undefined
+      return {
+        value: group,
+        label: profile?.display_name?.trim() || group,
+        hint: profile?.hidden ? t('Hidden') : undefined,
+      }
+    })
+  }, [groupsData, currentGroups, systemOptions, t])
+
+  const pricedModels = useMemo(
+    () => systemOptions && getPricedChannelModels(systemOptions.data),
+    [systemOptions]
+  )
 
   // Parse current models as array
   const currentModelsArray = useMemo(
     () => parseModelsString(currentModels),
     [currentModels]
   )
+  const unpricedModels = pricedModels
+    ? currentModelsArray.filter((model) => !pricedModels.has(model))
+    : []
 
   const currentTypeLabel = useMemo(
     () =>
@@ -1898,7 +1934,9 @@ export function ChannelMutateDrawer({
     (errors) => {
       const field = Object.keys(errors)[0]
       if (field) {
-        setConfigurationSection(getChannelConfigurationSection(field))
+        if (field !== 'group') {
+          setConfigurationSection(getChannelConfigurationSection(field))
+        }
         setPendingErrorFocus(field)
       }
       toast.error(t('Please fix the highlighted fields before saving'))
@@ -1909,16 +1947,21 @@ export function ChannelMutateDrawer({
   useEffect(() => {
     if (!pendingErrorFocus || showProviderPicker) return
     const frame = window.requestAnimationFrame(() => {
-      const panel = channelFormRef.current?.querySelector(
-        '[role="tabpanel"]:not([hidden])'
-      )
+      const panel =
+        pendingErrorFocus === 'group'
+          ? supplierFieldRef.current
+          : channelFormRef.current?.querySelector(
+              '[role="tabpanel"]:not([hidden])'
+            )
       const invalid = panel?.querySelector<HTMLElement>('[aria-invalid="true"]')
       const item = invalid?.closest<HTMLElement>('[data-slot="form-item"]')
       const controls =
         'input:not([type="hidden"]), textarea, button, [contenteditable="true"], [tabindex]:not([tabindex="-1"])'
       const focusTarget = invalid?.matches(controls)
         ? invalid
-        : item?.querySelector<HTMLElement>(controls)
+        : item?.querySelector<HTMLElement>(
+            pendingErrorFocus === 'group' ? '[role="combobox"]' : controls
+          )
       item?.scrollIntoView({ block: 'center', behavior: 'smooth' })
       focusTarget?.focus({ preventScroll: true })
       setPendingErrorFocus(null)
@@ -2357,6 +2400,26 @@ export function ChannelMutateDrawer({
         icon={<Route className='h-3.5 w-3.5' />}
         iconTone='info'
       />
+      <FormField
+        control={form.control}
+        name='test_model'
+        render={({ field }) => (
+          <FormItem>
+            <FormLabel>{t('Test Model')}</FormLabel>
+            <FormControl>
+              <Input
+                placeholder={t(FIELD_PLACEHOLDERS.TEST_MODEL)}
+                {...field}
+              />
+            </FormControl>
+            <FormDescription>
+              {t('Leave blank to use the first model in the list.')}
+            </FormDescription>
+            <FormMessage />
+          </FormItem>
+        )}
+      />
+
       <div className='grid gap-4 sm:grid-cols-2'>
         <FormField
           control={form.control}
@@ -2400,26 +2463,6 @@ export function ChannelMutateDrawer({
           )}
         />
       </div>
-
-      <FormField
-        control={form.control}
-        name='test_model'
-        render={({ field }) => (
-          <FormItem>
-            <FormLabel>{t('Test Model')}</FormLabel>
-            <FormControl>
-              <Input
-                placeholder={t(FIELD_PLACEHOLDERS.TEST_MODEL)}
-                {...field}
-              />
-            </FormControl>
-            <FormDescription>
-              {t(FIELD_DESCRIPTIONS.TEST_MODEL)}
-            </FormDescription>
-            <FormMessage />
-          </FormItem>
-        )}
-      />
 
       <FormField
         control={form.control}
@@ -3481,6 +3524,39 @@ export function ChannelMutateDrawer({
               )}
             />
 
+            {unpricedModels.length > 0 && (
+              <Alert className='mt-4'>
+                <AlertDescription className='min-w-0 gap-2'>
+                  <p>{t('These models are missing a base price.')}</p>
+                  {unpricedModels.length <= 5 ? (
+                    <p className='wrap-anywhere'>{unpricedModels.join(', ')}</p>
+                  ) : (
+                    <Collapsible>
+                      <CollapsibleTrigger
+                        render={
+                          <Button type='button' variant='outline' size='sm' />
+                        }
+                      >
+                        {t('Show or hide models without a base price')}
+                      </CollapsibleTrigger>
+                      <CollapsibleContent className='mt-2 wrap-anywhere'>
+                        {unpricedModels.join(', ')}
+                      </CollapsibleContent>
+                    </Collapsible>
+                  )}
+                  <Link
+                    to='/system-settings/billing/$section'
+                    params={{ section: 'model-pricing' }}
+                    target='_blank'
+                    rel='noopener noreferrer'
+                    className='w-fit underline underline-offset-4'
+                  >
+                    {t('Model Pricing')}
+                  </Link>
+                </AlertDescription>
+              </Alert>
+            )}
+
             {modelFetchable && (
               <div aria-live='polite' className='mt-4 space-y-3'>
                 {discovery.status === 'loading' && (
@@ -3698,36 +3774,6 @@ export function ChannelMutateDrawer({
                 </div>
               )}
             </div>
-          </div>
-
-          <div className='border-border/60 rounded-lg border p-4'>
-            <FormField
-              control={form.control}
-              name='group'
-              render={({ field }) => (
-                <FormItem className='space-y-3'>
-                  <div className='space-y-1'>
-                    <FormLabel required>{t('Groups')}</FormLabel>
-                    <FormDescription>
-                      {t(FIELD_DESCRIPTIONS.GROUP)}
-                    </FormDescription>
-                  </div>
-                  <FormControl>
-                    {isLoadingGroups ? (
-                      <Skeleton className='h-10 w-full' />
-                    ) : (
-                      <MultiSelect
-                        options={groupOptions}
-                        selected={field.value}
-                        onChange={field.onChange}
-                        placeholder={t(FIELD_PLACEHOLDERS.GROUP)}
-                      />
-                    )}
-                  </FormControl>
-                  <FormMessage />
-                </FormItem>
-              )}
-            />
           </div>
         </div>
       </ChannelModelsSection>
@@ -5110,77 +5156,89 @@ export function ChannelMutateDrawer({
         >
           <SheetHeader className={sideDrawerHeaderClassName('pr-12 sm:pr-14')}>
             <div className='flex flex-col gap-2'>
-              <div className='flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between'>
-                <div className='flex min-w-0 items-center gap-2 sm:gap-3'>
-                  <SheetTitle className='flex shrink-0 items-center gap-2 sm:gap-3'>
-                    <IconBadge tone='info' size='title'>
-                      <Server className='size-5' />
-                    </IconBadge>
-                    <span>
-                      {isEditing ? t('Edit Channel') : t('Create Channel')}
-                    </span>
-                  </SheetTitle>
-                  {(!showProviderPicker || providerTarget) && (
-                    <Button
-                      ref={providerControlRef}
-                      type='button'
-                      variant='outline'
-                      aria-label={
-                        showProviderPicker
-                          ? t('Back to configuration')
-                          : t('Change provider')
-                      }
-                      aria-description={providerLabel}
-                      title={providerLabel}
-                      className='min-w-0 shrink gap-2 sm:max-w-md'
-                      disabled={
-                        isSubmitting ||
-                        (!showProviderPicker &&
-                          (!canEditSensitive ||
-                            (isEditing && !channelData?.data)))
-                      }
-                      onClick={() => setChoosingProvider(!showProviderPicker)}
-                    >
-                      {showProviderPicker ? (
-                        <>
-                          <ArrowLeft className='size-4' aria-hidden='true' />
-                          <span className='shrink-0 sm:hidden'>
-                            {t('Back')}
-                          </span>
-                          <span className='hidden shrink-0 sm:inline'>
-                            {t('Back to configuration')}
-                          </span>
-                        </>
-                      ) : (
-                        <ChannelTypeLogo
-                          type={currentType}
-                          plugin={boundTaskPlugin}
-                          size={18}
-                        />
-                      )}
-                      <span className='min-w-0 truncate'>{providerLabel}</span>
-                      {!showProviderPicker && (
-                        <>
-                          <span className='hidden shrink-0 sm:inline'>
-                            {t('Change provider')}
-                          </span>
-                          <ChevronDown className='size-4' aria-hidden='true' />
-                        </>
-                      )}
-                    </Button>
-                  )}
-                </div>
+              <SheetTitle className='flex items-center gap-2 sm:gap-3'>
+                <IconBadge tone='info' size='title'>
+                  <Server className='size-5' />
+                </IconBadge>
+                <span>
+                  {isEditing ? t('Edit Channel') : t('Create Channel')}
+                </span>
+              </SheetTitle>
+              <div ref={supplierFieldRef}>
+                <Form {...form}>
+                  <ChannelSupplierField
+                    control={form.control}
+                    options={groupOptions}
+                    loading={isLoadingGroups}
+                  />
+                </Form>
+              </div>
+              <div className='flex flex-col gap-2'>
+                {(!showProviderPicker || providerTarget) && (
+                  <Button
+                    ref={providerControlRef}
+                    type='button'
+                    variant='outline'
+                    aria-label={
+                      showProviderPicker
+                        ? t('Back to configuration')
+                        : t('Change provider')
+                    }
+                    aria-description={providerLabel}
+                    title={providerLabel}
+                    className='w-fit max-w-full min-w-0 gap-2 sm:max-w-md'
+                    disabled={
+                      isSubmitting ||
+                      (!showProviderPicker &&
+                        (!canEditSensitive ||
+                          (isEditing && !channelData?.data)))
+                    }
+                    onClick={() => setChoosingProvider(!showProviderPicker)}
+                  >
+                    {showProviderPicker ? (
+                      <>
+                        <ArrowLeft className='size-4' aria-hidden='true' />
+                        <span className='shrink-0 sm:hidden'>{t('Back')}</span>
+                        <span className='hidden shrink-0 sm:inline'>
+                          {t('Back to configuration')}
+                        </span>
+                      </>
+                    ) : (
+                      <ChannelTypeLogo
+                        type={currentType}
+                        plugin={boundTaskPlugin}
+                        size={18}
+                      />
+                    )}
+                    <span className='min-w-0 truncate'>{providerLabel}</span>
+                    {!showProviderPicker && (
+                      <>
+                        <span className='hidden shrink-0 sm:inline'>
+                          {t('Change provider')}
+                        </span>
+                        <ChevronDown className='size-4' aria-hidden='true' />
+                      </>
+                    )}
+                  </Button>
+                )}
                 {!isEditing && !showProviderPicker && (
                   <Button
                     type='button'
                     variant='outline'
                     size='sm'
-                    className='shrink-0'
+                    className='w-fit'
                     onClick={pasteConnectionInfoFromClipboard}
                   >
                     <ClipboardPaste className='size-4' />
                     <span>{t('Paste Connection Info')}</span>
                   </Button>
+                )}
+                {!showProviderPicker && (
+                  <p className='text-muted-foreground text-sm'>
+                    {t(
+                      'Channel prices use the model base price × the supplier multiplier. Suppliers can set a different multiplier for each model. The channel has no price of its own.'
+                    )}
+                  </p>
                 )}
               </div>
               <div className='flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between'>
