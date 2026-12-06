@@ -10,11 +10,13 @@
 SOURCE_CODE_URL=https://github.com/woaijing/new-api
 (
   umask 077
-  printf 'BUILD_COMMIT=%s\nSOURCE_CODE_URL=%s\n' "$(git rev-parse HEAD)" "$SOURCE_CODE_URL"
-  for name in SESSION_SECRET CRYPTO_SECRET POSTGRES_PASSWORD REDIS_PASSWORD; do
-    printf '%s=%s\n' "$name" "$(openssl rand -hex 32)"
-  done
-) > deploy/.env
+  {
+    printf 'BUILD_COMMIT=%s\nSOURCE_CODE_URL=%s\n' "$(git rev-parse HEAD)" "$SOURCE_CODE_URL"
+    for name in SESSION_SECRET CRYPTO_SECRET POSTGRES_PASSWORD REDIS_PASSWORD; do
+      printf '%s=%s\n' "$name" "$(openssl rand -hex 32)"
+    done
+  } > deploy/.env
+)
 dc() { docker compose --env-file deploy/.env -f deploy/compose.yml "$@"; }
 dc config --quiet
 dc build gateway-a

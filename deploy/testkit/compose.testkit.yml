@@ -1,0 +1,9 @@
+# Copyright (C) 2026 QuantumNous
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Relative paths resolve from deploy/compose.yml when this file is merged.
+services:
+  mock:
+    build:
+      context: ./testkit/mockupstream
+    ports: ["127.0.0.1:19000:9000"]
+    cpus: 0.5
