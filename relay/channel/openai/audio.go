@@ -17,42 +17,92 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) *dto.Usage {
-	// the status code has been judged before, if there is a body reading failure,
-	// it should be regarded as a non-recoverable error, so it should not return err for external retry.
-	// Analogous to nginx's load balancing, it will only retry if it can't be requested or
-	// if the upstream returns a specific status code, once the upstream has already written the header,
-	// the subsequent failure of the response body should be regarded as a non-recoverable error,
-	// and can be terminated directly.
+// OpenAI PCM output has no container header.
+const openAIBytesPerPCMSecond = 24000 * 2
+
+func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*dto.Usage, *types.NewAPIError) {
 	defer service.CloseResponseBodyGracefully(resp)
 	usage := &dto.Usage{}
 	usage.PromptTokens = info.GetEstimatePromptTokens()
 	usage.TotalTokens = info.GetEstimatePromptTokens()
-	for k, v := range resp.Header {
-		if !service.ShouldCopyUpstreamHeader(c, k, v) {
-			continue
+	deferHeaders := info.IsStream && info.ChannelMeta != nil && info.ChannelSetting.AttemptTimeout > 0
+	copyUpstreamHeaders := func() {
+		for k, v := range resp.Header {
+			if len(v) == 0 || !service.ShouldCopyUpstreamHeader(c, k, v) {
+				continue
+			}
+			// The scanner has already set its transport headers when copying
+			// is deferred to the first data frame.
+			if deferHeaders && c.Writer.Header().Get(k) != "" {
+				continue
+			}
+			c.Writer.Header().Set(k, v[0])
 		}
-		c.Writer.Header().Set(k, v[0])
+		c.Writer.WriteHeader(resp.StatusCode)
 	}
-	c.Writer.WriteHeader(resp.StatusCode)
+	if !deferHeaders {
+		copyUpstreamHeaders()
+	}
+
+	audioFormat := "mp3"
+	if audioReq, ok := info.Request.(*dto.AudioRequest); ok && audioReq.ResponseFormat != "" {
+		audioFormat = audioReq.ResponseFormat
+	}
 
 	if info.IsStream {
+		var audioBytes int64
 		helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
-			if service.SundaySearch(data, "usage") {
-				var simpleResponse dto.SimpleResponse
-				if err := common.Unmarshal([]byte(data), &simpleResponse); err != nil {
-					logger.LogError(c, err.Error())
-					sr.Error(err)
-				} else if simpleResponse.Usage.TotalTokens != 0 {
-					usage.PromptTokens = simpleResponse.Usage.InputTokens
-					usage.CompletionTokens = simpleResponse.OutputTokens
-					usage.TotalTokens = simpleResponse.TotalTokens
-				}
+			if deferHeaders && !c.Writer.Written() {
+				copyUpstreamHeaders()
 			}
 			if err := helper.StringData(c, data); err != nil {
 				sr.Error(err)
+				return
+			}
+			if service.SundaySearch(data, "usage") || deferHeaders && service.SundaySearch(data, "speech.audio.delta") {
+				var event struct {
+					Type  string    `json:"type"`
+					Audio []byte    `json:"audio"`
+					Usage dto.Usage `json:"usage"`
+				}
+				if err := common.UnmarshalJsonStr(data, &event); err != nil {
+					logger.LogError(c, err.Error())
+					sr.Error(err)
+					return
+				}
+				if event.Type == "speech.audio.delta" {
+					audioBytes += int64(len(event.Audio))
+				}
+				normalizeOpenAIUsage(&event.Usage)
+				if event.Usage.PromptTokens > 0 {
+					usage.PromptTokens = event.Usage.PromptTokens
+				}
+				if event.Usage.CompletionTokens > 0 {
+					usage.CompletionTokens = event.Usage.CompletionTokens
+				}
+				usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 			}
 		})
+		if timeoutErr := helper.StreamAttemptTimeout(info); timeoutErr != nil {
+			if !c.Writer.Written() {
+				return nil, timeoutErr
+			}
+			if usage.CompletionTokens == 0 && audioBytes > 0 {
+				// Usage normally arrives in speech.audio.done. The interrupted
+				// stream only has the audio sent so far. Reuse the binary TTS
+				// size fallback when container duration is unavailable.
+				tokens := math.Ceil(float64(audioBytes) / 1000)
+				if audioFormat == "pcm" {
+					tokens = math.Ceil(float64(audioBytes)/openAIBytesPerPCMSecond) / 60 * 1000
+				}
+				usage.CompletionTokens = common.QuotaRound(tokens)
+				usage.CompletionTokenDetails.AudioTokens = usage.CompletionTokens
+				usage.PromptTokensDetails.TextTokens = usage.PromptTokens
+				usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
+				common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
+			}
+			helper.WriteStreamAttemptTimeout(c, info, timeoutErr)
+		}
 	} else {
 		common.SetContextKey(c, constant.ContextKeyLocalCountTokens, true)
 		// 读取响应体到缓冲区
@@ -60,7 +110,7 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 		if err != nil {
 			logger.LogError(c, common.LogText("failed to read TTS response body: %v", err))
 			c.Writer.WriteHeaderNow()
-			return usage
+			return usage, nil
 		}
 
 		// 写入响应到客户端
@@ -71,21 +121,11 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 		}
 
 		// 计算音频时长并更新 usage
-		audioFormat := "mp3" // 默认格式
-		if audioReq, ok := info.Request.(*dto.AudioRequest); ok && audioReq.ResponseFormat != "" {
-			audioFormat = audioReq.ResponseFormat
-		}
-
 		var duration float64
 		var durationErr error
 
 		if audioFormat == "pcm" {
-			// PCM 格式没有文件头，根据 OpenAI TTS 的 PCM 参数计算时长
-			// 采样率: 24000 Hz, 位深度: 16-bit (2 bytes), 声道数: 1
-			const sampleRate = 24000
-			const bytesPerSample = 2
-			const channels = 1
-			duration = float64(len(bodyBytes)) / float64(sampleRate*bytesPerSample*channels)
+			duration = float64(len(bodyBytes)) / openAIBytesPerPCMSecond
 		} else {
 			ext := "." + audioFormat
 			reader := bytes.NewReader(bodyBytes)
@@ -111,7 +151,7 @@ func OpenaiTTSHandler(c *gin.Context, resp *http.Response, info *relaycommon.Rel
 		usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 	}
 
-	return usage
+	return usage, nil
 }
 
 func OpenaiSTTHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, responseFormat string) (*types.NewAPIError, *dto.Usage) {

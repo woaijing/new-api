@@ -101,6 +101,14 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 
 	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
 	info.StreamStatus.RequireTerminal()
+	if timeoutErr := helper.StreamAttemptTimeout(info); timeoutErr != nil {
+		if !c.Writer.Written() {
+			return nil, timeoutErr
+		}
+		usage := accumulator.Finish()
+		helper.WriteStreamAttemptTimeout(c, info, timeoutErr)
+		return usage, nil
+	}
 	return accumulator.Finish(), nil
 }
 

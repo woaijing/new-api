@@ -168,6 +168,13 @@ func OpenaiImageStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp 
 		}
 	})
 
+	if timeoutErr := helper.StreamAttemptTimeout(info); timeoutErr != nil {
+		if !c.Writer.Written() {
+			return nil, timeoutErr
+		}
+		helper.WriteStreamAttemptTimeout(c, info, timeoutErr)
+	}
+
 	// StreamScannerHandler consumes the upstream [DONE]; re-emit it so the
 	// client still receives a terminal data: [DONE].
 	if info.StreamStatus != nil && info.StreamStatus.EndReason == relaycommon.StreamEndReasonDone {
