@@ -96,6 +96,7 @@ export type NotifyType = 'email' | 'webhook' | 'bark' | 'gotify'
  * Parsed user settings
  */
 export interface UserSettings {
+  disabled_suppliers?: Record<string, string[]>
   /** Notification type */
   notify_type?: NotifyType
   /** Quota warning threshold in quota units; 0 or absent uses the site default */

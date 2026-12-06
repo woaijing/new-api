@@ -55,7 +55,40 @@ export type BillingPluginVariant = {
   billing_usage_examples?: BillingUsageExample[]
 }
 
+export type SupplierProfile = {
+  display_name: string
+  description: string
+  icon: string
+  tags: string[]
+  sort: number
+}
+
+export type ModelSupplier = SupplierProfile & { group: string; ratio: number }
+
+export type SupplierStats = {
+  request_count: number
+  success_rate: number
+  avg_ttft_ms: number
+  avg_latency_ms: number
+  avg_tps: number
+  window_sec: number
+}
+
+export type SupplierStatsResponse = {
+  success: boolean
+  message?: string
+  data: Record<string, SupplierStats>
+  snapshot_age_sec: number
+}
+
+export type SupplierPreference = {
+  model: string
+  group: string
+  enabled: boolean
+}
+
 export type PricingModel = {
+  suppliers?: ModelSupplier[]
   billing_plugin_variants?: BillingPluginVariant[]
   // Requests outside the plugin variants still pay the model-level price.
   ordinary_pricing?: boolean
@@ -136,6 +169,8 @@ export type PricingData = {
   supported_endpoint: Record<string, string>
   auto_groups: string[]
   model_order?: ModelOrder
+  suppliers?: Record<string, SupplierProfile>
+  group_model_ratio?: Record<string, Record<string, number>>
 }
 
 export type TokenUnit = 'M' | 'K'
