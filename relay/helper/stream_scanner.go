@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
@@ -213,6 +215,13 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	defer cleanup()
 
 	scanner.Split(bufio.ScanLines)
+	var originalHeaders http.Header
+	originalWriter := c.Writer
+	headersAlreadySet := c.GetBool("event_stream_headers_set")
+	attemptLimited := info.ChannelMeta != nil && info.ChannelSetting.AttemptTimeout > 0
+	if attemptLimited && !c.Writer.Written() {
+		originalHeaders = c.Writer.Header().Clone()
+	}
 	copyCodexSSEHeaders(c, resp)
 	SetEventStreamHeaders(c)
 
@@ -244,7 +253,9 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 					func() {
 						writeMutex.Lock()
 						defer writeMutex.Unlock()
-						err = PingData(c)
+						if !attemptLimited || c.Writer.Written() {
+							err = PingData(c)
+						}
 					}()
 					if err != nil {
 						logger.LogError(c, common.LogText("ping data error: %s", err.Error()))
@@ -357,7 +368,12 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		if err := scanner.Err(); err != nil {
 			if err != io.EOF {
 				logger.LogError(c, common.LogText("scanner error: %s", err.Error()))
-				info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonScannerErr, err)
+				reason := relaycommon.StreamEndReasonScannerErr
+				var apiErr *types.NewAPIError
+				if errors.As(err, &apiErr) && apiErr.GetErrorCode() == types.ErrorCodeChannelTimeout {
+					reason = relaycommon.StreamEndReasonTimeout
+				}
+				info.StreamStatus.SetEndReason(reason, err)
 			}
 		}
 		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonEOF, nil)
@@ -376,6 +392,13 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	}
 
 	cleanup()
+	if originalHeaders != nil && !c.Writer.Written() && StreamAttemptTimeout(info) != nil {
+		c.Writer = originalWriter
+		headers := c.Writer.Header()
+		clear(headers)
+		maps.Copy(headers, originalHeaders)
+		c.Set("event_stream_headers_set", headersAlreadySet)
+	}
 	// All stream goroutines have joined. Done from a successfully delivered
 	// protocol completion can now correct a cancellation that won while its
 	// callback was still running. Bare EOF and failed writes never qualify.

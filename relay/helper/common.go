@@ -89,6 +89,10 @@ func (writer *streamKeepAliveWriter) ping() error {
 // StartStreamKeepAlive 按 interval 发送心跳，覆盖请求准备和重试；业务写入开始后交给流处理器。
 // 内层请求复用外层的保活，内层清理不会提前结束它。
 func StartStreamKeepAlive(c *gin.Context, interval time.Duration) func() {
+	settings, _ := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting)
+	if settings.ResponseHeaderTimeout > 0 || settings.AttemptTimeout > 0 {
+		return func() {}
+	}
 	if previous := keepAliveWriter(c); previous != nil {
 		select {
 		case <-previous.done:
@@ -198,7 +202,7 @@ func requestContextDone(c *gin.Context) bool {
 
 func SetEventStreamHeaders(c *gin.Context) {
 	// 检查是否已经设置过头部
-	if _, exists := c.Get("event_stream_headers_set"); exists {
+	if c.GetBool("event_stream_headers_set") {
 		return
 	}
 
@@ -296,6 +300,36 @@ func ObjectData(c *gin.Context, object any) error {
 
 func Done(c *gin.Context) {
 	_ = StringData(c, "[DONE]")
+}
+
+// StreamAttemptTimeout returns the channel deadline reported by the upstream reader.
+func StreamAttemptTimeout(info *relaycommon.RelayInfo) *types.NewAPIError {
+	if info.StreamStatus != nil {
+		var err *types.NewAPIError
+		if errors.As(info.StreamStatus.EndError, &err) && err.GetErrorCode() == types.ErrorCodeChannelTimeout {
+			return err
+		}
+	}
+	return nil
+}
+
+// WriteStreamAttemptTimeout reports a deadline after the response has started.
+func WriteStreamAttemptTimeout(c *gin.Context, info *relaycommon.RelayInfo, err *types.NewAPIError) {
+	common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+	switch info.RelayFormat {
+	case types.RelayFormatOpenAIResponses:
+		info.StreamStatus.MarkFailed(string(err.GetErrorCode()), string(err.GetErrorType()), err.StatusCode)
+		chunk := dto.ResponsesStreamResponse{Type: "error", Code: string(err.GetErrorCode()), Message: err.Error()}
+		data, marshalErr := common.Marshal(chunk)
+		if marshalErr == nil {
+			_ = ResponseChunkData(c, chunk, string(data))
+		}
+	case types.RelayFormatGemini:
+		info.StreamStatus.MarkFailed(string(err.GetErrorCode()), string(err.GetErrorType()), err.StatusCode)
+		_ = ObjectData(c, gin.H{"error": gin.H{"code": err.StatusCode, "status": "DEADLINE_EXCEEDED", "message": err.Error()}})
+	default:
+		StreamErrorData(c, info.RelayFormat, err)
+	}
 }
 
 // StreamErrorData ends a stream whose response has already started with an

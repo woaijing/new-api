@@ -161,6 +161,16 @@ func ClaudeResponsesStreamHandler(c *gin.Context, resp *http.Response, info *rel
 			}
 		}
 	})
+	if timeoutErr := helper.StreamAttemptTimeout(info); timeoutErr != nil {
+		if !c.Writer.Written() {
+			return nil, timeoutErr
+		}
+		if !failResponsesStream(timeoutErr) {
+			helper.WriteStreamAttemptTimeout(c, info, timeoutErr)
+		}
+		completeClaudeStreamUsage(c, info, claudeInfo)
+		return claudeInfo.Usage, nil
+	}
 	if streamErr != nil {
 		return nil, streamErr
 	}

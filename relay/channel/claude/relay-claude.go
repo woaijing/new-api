@@ -313,7 +313,7 @@ func HandleStartedStreamError(c *gin.Context, info *relaycommon.RelayInfo, claud
 	if !started {
 		return nil, streamErr
 	}
-	if claudeInfo.ResponseText.Len() == 0 {
+	if claudeInfo.ResponseText.Len() == 0 && streamErr.GetErrorCode() != types.ErrorCodeChannelTimeout {
 		types.ErrOptionWithSkipRetry()(streamErr)
 		return nil, streamErr
 	}
@@ -375,6 +375,12 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		started = true
 	})
 	info.StreamStatus.RequireTerminal()
+	if timeoutErr := helper.StreamAttemptTimeout(info); timeoutErr != nil {
+		if !c.Writer.Written() {
+			return nil, timeoutErr
+		}
+		return HandleStartedStreamError(c, info, claudeInfo, true, timeoutErr)
+	}
 	if err != nil {
 		return HandleStartedStreamError(c, info, claudeInfo, started, err)
 	}

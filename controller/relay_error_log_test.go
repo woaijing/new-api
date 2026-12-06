@@ -150,6 +150,17 @@ func TestChannelTimeoutSupplierRetryBilling(t *testing.T) {
 	t.Run("response body before client output", func(t *testing.T) {
 		testRelaySupplierRetryBilling(t, "body", true)
 	})
+	t.Run("stream before client output", func(t *testing.T) {
+		testRelaySupplierRetryBilling(t, "stream", true)
+	})
+}
+
+func TestChannelAttemptTimeoutSettlesInterruptedStream(t *testing.T) {
+	for _, mode := range []string{"ratio", "fixed", "expression"} {
+		t.Run(mode, func(t *testing.T) {
+			testRelaySupplierRetryBilling(t, mode, true)
+		})
+	}
 }
 
 func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool) {
@@ -159,7 +170,14 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 		t.Skip("TEST_POSTGRES_DSN is not configured")
 	}
 	t.Setenv("TEST_TASK_DB_DIALECT", string(common.DatabaseTypePostgreSQL))
-	db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.Token{}, &model.Channel{}, &model.Ability{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{})
+	partial := timeout == "ratio" || timeout == "fixed" || timeout == "expression"
+	streaming := partial || timeout == "stream"
+	if streaming {
+		oldStreamingTimeout := constant.StreamingTimeout
+		constant.StreamingTimeout = 30
+		t.Cleanup(func() { constant.StreamingTimeout = oldStreamingTimeout })
+	}
+	db, dialect := openTaskDialectDatabase(t, &model.Log{}, &model.User{}, &model.Token{}, &model.Channel{}, &model.Ability{}, &model.SubscriptionPlan{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{})
 	oldDB, oldLogDB := model.DB, model.LOG_DB
 	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
 	oldRedis, oldMemory, oldBatch := common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled
@@ -169,6 +187,8 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 	oldGroups, oldRatios := setting.UserUsableGroups2JSONString(), ratio_setting.GroupRatio2JSONString()
 	oldMaxGroups := setting.GetMaxTokenAutoGroups()
 	oldPrices := ratio_setting.ModelPrice2JSONString()
+	oldModelRatios := ratio_setting.ModelRatio2JSONString()
+	oldCompletion := ratio_setting.CompletionRatio2JSONString()
 	oldRetryCodes := operation_setting.AutomaticRetryStatusCodesToString()
 	t.Cleanup(func() {
 		model.DB, model.LOG_DB = oldDB, oldLogDB
@@ -184,6 +204,8 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 		require.NoError(t, setting.UpdateMaxTokenAutoGroups(strconv.Itoa(oldMaxGroups)))
 		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(oldRatios))
 		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(oldPrices))
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(oldModelRatios))
+		require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(oldCompletion))
 		require.NoError(t, operation_setting.AutomaticRetryStatusCodesFromString(oldRetryCodes))
 	})
 	t.Setenv("LOG_SQL_DSN", "")
@@ -201,7 +223,7 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 	sqlDB.SetMaxOpenConns(4)
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"perf_metrics_setting.enabled": "false"}))
 	common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled = false, false, false
-	constant.ErrorLogEnabled, common.LogConsumeEnabled = false, false
+	constant.ErrorLogEnabled, common.LogConsumeEnabled = false, partial
 	common.RetryTimes = 1
 	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"r17-a":"A","r17-b":"B","r17-c":"C"}`))
 	require.NoError(t, setting.UpdateMaxTokenAutoGroups("3"))
@@ -214,6 +236,14 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 	const modelName = "r17-chat"
 	const balance = 100_000
 	const initialReserve = 5_000
+	if timeout == "ratio" || timeout == "expression" {
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString("{}"))
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"r17-chat":2}`))
+		require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"r17-chat":3}`))
+	}
+	if timeout == "expression" {
+		withTieredBillingConfig(t, map[string]string{modelName: "tiered_expr"}, map[string]string{modelName: "p * 2 + c * 4"})
+	}
 	user := model.User{Username: "r17-retry", AffCode: "r17-retry", Quota: balance, Status: common.UserStatusEnabled}
 	require.NoError(t, db.Create(&user).Error)
 	token := model.Token{UserId: user.Id, Key: "r17-retry-test-token", RemainQuota: balance, Status: common.TokenStatusEnabled}
@@ -248,6 +278,15 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 						w.WriteHeader(http.StatusOK)
 						w.(http.Flusher).Flush()
 					}
+					if streaming {
+						w.Header().Set("Content-Type", "text/event-stream")
+						w.WriteHeader(http.StatusOK)
+						if partial {
+							_, _ = io.WriteString(w, `data: {"id":"partial","model":"r17-chat","choices":[{"delta":{"content":"partial output"}}]}`+"\n\n")
+							_, _ = io.WriteString(w, `data: {"id":"partial","model":"r17-chat","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30}}`+"\n\n")
+						}
+						w.(http.Flusher).Flush()
+					}
 					<-r.Context().Done()
 					return
 				}
@@ -256,6 +295,11 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 				var stored model.UserSubscription
 				if assert.NoError(t, db.First(&stored, sub.Id).Error) {
 					secondReservation.Store(stored.AmountUsed)
+				}
+				if streaming {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, `data: {"id":"retry","model":"r17-chat","choices":[{"delta":{"content":"settled"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30}}`+"\n\ndata: [DONE]\n\n")
+					return
 				}
 				w.Header().Set("Content-Type", "application/json")
 				_, _ = io.WriteString(w, `{"id":"retry","object":"chat.completion","model":"r17-chat","choices":[{"message":{"role":"assistant","content":"settled"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30}}`)
@@ -272,7 +316,7 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 			switch timeout {
 			case "headers":
 				channels[i].SetSetting(dto.ChannelSettings{ResponseHeaderTimeout: 1})
-			case "body":
+			case "body", "stream", "ratio", "fixed", "expression":
 				channels[i].SetSetting(dto.ChannelSettings{AttemptTimeout: 1})
 			}
 		}
@@ -298,7 +342,19 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
-	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"r17-chat","messages":[{"role":"user","content":"hello"}]}`))
+	requestBody := `{"model":"r17-chat","messages":[{"role":"user","content":"hello"}]}`
+	if streaming {
+		requestBody = `{"model":"r17-chat","stream":true,"max_tokens":100,"messages":[{"role":"user","content":"hello"}]}`
+	}
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(requestBody))
+	language, timeoutMessage := "en", "Upstream request timed out"
+	switch timeout {
+	case "fixed":
+		language, timeoutMessage = "zh-CN", "上游请求超时"
+	case "expression":
+		language, timeoutMessage = "zh-TW", "上游請求逾時"
+	}
+	c.Request.Header.Set("Accept-Language", language)
 	c.Request.Header.Set("Content-Type", "application/json")
 	common.SetContextKey(c, common.RequestIdKey, "r17-subscription-retry")
 	common.SetContextKey(c, constant.ContextKeyUserId, user.Id)
@@ -314,10 +370,42 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 
 	Relay(c, types.RelayFormatOpenAI)
 
+	if partial {
+		charge := map[string]int{"ratio": 140, "fixed": 5000, "expression": 50}[timeout]
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		assert.Contains(t, recorder.Body.String(), "partial output")
+		assert.Contains(t, recorder.Body.String(), timeoutMessage)
+		assert.Contains(t, recorder.Body.String(), string(types.ErrorCodeChannelTimeout))
+		assert.EqualValues(t, 1, hits[0].Load())
+		assert.Zero(t, hits[1].Load())
+		assert.Zero(t, hits[2].Load())
+		require.NoError(t, db.First(&sub, sub.Id).Error)
+		assert.EqualValues(t, charge, sub.AmountUsed)
+		require.NoError(t, db.First(&token, token.Id).Error)
+		assert.Equal(t, balance-charge, token.RemainQuota)
+		var logs []model.Log
+		require.NoError(t, db.Where("type = ? AND token_id = ?", model.LogTypeConsume, token.Id).Find(&logs).Error)
+		require.Len(t, logs, 1)
+		assert.Equal(t, charge, logs[0].Quota)
+		assert.Equal(t, 10, logs[0].PromptTokens)
+		assert.Equal(t, 20, logs[0].CompletionTokens)
+		var other struct {
+			StreamStatus struct {
+				EndReason string `json:"end_reason"`
+				EndError  string `json:"end_error"`
+			} `json:"stream_status"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &other))
+		assert.Equal(t, "timeout", other.StreamStatus.EndReason)
+		assert.Equal(t, timeoutMessage, other.StreamStatus.EndError)
+		return
+	}
+
 	if affordable {
 		const finalCharge = 15_000
 		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 		assert.Contains(t, recorder.Body.String(), "settled")
+		assert.NotContains(t, recorder.Body.String(), string(types.ErrorCodeChannelTimeout))
 		assert.EqualValues(t, initialReserve, firstReservation.Load())
 		assert.EqualValues(t, finalCharge, secondReservation.Load())
 		assert.EqualValues(t, 2, hits[0].Load())

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -64,13 +65,16 @@ func newAwsInvokeError(requestContext context.Context, err error, operation stri
 	)
 }
 
-func newAwsClient(_ *gin.Context, info *relaycommon.RelayInfo) (*bedrockruntime.Client, error) {
+func newAwsClient(c *gin.Context, info *relaycommon.RelayInfo) (*bedrockruntime.Client, error) {
 	httpClient, err := service.GetHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting)
 	if err != nil {
 		return nil, fmt.Errorf("new proxy http client failed: %w", err)
 	}
 
 	timedClient := channel.ChannelHTTPClient{Client: httpClient, Settings: info.ChannelSetting, ChannelID: info.GetChannelID()}
+	if info.ChannelSetting.AttemptTimeout > 0 || info.ChannelSetting.ResponseHeaderTimeout > 0 {
+		timedClient.Language = i18n.StatedLang(c)
+	}
 	awsSecret := strings.Split(info.ApiKey, "|")
 	var client *bedrockruntime.Client
 	switch len(awsSecret) {

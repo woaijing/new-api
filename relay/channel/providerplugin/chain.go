@@ -358,8 +358,11 @@ func (a *Adaptor) dialWebSocket(c *gin.Context, info *relaycommon.RelayInfo, req
 	if info.ChannelSetting.TLSInsecureSkipVerify {
 		dialer.TLSClientConfig = common2.InsecureTLSConfig
 	}
-	session, resp, err := dialer.DialContext(c.Request.Context(), target.String(), header)
+	session, resp, err := channel.DialWithChannelHeaderTimeout(c, &dialer, target.String(), header, info.ChannelSetting, info.GetChannelID())
 	if err != nil {
+		if types.IsChannelTimeout(err) {
+			return nil, err
+		}
 		statusCode := http.StatusBadGateway
 		if resp != nil {
 			statusCode = resp.StatusCode

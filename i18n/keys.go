@@ -127,3 +127,6 @@ const (
 	MsgChannelUpstreamUpdateFailedChannels  = "channel.upstream_update_failed_channels"
 	MsgChannelUpstreamUpdateMoreOmitted     = "channel.upstream_update_more_omitted"
 )
+
+// MsgRelayChannelTimeout is the client-facing upstream timeout message.
+const MsgRelayChannelTimeout = "relay.channel_timeout"
