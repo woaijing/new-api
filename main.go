@@ -65,6 +65,7 @@ func main() {
 		return
 	}
 
+	model.StartLogWriter()
 	common.SysLog(common.LogText("New API %s started", common.Version))
 	if os.Getenv("GIN_MODE") != "debug" {
 		gin.SetMode(gin.ReleaseMode)
@@ -272,6 +273,7 @@ func main() {
 			common.SysError(common.LogText("failed to save pending quota batches: %v", err))
 		}
 	}
+	model.StopLogWriter()
 	// 内存中的看板数据保存入库，避免重启丢失未落库数据 (issue #5679)
 	if common.DataExportEnabled {
 		model.SaveQuotaDataCache()

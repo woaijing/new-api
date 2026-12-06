@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"hash/maphash"
 	"sync"
 	"time"
 
@@ -52,8 +53,14 @@ func UpdateQuotaData() {
 	}
 }
 
-var CacheQuotaData = make(map[string]*QuotaData)
-var CacheQuotaDataLock = sync.Mutex{}
+const quotaDataShardCount = 64
+
+var quotaDataSeed = maphash.MakeSeed()
+var quotaDataFlushLock sync.Mutex
+var quotaDataShards [quotaDataShardCount]struct {
+	sync.Mutex
+	entries map[string]*QuotaData
+}
 
 func logQuotaDataCache(quotaData *QuotaData) {
 	key := fmt.Sprintf("%d\x00%s\x00%s\x00%d\x00%s\x00%d\x00%d\x00%s",
@@ -69,7 +76,13 @@ func logQuotaDataCache(quotaData *QuotaData) {
 	count := quotaData.Count
 	quota := quotaData.Quota
 	tokenUsed := quotaData.TokenUsed
-	cachedQuotaData, ok := CacheQuotaData[key]
+	shard := &quotaDataShards[maphash.String(quotaDataSeed, key)%quotaDataShardCount]
+	shard.Lock()
+	defer shard.Unlock()
+	if shard.entries == nil {
+		shard.entries = make(map[string]*QuotaData)
+	}
+	cachedQuotaData, ok := shard.entries[key]
 	if ok {
 		cachedQuotaData.Count += count
 		cachedQuotaData.Quota += quota
@@ -78,7 +91,7 @@ func logQuotaDataCache(quotaData *QuotaData) {
 		cachedQuotaData.CacheCreationTokens += quotaData.CacheCreationTokens
 		quotaData = cachedQuotaData
 	}
-	CacheQuotaData[key] = quotaData
+	shard.entries[key] = quotaData
 }
 
 func LogQuotaData(params QuotaDataLogParams) {
@@ -100,35 +113,42 @@ func LogQuotaData(params QuotaDataLogParams) {
 		CacheCreationTokens: max(0, params.CacheCreationTokens),
 	}
 
-	CacheQuotaDataLock.Lock()
-	defer CacheQuotaDataLock.Unlock()
 	logQuotaDataCache(quotaData)
 }
 
 func SaveQuotaDataCache() {
-	CacheQuotaDataLock.Lock()
-	defer CacheQuotaDataLock.Unlock()
-	size := len(CacheQuotaData)
+	quotaDataFlushLock.Lock()
+	defer quotaDataFlushLock.Unlock()
+	var drained [quotaDataShardCount]map[string]*QuotaData
+	size := 0
+	for i := range quotaDataShards {
+		shard := &quotaDataShards[i]
+		shard.Lock()
+		drained[i], shard.entries = shard.entries, nil
+		shard.Unlock()
+		size += len(drained[i])
+	}
 	// 如果缓存中有数据，就保存到数据库中
 	// 1. 先查询数据库中是否有数据
 	// 2. 如果有数据，就更新数据
 	// 3. 如果没有数据，就插入数据
-	for _, quotaData := range CacheQuotaData {
-		quotaDataDB := &QuotaData{}
-		DB.Table("quota_data").
-			Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
-				quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
-			First(quotaDataDB)
-		if quotaDataDB.Id > 0 {
-			//quotaDataDB.Count += quotaData.Count
-			//quotaDataDB.Quota += quotaData.Quota
-			//DB.Table("quota_data").Save(quotaDataDB)
-			increaseQuotaData(quotaData)
-		} else {
-			DB.Table("quota_data").Create(quotaData)
+	for _, entries := range drained {
+		for _, quotaData := range entries {
+			quotaDataDB := &QuotaData{}
+			DB.Table("quota_data").
+				Where("user_id = ? and username = ? and model_name = ? and created_at = ? and use_group = ? and token_id = ? and channel_id = ? and node_name = ?",
+					quotaData.UserID, quotaData.Username, quotaData.ModelName, quotaData.CreatedAt, quotaData.UseGroup, quotaData.TokenID, quotaData.ChannelID, quotaData.NodeName).
+				First(quotaDataDB)
+			if quotaDataDB.Id > 0 {
+				//quotaDataDB.Count += quotaData.Count
+				//quotaDataDB.Quota += quotaData.Quota
+				//DB.Table("quota_data").Save(quotaDataDB)
+				increaseQuotaData(quotaData)
+			} else {
+				DB.Table("quota_data").Create(quotaData)
+			}
 		}
 	}
-	CacheQuotaData = make(map[string]*QuotaData)
 	common.SysLog(common.LogText("saved dashboard data, %d records", size))
 }
 
