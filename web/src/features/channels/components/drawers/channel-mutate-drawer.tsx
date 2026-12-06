@@ -266,6 +266,7 @@ import {
   ChannelModelsSection,
 } from './sections'
 import { ChannelSupplierField } from './sections/channel-basic-section'
+import { ChannelTimeoutFields } from './sections/channel-timeout-fields'
 
 type ChannelMutateDrawerProps = {
   open: boolean
@@ -5124,6 +5125,9 @@ export function ChannelMutateDrawer({
                 {proxyFields}
                 {httpProtocolFields}
                 {httpShardsFields}
+                <ChannelTimeoutFields
+                  disabled={sensitiveLocked || isSubmitting}
+                />
                 {tlsInsecureSkipVerifyFields}
               </fieldset>
             </div>

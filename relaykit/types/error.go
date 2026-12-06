@@ -51,6 +51,7 @@ const (
 	ErrorCodeInvalidApiType     ErrorCode = "invalid_api_type"
 	ErrorCodeJsonMarshalFailed  ErrorCode = "json_marshal_failed"
 	ErrorCodeDoRequestFailed    ErrorCode = "do_request_failed"
+	ErrorCodeChannelTimeout     ErrorCode = "upstream_timeout"
 	ErrorCodeGetChannelFailed   ErrorCode = "get_channel_failed"
 	ErrorCodeGenRelayInfoFailed ErrorCode = "gen_relay_info_failed"
 
@@ -422,4 +423,10 @@ func IsRecordErrorLog(e *NewAPIError) bool {
 		return true
 	}
 	return *e.recordErrorLog
+}
+
+// IsChannelTimeout detects a channel deadline even inside an adaptor error.
+func IsChannelTimeout(err error) bool {
+	var apiErr *NewAPIError
+	return errors.As(err, &apiErr) && apiErr != nil && apiErr.GetErrorCode() == ErrorCodeChannelTimeout
 }

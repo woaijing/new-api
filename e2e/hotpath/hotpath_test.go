@@ -323,8 +323,8 @@ func TestRelayHotPath(t *testing.T) {
 	gate := configureDatabase(t, dsn, recorder)
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"t14-hotpath-chat":1,"t14-hotpath-retry":1}`))
 	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"t14-hotpath-chat":1,"t14-hotpath-retry":1}`))
-	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"t14-fixed":1,"t14-cheap":2,"t14-fast":3,"t14-disabled":1}`))
-	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"auto":"Auto","t14-fixed":"Fixed","t14-cheap":"Cheap","t14-fast":"Fast","t14-disabled":"Disabled"}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"t14-fixed":1,"t14-cheap":2,"t14-fast":3,"t14-disabled":1,"t20-timeouts":1}`))
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"auto":"Auto","t14-fixed":"Fixed","t14-cheap":"Cheap","t14-fast":"Fast","t14-disabled":"Disabled","t20-timeouts":"Configured timeouts"}`))
 	require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["t14-disabled","t14-fast","t14-cheap"]`))
 
 	var upstreamCalls sync.Map
@@ -375,6 +375,9 @@ func TestRelayHotPath(t *testing.T) {
 	fast := addChannel("t14-fast", chatModel+","+retryModel, "t14-fast")
 	disabled := addChannel("t14-disabled", chatModel, "t14-disabled")
 	failing := addChannel("t14-fixed", retryModel, "t14-failing")
+	timeouts := addChannel("t20-timeouts", chatModel, "t20-timeouts")
+	timeouts.SetSetting(dto.ChannelSettings{ResponseHeaderTimeout: 10, AttemptTimeout: 30})
+	require.NoError(t, model.DB.Model(timeouts).Update("setting", timeouts.Setting).Error)
 	model.InitChannelCache()
 
 	// Seed a previous bucket so the initial refresh sees established latencies.
@@ -409,6 +412,7 @@ func TestRelayHotPath(t *testing.T) {
 	reserveAndSettle := []string{"wallet-reserve-and-settle", "token-reserve-and-settle"}
 	cases := []scenario{
 		{name: "fixed", channel: fixed, ratio: 1, exceptions: settle},
+		{name: "channel-timeouts", channel: timeouts, group: timeouts.Group, ratio: 1, stream: true, exceptions: settle},
 		{name: "stream", channel: fixed, ratio: 1, stream: true, exceptions: settle},
 		{name: "price", group: "auto", strategy: "price", channel: cheap, ratio: 2, exceptions: settle},
 		{name: "speed", group: "auto", strategy: "speed", channel: fast, ratio: 3, exceptions: settle},

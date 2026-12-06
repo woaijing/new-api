@@ -202,6 +202,15 @@ function addRequiredIssue(
   })
 }
 
+export const MAX_CHANNEL_TIMEOUT_SECONDS = 9_223_372_036
+
+const channelTimeoutSchema = z
+  .number()
+  .int('Enter a whole number of seconds')
+  .min(0, 'Timeout must be zero or greater')
+  .max(MAX_CHANNEL_TIMEOUT_SECONDS, 'Timeout is too large')
+  .nullish()
+
 export const channelFormSchema = z
   .object({
     group: z.array(z.string()).min(1, 'Select at least one supplier'),
@@ -270,6 +279,8 @@ export const channelFormSchema = z
       .refine(isOptionalProxyURL, ERROR_MESSAGES.INVALID_PROXY),
     http_protocol: z.enum(['auto', 'http1']).optional(),
     http2_connection_shards: z.number().int().optional(),
+    response_header_timeout: channelTimeoutSchema,
+    attempt_timeout: channelTimeoutSchema,
     tls_insecure_skip_verify: z.boolean().optional(),
     pass_through_body_enabled: z.boolean().optional(),
     responses_websocket_enabled: z.boolean().optional(),
@@ -417,6 +428,17 @@ export const channelFormSchema = z
       )
     }
 
+    if (
+      data.attempt_timeout &&
+      data.attempt_timeout < (data.response_header_timeout ?? 0)
+    ) {
+      addRequiredIssue(
+        ctx,
+        'attempt_timeout',
+        'Request timeout must be at least the response header timeout'
+      )
+    }
+
     const protocol = normalizeHttpProtocol(data.http_protocol)
     const shards = data.http2_connection_shards ?? 1
     if (shards < 1 || shards > MAX_HTTP2_CONNECTION_SHARDS) {
@@ -476,6 +498,8 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   proxy: '',
   http_protocol: HTTP_PROTOCOL_AUTO,
   http2_connection_shards: 1,
+  response_header_timeout: null,
+  attempt_timeout: null,
   tls_insecure_skip_verify: false,
   pass_through_body_enabled: false,
   responses_websocket_enabled: false,
@@ -528,6 +552,8 @@ export function transformChannelToFormDefaults(
     proxy: '',
     http_protocol: HTTP_PROTOCOL_AUTO as 'auto' | 'http1',
     http2_connection_shards: 1,
+    response_header_timeout: null as number | null,
+    attempt_timeout: null as number | null,
     tls_insecure_skip_verify: false,
     pass_through_body_enabled: false,
     responses_websocket_enabled: false,
@@ -553,6 +579,8 @@ export function transformChannelToFormDefaults(
         force_format: parsed.force_format || false,
         thinking_to_content: parsed.thinking_to_content || false,
         proxy: parsed.proxy || '',
+        response_header_timeout: parsed.response_header_timeout || null,
+        attempt_timeout: parsed.attempt_timeout || null,
         http_protocol: protocol,
         http2_connection_shards: protocol === HTTP_PROTOCOL_HTTP1 ? 1 : shards,
         tls_insecure_skip_verify: parsed.tls_insecure_skip_verify === true,
@@ -715,6 +743,8 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
     force_format: formData.force_format || false,
     thinking_to_content: formData.thinking_to_content || false,
     proxy: formData.proxy?.trim() || '',
+    response_header_timeout: formData.response_header_timeout || undefined,
+    attempt_timeout: formData.attempt_timeout || undefined,
     pass_through_body_enabled: formData.pass_through_body_enabled === true,
     // A plugin channel shows the switch only when its plugin can serve it.
     responses_websocket_enabled:

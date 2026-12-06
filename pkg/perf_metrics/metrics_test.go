@@ -42,6 +42,7 @@ func TestClassifyRelayOutcome(t *testing.T) {
 		{"network failure", context.Background(), types.NewOpenAIError(errors.New("connection refused"), types.ErrorCodeDoRequestFailed, 500), OutcomeFailure},
 		{"connection closed after non-stream response", canceled, nil, OutcomeSuccess},
 		{"client cancellation", canceled, types.NewOpenAIError(errors.New("context canceled"), types.ErrorCodeDoRequestFailed, 500), OutcomeIgnored},
+		{"channel timeout", context.Background(), types.NewErrorWithStatusCode(context.DeadlineExceeded, types.ErrorCodeChannelTimeout, 504), OutcomeFailure},
 		{"upstream deadline", context.Background(), types.NewOpenAIError(context.DeadlineExceeded, types.ErrorCodeDoRequestFailed, 504), OutcomeFailure},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -89,6 +90,11 @@ func TestClientCancellationDuringUpstreamRead(t *testing.T) {
 	stream.RequireTerminal()
 	stream.SetEndReason(relaycommon.StreamEndReasonScannerErr, errors.New("reader closed"))
 	assert.Equal(t, OutcomeIgnored, ClassifyRelayOutcome(ctx, &relaycommon.RelayInfo{StreamStatus: stream}, nil))
+
+	timedOut := relaycommon.NewStreamStatus()
+	timedOut.MarkCancelled()
+	timedOut.SetEndReason(relaycommon.StreamEndReasonScannerErr, types.NewErrorWithStatusCode(context.DeadlineExceeded, types.ErrorCodeChannelTimeout, 504))
+	assert.Equal(t, OutcomeFailure, ClassifyRelayOutcome(context.Background(), &relaycommon.RelayInfo{StreamStatus: timedOut}, nil))
 
 	deadline := relaycommon.NewStreamStatus()
 	deadline.SetEndReason(relaycommon.StreamEndReasonClientGone, context.DeadlineExceeded)

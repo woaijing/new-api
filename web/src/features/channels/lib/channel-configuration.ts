@@ -91,6 +91,8 @@ const CONFIGURATION_BLOCKS = {
       'proxy',
       'http_protocol',
       'http2_connection_shards',
+      'response_header_timeout',
+      'attempt_timeout',
       'tls_insecure_skip_verify',
       'disable_task_polling_sleep',
     ],
