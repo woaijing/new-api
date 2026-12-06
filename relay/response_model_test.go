@@ -324,23 +324,25 @@ func TestFixedAudioRequestBilling(t *testing.T) {
 	for _, tc := range []struct {
 		name, preference, path string
 		mode                   int
+		tokenBalance, reserve  int
 	}{
-		{"wallet", "wallet_only", "/v1/audio/transcriptions", relayconstant.RelayModeAudioTranscription},
-		{"subscription", "subscription_only", "/v1/audio/translations", relayconstant.RelayModeAudioTranslation},
+		{"wallet", "wallet_only", "/v1/audio/transcriptions", relayconstant.RelayModeAudioTranscription, balance, 0},
+		{"wallet-preconsume", "wallet_only", "/v1/audio/translations", relayconstant.RelayModeAudioTranslation, 5000, charge},
+		{"subscription", "subscription_only", "/v1/audio/translations", relayconstant.RelayModeAudioTranslation, balance, charge},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			name := "r24-audio-" + tc.name
 			user := model.User{Username: name, AffCode: name, Quota: balance}
 			require.NoError(t, tx.Create(&user).Error)
-			token := model.Token{UserId: user.Id, Key: name, RemainQuota: balance}
+			token := model.Token{UserId: user.Id, Key: name, RemainQuota: tc.tokenBalance}
 			require.NoError(t, tx.Create(&token).Error)
 			channel := model.Channel{Name: name}
 			require.NoError(t, tx.Create(&channel).Error)
 
-			walletAfterReserve := balance - charge
+			walletCharge := charge
 			var subscription model.UserSubscription
 			if tc.preference == "subscription_only" {
-				walletAfterReserve = balance
+				walletCharge = 0
 				plan := model.SubscriptionPlan{Title: "R24 audio"}
 				require.NoError(t, tx.Create(&plan).Error)
 				subscription = model.UserSubscription{
@@ -361,7 +363,7 @@ func TestFixedAudioRequestBilling(t *testing.T) {
 			c, _ := gin.CreateTestContext(recorder)
 			c.Request = httptest.NewRequest(http.MethodPost, tc.path, &body)
 			c.Request.Header.Set("Content-Type", form.FormDataContentType())
-			c.Set("token_quota", balance)
+			c.Set("token_quota", tc.tokenBalance)
 			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
 			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
 			common.SetContextKey(c, constant.ContextKeyChannelId, channel.Id)
@@ -376,11 +378,15 @@ func TestFixedAudioRequestBilling(t *testing.T) {
 
 			require.Nil(t, PrepareRequestBilling(c, info))
 			require.NotNil(t, info.Billing)
-			assert.Equal(t, charge, info.Billing.GetPreConsumedQuota())
+			assert.Equal(t, tc.reserve, info.Billing.GetPreConsumedQuota())
 			require.NoError(t, tx.First(&user, user.Id).Error)
 			require.NoError(t, tx.First(&token, token.Id).Error)
-			assert.Equal(t, walletAfterReserve, user.Quota)
-			assert.Equal(t, balance-charge, token.RemainQuota)
+			walletReserve := tc.reserve
+			if subscription.Id != 0 {
+				walletReserve = 0
+			}
+			assert.Equal(t, balance-walletReserve, user.Quota)
+			assert.Equal(t, tc.tokenBalance-tc.reserve, token.RemainQuota)
 			if subscription.Id != 0 {
 				require.NoError(t, tx.First(&subscription, subscription.Id).Error)
 				assert.EqualValues(t, charge, subscription.AmountUsed)
@@ -391,8 +397,8 @@ func TestFixedAudioRequestBilling(t *testing.T) {
 			require.NoError(t, tx.First(&user, user.Id).Error)
 			require.NoError(t, tx.First(&token, token.Id).Error)
 			require.NoError(t, tx.First(&channel, channel.Id).Error)
-			assert.Equal(t, walletAfterReserve, user.Quota)
-			assert.Equal(t, balance-charge, token.RemainQuota)
+			assert.Equal(t, balance-walletCharge, user.Quota)
+			assert.Equal(t, tc.tokenBalance-charge, token.RemainQuota)
 			assert.EqualValues(t, charge, user.UsedQuota)
 			assert.EqualValues(t, charge, token.UsedQuota)
 			assert.EqualValues(t, charge, channel.UsedQuota)
