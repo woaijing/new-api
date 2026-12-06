@@ -6,6 +6,9 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +20,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
 )
 
 func setupSubscriptionSettleTables(t *testing.T) {
@@ -269,4 +274,171 @@ func TestRecalculateTaskQuota_SubscriptionOverrunCapsPlan(t *testing.T) {
 	require.NotNil(t, log)
 	assert.Equal(t, model.LogTypeConsume, log.Type)
 	assert.Equal(t, actualQuota-preConsumed, log.Quota)
+}
+
+func TestBillingSessionSubscriptionCache(t *testing.T) {
+	if dsn := os.Getenv("TEST_POSTGRES_DSN"); dsn != "" {
+		db, err := gorm.Open(postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true}), &gorm.Config{})
+		require.NoError(t, err)
+		sqlDB, err := db.DB()
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, sqlDB.Close()) })
+		var version string
+		require.NoError(t, db.Raw("SHOW server_version").Scan(&version).Error)
+		t.Logf("PostgreSQL %s", version)
+		oldDB, oldLogDB := model.DB, model.LOG_DB
+		model.DB, model.LOG_DB = db, db
+		common.SetDatabaseTypes(common.DatabaseTypePostgreSQL, common.DatabaseTypePostgreSQL)
+		t.Cleanup(func() {
+			model.DB, model.LOG_DB = oldDB, oldLogDB
+			common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+		})
+	}
+	db := model.DB
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Log{}, &model.TopUp{},
+		&model.SubscriptionPlan{}, &model.SubscriptionOrder{}, &model.UserSubscription{}, &model.SubscriptionPreConsumeRecord{}))
+	require.False(t, common.RedisEnabled)
+	require.False(t, common.BatchUpdateEnabled)
+
+	const initialQuota = 1000
+	user := model.User{Username: fmt.Sprintf("t06-cache-%d", time.Now().UnixNano()), Quota: initialQuota, Status: common.UserStatusEnabled}
+	user.AffCode = user.Username
+	require.NoError(t, db.Create(&user).Error)
+	plan := model.SubscriptionPlan{
+		Title: "T06 cache plan", DurationUnit: model.SubscriptionDurationDay, DurationValue: 1,
+		Enabled: true, TotalAmount: 100, QuotaResetPeriod: model.SubscriptionResetNever,
+	}
+	require.NoError(t, db.Create(&plan).Error)
+	t.Cleanup(func() {
+		for _, row := range []any{&model.SubscriptionOrder{}, &model.TopUp{}, &model.UserSubscription{}, &model.Log{}, &model.Token{}} {
+			assert.NoError(t, db.Where("user_id = ?", user.Id).Delete(row).Error)
+		}
+		assert.NoError(t, db.Delete(&plan).Error)
+		assert.NoError(t, db.Unscoped().Delete(&user).Error)
+		assert.NoError(t, model.PurgeSubscriptionPlanCache())
+	})
+
+	var queries atomic.Int64
+	const callback = "test:t06_subscription_queries"
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register(callback, func(tx *gorm.DB) {
+		if tx.Statement.Table == "user_subscriptions" {
+			queries.Add(1)
+		}
+	}))
+	t.Cleanup(func() { assert.NoError(t, db.Callback().Query().Remove(callback)) })
+
+	check := func(t *testing.T, want bool) {
+		t.Helper()
+		got, err := model.HasActiveUserSubscriptionCached(user.Id)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
+
+	t.Run("100 wallet sessions", func(t *testing.T) {
+		c := newBillingTestContext(t)
+		queries.Store(0)
+		for i := range 100 {
+			info := &relaycommon.RelayInfo{UserId: user.Id}
+			_, apiErr := NewBillingSession(c, info, 0)
+			require.Nil(t, apiErr, "session %d", i+1)
+			require.Equal(t, BillingSourceWallet, info.BillingSource)
+			require.Equal(t, int64(1), queries.Load(), "session %d", i+1)
+		}
+		t.Logf("100 sessions, %d subscription SQL query in total", queries.Load())
+	})
+
+	t.Run("post-commit invalidation", func(t *testing.T) {
+		for _, create := range []struct {
+			name string
+			run  func(*testing.T)
+		}{
+			{"external order", func(t *testing.T) {
+				order := model.SubscriptionOrder{
+					UserId: user.Id, PlanId: plan.Id, TradeNo: user.Username,
+					PaymentMethod: model.PaymentMethodStripe, PaymentProvider: model.PaymentProviderStripe, Status: common.TopUpStatusPending,
+				}
+				require.NoError(t, order.Insert())
+				require.NoError(t, model.CompleteSubscriptionOrder(order.TradeNo, "", order.PaymentProvider, ""))
+			}},
+			{"wallet redemption", func(t *testing.T) {
+				require.NoError(t, model.PurchaseSubscriptionWithBalance(user.Id, plan.Id))
+			}},
+			{"admin grant", func(t *testing.T) {
+				_, err := model.AdminBindSubscription(user.Id, plan.Id, "")
+				require.NoError(t, err)
+			}},
+		} {
+			t.Run(create.name, func(t *testing.T) {
+				check(t, false)
+				create.run(t)
+				check(t, true)
+				var sub model.UserSubscription
+				require.NoError(t, db.Where("user_id = ? AND status = ?", user.Id, "active").First(&sub).Error)
+				switch create.name {
+				case "external order":
+					_, err := model.AdminInvalidateUserSubscription(sub.Id)
+					require.NoError(t, err)
+				case "wallet redemption":
+					require.NoError(t, db.Model(&sub).Update("end_time", common.GetTimestamp()-10).Error)
+					check(t, true)
+					expired, err := model.ExpireDueSubscriptions(100)
+					require.NoError(t, err)
+					require.Positive(t, expired)
+				case "admin grant":
+					_, err := model.AdminDeleteUserSubscription(sub.Id)
+					require.NoError(t, err)
+				}
+				check(t, false)
+			})
+		}
+	})
+
+	t.Run("200 concurrent cold checks", func(t *testing.T) {
+		// Use a fresh user ID so all checks start with a cache miss.
+		coldUser := model.User{Username: user.Username + "-cold", AffCode: "c" + user.AffCode}
+		require.NoError(t, db.Create(&coldUser).Error)
+		t.Cleanup(func() { assert.NoError(t, db.Unscoped().Delete(&coldUser).Error) })
+		queries.Store(0)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range 200 {
+			wg.Go(func() {
+				<-start
+				hasSub, err := model.HasActiveUserSubscriptionCached(coldUser.Id)
+				assert.NoError(t, err)
+				assert.False(t, hasSub)
+			})
+		}
+		close(start)
+		wg.Wait()
+		require.Equal(t, int64(1), queries.Load())
+		t.Logf("200 concurrent checks, %d subscription SQL query", queries.Load())
+	})
+
+	t.Run("stale positive falls back to wallet", func(t *testing.T) {
+		_, err := model.AdminBindSubscription(user.Id, plan.Id, "")
+		require.NoError(t, err)
+		check(t, true)
+		var sub model.UserSubscription
+		require.NoError(t, db.Where("user_id = ? AND status = ?", user.Id, "active").First(&sub).Error)
+		require.NoError(t, db.Model(&sub).Update("end_time", common.GetTimestamp()-10).Error)
+		check(t, true)
+
+		token := model.Token{UserId: user.Id, Key: user.Username, Status: common.TokenStatusEnabled, RemainQuota: initialQuota}
+		require.NoError(t, db.Create(&token).Error)
+		c := newBillingTestContext(t)
+		info := &relaycommon.RelayInfo{UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, RequestId: user.Username}
+		session, apiErr := NewBillingSession(c, info, 11)
+		require.Nil(t, apiErr)
+		require.Equal(t, BillingSourceWallet, info.BillingSource)
+		require.NoError(t, session.Settle(17))
+		quota, err := model.GetUserQuota(user.Id, true)
+		require.NoError(t, err)
+		assert.Equal(t, initialQuota-17, quota)
+		assert.Equal(t, initialQuota-17, getTokenRemainQuota(t, token.Id))
+		assert.Zero(t, getSubscriptionUsed(t, sub.Id))
+		_, err = model.AdminDeleteUserSubscription(sub.Id)
+		require.NoError(t, err)
+		t.Logf("wallet and token charged %d each, subscription charged 0", initialQuota-quota)
+	})
 }

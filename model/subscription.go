@@ -649,6 +649,7 @@ func CompleteSubscriptionOrder(tradeNo string, providerPayload string, expectedP
 	if err != nil {
 		return err
 	}
+	invalidateActiveSubscriptionCache(logUserId)
 	if upgradeGroup != "" && logUserId > 0 {
 		refreshSubscriptionUserGroupCache(logUserId, common.LogText("subscription payment completion"))
 	}
@@ -748,6 +749,7 @@ func AdminBindSubscription(userId int, planId int, sourceNote string) (*common.M
 	if err != nil {
 		return nil, err
 	}
+	invalidateActiveSubscriptionCache(userId)
 	if groupChanged {
 		refreshSubscriptionUserGroupCache(userId, common.LogText("admin subscription creation"))
 		return common.NewMessage("User group will be upgraded to {{group}}", map[string]any{"group": plan.UpgradeGroup}), nil
@@ -847,6 +849,7 @@ func PurchaseSubscriptionWithBalance(userId int, planId int) error {
 		return err
 	}
 
+	invalidateActiveSubscriptionCache(userId)
 	if chargedQuota > 0 {
 		if err := cacheDecrUserQuota(userId, int64(chargedQuota)); err != nil {
 			common.SysLog(common.LogText("failed to decrease user quota cache after subscription balance purchase: %s", err.Error()))
@@ -978,6 +981,7 @@ func AdminInvalidateUserSubscription(userSubscriptionId int) (*common.Message, e
 	if err != nil {
 		return nil, err
 	}
+	invalidateActiveSubscriptionCache(userId)
 	if cacheGroup != "" && userId > 0 {
 		refreshSubscriptionUserGroupCache(userId, common.LogText("admin subscription update"))
 	}
@@ -1019,6 +1023,7 @@ func AdminDeleteUserSubscription(userSubscriptionId int) (*common.Message, error
 	if err != nil {
 		return nil, err
 	}
+	invalidateActiveSubscriptionCache(userId)
 	if cacheGroup != "" && userId > 0 {
 		refreshSubscriptionUserGroupCache(userId, common.LogText("admin subscription deletion"))
 	}
@@ -1246,6 +1251,7 @@ func ExpireDueSubscriptions(limit int) (int, error) {
 		if err != nil {
 			return expiredCount, err
 		}
+		invalidateActiveSubscriptionCache(userId)
 		if cacheGroup != "" {
 			refreshSubscriptionUserGroupCache(userId, common.LogText("subscription expiration"))
 		}
