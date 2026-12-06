@@ -58,6 +58,9 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo, task *model
 		other.SetPublic("model_ratio", info.PriceData.ModelRatio)
 	}
 	other.SetPublic("group_ratio", info.PriceData.GroupRatioInfo.GroupRatio)
+	if source := info.PriceData.GroupRatioInfo.Source; source != "" {
+		other.SetPublic("group_ratio_source", source)
+	}
 	if info.PriceData.GroupRatioInfo.HasSpecialRatio {
 		other.SetPublic("user_group_ratio", info.PriceData.GroupRatioInfo.GroupSpecialRatio)
 	}
@@ -313,6 +316,10 @@ func RefundTaskQuota(ctx context.Context, task *model.Task, reason string) bool 
 // reason 写入日志内容（例如按 token 重算或 adaptor 调整）。
 // clamps 可选：若计算 actualQuota 时发生额度饱和，将其记入日志 admin_info（仅管理员可见）。
 func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int, reason *common.Message, clamps ...*common.QuotaClamp) {
+	recalculateTaskQuota(ctx, task, actualQuota, reason, nil, clamps...)
+}
+
+func recalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int, reason *common.Message, ratioInfo *types.GroupRatioInfo, clamps ...*common.QuotaClamp) {
 	if actualQuota < 0 {
 		return
 	}
@@ -361,6 +368,13 @@ func RecalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 		logQuota = -quotaDelta
 	}
 	other := taskBillingOther(task)
+	if ratioInfo != nil {
+		other.SetPublic("group_ratio", ratioInfo.GroupRatio)
+		other.SetPublic("group_ratio_source", ratioInfo.Source)
+		if ratioInfo.HasSpecialRatio {
+			other.SetPublic("user_group_ratio", ratioInfo.GroupSpecialRatio)
+		}
+	}
 	other.SetPublic("task_id", task.TaskID)
 	other.SetPublic("pre_consumed_quota", preConsumedQuota)
 	other.SetPublic("actual_quota", actualQuota)
@@ -410,15 +424,16 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 		return false
 	}
 
-	groupRatio := ratio_setting.GetGroupRatio(group)
-	userGroupRatio, hasUserGroupRatio := ratio_setting.GetGroupGroupRatio(group, group)
-
-	var finalGroupRatio float64
-	if hasUserGroupRatio {
-		finalGroupRatio = userGroupRatio
-	} else {
-		finalGroupRatio = groupRatio
+	// Older tasks used the supplier as the user group for token recalculation.
+	// Resolve the user's actual group for the new supplier/model pricing.
+	userGroup := group
+	if _, configured := ratio_setting.GetGroupRatioSetting().GroupModelRatio.Get(group, modelName); configured {
+		if resolvedGroup, err := model.GetUserGroup(task.UserId, false); err == nil {
+			userGroup = resolvedGroup
+		}
 	}
+	ratioInfo := ResolveGroupRatio(userGroup, group, modelName)
+	finalGroupRatio := ratioInfo.GroupRatio
 
 	// 计算 OtherRatios 乘积（视频折扣、时长等）
 	otherMultiplier := 1.0
@@ -435,7 +450,7 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 		"group_ratio":      fmt.Sprintf("%.2f", finalGroupRatio),
 		"other_multiplier": fmt.Sprintf("%.4f", otherMultiplier),
 	})
-	RecalculateTaskQuota(ctx, task, actualQuota, reason, clamp)
+	recalculateTaskQuota(ctx, task, actualQuota, reason, &ratioInfo, clamp)
 	return true
 }
 

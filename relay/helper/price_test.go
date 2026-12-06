@@ -4,10 +4,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -21,6 +25,8 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
 )
 
 func TestModelPriceHelperTieredUsesPreloadedRequestInput(t *testing.T) {
@@ -802,3 +808,173 @@ func (s *priceTestReservation) GetPreConsumedQuota() int { return s.held }
 func (s *priceTestReservation) Reserve(quota int) error  { s.held = max(s.held, quota); return nil }
 
 func (s *priceTestReservation) ReserveBeforeSubmit(quota int) error { return s.Reserve(quota) }
+
+func TestSupplierModelRatioPriorityAndValidation(t *testing.T) {
+	saved := config.GlobalConfig.ExportAllConfigs()
+	t.Cleanup(func() { require.NoError(t, config.GlobalConfig.LoadFromDB(saved)) })
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"group_ratio_setting.group_ratio":       `{"supplier":1.5}`,
+		"group_ratio_setting.group_group_ratio": `{"vip":{"supplier":0.5}}`,
+		ratio_setting.GroupModelRatioOption:     `{"supplier":{"Exact":2,"Free":0}}`,
+	}))
+	for _, tc := range []struct {
+		name, userGroup, group, model, source string
+		want                                  float64
+	}{
+		{"all tiers", "vip", "supplier", "Exact", "user_group", 0.5},
+		{"model override", "default", "supplier", "Exact", "group_model", 2},
+		{"uniform only", "default", "supplier", "missing", "group", 1.5},
+		{"unknown supplier", "default", "missing", "Exact", "group", 1},
+		{"case sensitive", "default", "supplier", "exact", "group", 1.5},
+		{"explicit free model", "default", "supplier", "Free", "group_model", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resolved := service.ResolveGroupRatio(tc.userGroup, tc.group, tc.model)
+			assert.Equal(t, tc.want, resolved.GroupRatio)
+			assert.Equal(t, tc.source, resolved.Source)
+		})
+	}
+	for _, value := range []string{
+		`{"supplier":{"Exact":-1}}`,
+		`{"supplier":{"Exact":"NaN"}}`,
+		`{"supplier":{"Exact":null}}`,
+		`{"supplier":{"Exact":1e999}}`,
+		`{"missing":{"Exact":1}}`,
+		`null`,
+	} {
+		t.Run(value, func(t *testing.T) {
+			require.Error(t, model.UpdateOption(ratio_setting.GroupModelRatioOption, value))
+		})
+	}
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{ratio_setting.GroupModelRatioOption: "{}"}))
+	assert.Equal(t, 1.5, service.ResolveGroupRatio("default", "supplier", "Exact").GroupRatio)
+}
+
+func TestSupplierModelRatioAccounting(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN is not configured")
+	}
+	db, err := gorm.Open(postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true}), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	var version, schema string
+	require.NoError(t, db.Raw("SELECT version()").Scan(&version).Error)
+	require.NoError(t, db.Raw("SELECT current_schema()").Scan(&schema).Error)
+	t.Logf("database: %s, schema: %s", version, schema)
+	tx := db.Begin()
+	require.NoError(t, tx.Error)
+	t.Cleanup(func() { require.NoError(t, tx.Rollback().Error) })
+	require.NoError(t, tx.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.Log{}, &model.Option{}, &model.SystemTask{}, &model.UserSubscription{}))
+	oldDB, oldLog := model.DB, model.LOG_DB
+	oldMainType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	oldLogEnabled := common.LogConsumeEnabled
+	oldRedisEnabled, oldBatchEnabled := common.RedisEnabled, common.BatchUpdateEnabled
+	oldOptions := common.OptionMap
+	saved := config.GlobalConfig.ExportAllConfigs()
+	savedRatios, savedPrices := ratio_setting.ModelRatio2JSONString(), ratio_setting.ModelPrice2JSONString()
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = oldDB, oldLog
+		common.SetDatabaseTypes(oldMainType, oldLogType)
+		common.LogConsumeEnabled = oldLogEnabled
+		common.RedisEnabled, common.BatchUpdateEnabled = oldRedisEnabled, oldBatchEnabled
+		common.OptionMap = oldOptions
+		require.NoError(t, config.GlobalConfig.LoadFromDB(saved))
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(savedRatios))
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(savedPrices))
+	})
+	model.DB, model.LOG_DB = tx, tx
+	common.OptionMap = make(map[string]string)
+	common.SetDatabaseTypes(common.DatabaseTypePostgreSQL, common.DatabaseTypePostgreSQL)
+	common.LogConsumeEnabled = true
+	common.RedisEnabled, common.BatchUpdateEnabled = false, false
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"group_ratio_setting.group_ratio": `{"supplierA":1,"supplierB":1}`,
+		"billing_setting.billing_mode":    `{"supplier-expr":"tiered_expr"}`,
+		"billing_setting.billing_expr":    `{"supplier-expr":"tier(\"base\", p * 4)"}`,
+	}))
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"supplier-token":2}`))
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"supplier-call":0.01}`))
+	operation_setting.GetQuotaSetting().PreConsumeMultiplier = 1
+	operation_setting.GetQuotaSetting().TrustQuotaUSD = 0
+	const ratios = `{"supplierA":{"supplier-token":2,"supplier-call":2,"supplier-expr":2},"supplierB":{"supplier-token":3}}`
+	require.NoError(t, model.UpdateOption(ratio_setting.GroupModelRatioOption, ratios))
+	var stored model.Option
+	require.NoError(t, tx.First(&stored, "key = ?", ratio_setting.GroupModelRatioOption).Error)
+	require.JSONEq(t, ratios, stored.Value)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{ratio_setting.GroupModelRatioOption: "{}"}))
+	require.NoError(t, model.LoadOptionsFromDatabase())
+
+	supplierA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	t.Cleanup(supplierA.Close)
+	supplierB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(supplierB.Close)
+
+	const balance = 100_000
+	for index, tc := range []struct {
+		name, model       string
+		reserved, settled int
+		retry             bool
+	}{
+		{"token", "supplier-token", 400, 400, false},
+		{"fixed call", "supplier-call", 10_000, 10_000, false},
+		{"expression", "supplier-expr", 400, 400, false},
+		{"retry to higher priced supplier", "supplier-token", 400, 600, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			user := model.User{Username: fmt.Sprintf("t04-billing-%d", index), AffCode: fmt.Sprintf("t04%d", index), Quota: balance, Status: common.UserStatusEnabled}
+			require.NoError(t, tx.Create(&user).Error)
+			token := model.Token{UserId: user.Id, Key: fmt.Sprintf("t04-token-%d", user.Id), Name: "t04", RemainQuota: balance, Status: common.TokenStatusEnabled}
+			require.NoError(t, tx.Create(&token).Error)
+			channel := model.Channel{Name: "t04-supplier", Key: "unused", Status: common.ChannelStatusEnabled}
+			require.NoError(t, tx.Create(&channel).Error)
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{
+				OriginModelName: tc.model, UserGroup: "default", UsingGroup: "supplierA", StartTime: time.Now(),
+				UserId: user.Id, TokenId: token.Id, TokenKey: token.Key,
+				ChannelMeta:         &relaycommon.ChannelMeta{ChannelId: channel.Id},
+				BillingRequestInput: &billingexpr.RequestInput{},
+			}
+			price, err := ModelPriceHelper(ctx, info, 100, &types.TokenCountMeta{})
+			require.NoError(t, err)
+			require.Equal(t, tc.reserved, price.QuotaToPreConsume)
+			require.Nil(t, service.PreConsumeBilling(ctx, price.QuotaToPreConsume, info))
+			require.Equal(t, tc.reserved, info.Billing.GetPreConsumedQuota())
+			wantGroup, wantRatio := "supplierA", 2.0
+			if tc.retry {
+				response, err := supplierA.Client().Get(supplierA.URL)
+				require.NoError(t, err)
+				require.NoError(t, response.Body.Close())
+				require.Equal(t, http.StatusTooManyRequests, response.StatusCode)
+				wantGroup, wantRatio = "supplierB", 3
+				common.SetContextKey(ctx, constant.ContextKeyAutoGroup, wantGroup)
+				info.PriceData.GroupRatioInfo = HandleGroupRatio(ctx, info)
+				require.Nil(t, service.PrepareTieredBillingForSelectedGroup(ctx, info))
+				response, err = supplierB.Client().Get(supplierB.URL)
+				require.NoError(t, err)
+				require.NoError(t, response.Body.Close())
+				require.Equal(t, http.StatusOK, response.StatusCode)
+			}
+			service.PostTextConsumeQuota(ctx, info, &dto.Usage{PromptTokens: 100, TotalTokens: 100}, nil)
+			require.NoError(t, tx.First(&user, user.Id).Error)
+			assert.Equal(t, balance-tc.settled, user.Quota)
+			require.NoError(t, tx.First(&token, token.Id).Error)
+			assert.Equal(t, balance-tc.settled, token.RemainQuota)
+			var log model.Log
+			require.NoError(t, tx.Where("user_id = ? AND type = ?", user.Id, model.LogTypeConsume).Last(&log).Error)
+			assert.Equal(t, tc.settled, log.Quota)
+			assert.Equal(t, wantGroup, log.Group)
+			var other map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+			assert.Equal(t, wantRatio, other["group_ratio"])
+			assert.Equal(t, "group_model", other["group_ratio_source"])
+		})
+	}
+}

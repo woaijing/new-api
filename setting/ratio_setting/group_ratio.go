@@ -1,8 +1,10 @@
 package ratio_setting
 
 import (
-	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
+	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/config"
@@ -27,7 +29,85 @@ var groupGroupRatioMap = types.NewRWMap[string, map[string]float64]()
 
 var defaultGroupSpecialUsableGroup = map[string]map[string]string{}
 
+const GroupModelRatioOption = "group_ratio_setting.group_model_ratio"
+
+// GroupModelRatios publishes complete, immutable snapshots to billing readers.
+type GroupModelRatios struct {
+	ratios *atomic.Pointer[map[string]map[string]float64]
+}
+
+func (m GroupModelRatios) Get(group, model string) (float64, bool) {
+	if m.ratios == nil {
+		return 0, false
+	}
+	snapshot := m.ratios.Load()
+	if snapshot == nil {
+		return 0, false
+	}
+	ratio, ok := (*snapshot)[group][model]
+	return ratio, ok
+}
+
+func (m GroupModelRatios) MarshalJSON() ([]byte, error) {
+	if m.ratios != nil {
+		if snapshot := m.ratios.Load(); snapshot != nil {
+			return common.Marshal(*snapshot)
+		}
+	}
+	return []byte("{}"), nil
+}
+
+func (m *GroupModelRatios) UnmarshalJSON(data []byte) error {
+	ratios, err := parseGroupModelRatios(data)
+	if err != nil {
+		return err
+	}
+	if m.ratios == nil {
+		m.ratios = new(atomic.Pointer[map[string]map[string]float64])
+	}
+	m.ratios.Store(&ratios)
+	return nil
+}
+
+func parseGroupModelRatios(data []byte) (map[string]map[string]float64, error) {
+	var input map[string]map[string]*float64
+	if err := common.Unmarshal(data, &input); err != nil {
+		return nil, fmt.Errorf("invalid supplier model ratios: %w", err)
+	}
+	if input == nil {
+		return nil, errors.New("supplier model ratios must be a JSON object")
+	}
+	ratios := make(map[string]map[string]float64, len(input))
+	for group, models := range input {
+		if models == nil {
+			return nil, fmt.Errorf("model ratios for supplier %q must be a JSON object", group)
+		}
+		ratios[group] = make(map[string]float64, len(models))
+		for model, ratio := range models {
+			if ratio == nil || *ratio < 0 || math.IsNaN(*ratio) || math.IsInf(*ratio, 0) {
+				return nil, fmt.Errorf("ratio for supplier %q and model %q must be a finite non-negative number", group, model)
+			}
+			ratios[group][model] = *ratio
+		}
+	}
+	return ratios, nil
+}
+
+func CheckGroupModelRatio(value string) error {
+	ratios, err := parseGroupModelRatios([]byte(value))
+	if err != nil {
+		return err
+	}
+	for group := range ratios {
+		if !ContainsGroupRatio(group) {
+			return fmt.Errorf("unknown supplier group %q", group)
+		}
+	}
+	return nil
+}
+
 type GroupRatioSetting struct {
+	GroupModelRatio         GroupModelRatios                         `json:"group_model_ratio"`
 	GroupRatio              *types.RWMap[string, float64]            `json:"group_ratio"`
 	GroupGroupRatio         *types.RWMap[string, map[string]float64] `json:"group_group_ratio"`
 	GroupSpecialUsableGroup *types.RWMap[string, map[string]string]  `json:"group_special_usable_group"`
@@ -44,6 +124,7 @@ func init() {
 
 	groupRatioSetting = GroupRatioSetting{
 		GroupSpecialUsableGroup: groupSpecialUsableGroup,
+		GroupModelRatio:         GroupModelRatios{ratios: new(atomic.Pointer[map[string]map[string]float64])},
 		GroupRatio:              groupRatioMap,
 		GroupGroupRatio:         groupGroupRatioMap,
 	}
@@ -107,7 +188,7 @@ func UpdateGroupGroupRatioByJSONString(jsonStr string) error {
 
 func CheckGroupRatio(jsonStr string) error {
 	checkGroupRatio := make(map[string]float64)
-	err := json.Unmarshal([]byte(jsonStr), &checkGroupRatio)
+	err := common.UnmarshalJsonStr(jsonStr, &checkGroupRatio)
 	if err != nil {
 		return err
 	}
