@@ -321,6 +321,39 @@ func TestResponsesWSChannelRoutingRequiresExplicitOptIn(t *testing.T) {
 	require.NotNil(t, httpChannel)
 	assert.Equal(t, legacy.Id, httpChannel.Id)
 
+	for _, usingGroup := range []string{"default", "auto"} {
+		t.Run("account supplier disabled/"+usingGroup, func(t *testing.T) {
+			session := &responsesWSSession{
+				lockedChannelID: enabled.Id, lockedModel: "ws-model", lockedGroup: "default", lockedKey: enabled.Key,
+				lockedContext: map[constant.ContextKey]any{
+					constant.ContextKeyChannelBaseUrl:        enabled.GetBaseURL(),
+					constant.ContextKeyChannelHeaderOverride: enabled.GetHeaderOverride(),
+				},
+			}
+			newTurn := func(groups []string) *gin.Context {
+				turn, _ := gin.CreateTestContext(httptest.NewRecorder())
+				turn.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+				common.SetContextKey(turn, constant.ContextKeyUserGroup, "default")
+				common.SetContextKey(turn, constant.ContextKeyUsingGroup, usingGroup)
+				common.SetContextKey(turn, constant.ContextKeyTokenAutoGroups, []string{"default"})
+				common.SetContextKey(turn, constant.ContextKeyUserSetting, dto.UserSetting{
+					Language: i18n.LangZhTW, DisabledSuppliers: map[string][]string{"ws-model": groups},
+				})
+				return turn
+			}
+			require.Nil(t, session.restoreConnectionContext(newTurn(nil), "ws-model"))
+			turn := newTurn([]string{"default"})
+			lockedErr := session.restoreConnectionContext(turn, "ws-model")
+			require.NotNil(t, lockedErr)
+			_, firstErr := selectResponsesWSChannel(turn, "ws-model", &service.RetryParam{Ctx: turn, TokenGroup: usingGroup, ModelName: "ws-model"})
+			require.NotNil(t, firstErr)
+			assert.Equal(t, http.StatusForbidden, lockedErr.StatusCode)
+			assert.Equal(t, types.ErrorCodeAccessDenied, lockedErr.GetErrorCode())
+			assert.Equal(t, firstErr.Error(), lockedErr.Error())
+			assert.ErrorContains(t, lockedErr, "模型廣場")
+		})
+	}
+
 	// Disabling the saved setting takes effect for the next create on an existing session.
 	enabled.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: false})
 	require.NoError(t, database.Model(enabled).Update("setting", enabled.Setting).Error)

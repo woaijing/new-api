@@ -324,8 +324,8 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 		if len(order.allowed) == 0 && len(order.disabled) != 0 {
 			return nil, "", suppliersDisabledSelectionError()
 		}
-	} else if supplierDisabled(c, modelName, usingGroup) {
-		return nil, "", suppliersDisabledSelectionError()
+	} else if selectErr := CheckSupplierAccess(c, modelName, usingGroup, 0); selectErr != nil {
+		return nil, "", selectErr
 	}
 	if pin, found, overridden := constraints.ResolvedPin(); found {
 		for _, lost := range overridden {
@@ -348,9 +348,10 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 				FilterKind: kind, Channel: channel,
 			}
 		}
-		if usingGroup == "auto" && model.IsChannelEnabledForAnyGroupModel(order.disabled, modelName, channel.Id) &&
-			!model.IsChannelEnabledForAnyGroupModel(order.allowed, modelName, channel.Id) {
-			return nil, "", suppliersDisabledSelectionError()
+		if usingGroup == "auto" {
+			if selectErr := CheckSupplierAccess(c, modelName, usingGroup, channel.Id); selectErr != nil {
+				return nil, "", selectErr
+			}
 		}
 		return channel, "", nil
 	}
@@ -390,6 +391,9 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			}
 			if !affinityUsable && !ShouldKeepChannelAffinityOnChannelDisabled() {
 				ClearCurrentChannelAffinityCache(c)
+			}
+			if affinityDisabledByUser {
+				c.Set(ginKeyChannelAffinitySkipRetry, false)
 			}
 			if !affinityUsable && !affinityDisabledByUser && RequestPolicy(c).SessionMode == "strict" {
 				return nil, "", &ChannelSelectError{StatusCode: http.StatusServiceUnavailable, Message: "strict_session_binding_unavailable"}
@@ -442,9 +446,27 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 	return channel, selectGroup, nil
 }
 
+// CheckSupplierAccess applies account preferences to a fixed supplier or an
+// auto-group channel pin.
+func CheckSupplierAccess(c *gin.Context, modelName, group string, pinnedChannelID int) *ChannelSelectError {
+	if group != "auto" {
+		if supplierDisabled(c, modelName, group) {
+			return suppliersDisabledSelectionError()
+		}
+		return nil
+	}
+	order := requestSupplierGroupOrder(c, modelName, orderRequestSupplierGroups)
+	if len(order.disabled) != 0 && (len(order.allowed) == 0 ||
+		model.IsChannelEnabledForAnyGroupModel(order.disabled, modelName, pinnedChannelID) &&
+			!model.IsChannelEnabledForAnyGroupModel(order.allowed, modelName, pinnedChannelID)) {
+		return suppliersDisabledSelectionError()
+	}
+	return nil
+}
+
 func suppliersDisabledSelectionError() *ChannelSelectError {
 	return &ChannelSelectError{
-		StatusCode: http.StatusForbidden, Code: types.ErrorCodeAccessDenied, MessageID: suppliersDisabledMessage,
+		StatusCode: http.StatusForbidden, Code: types.ErrorCodeAccessDenied, MessageID: i18n.MsgDistributorSuppliersDisabled,
 	}
 }
 
