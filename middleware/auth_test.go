@@ -12,10 +12,14 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/golang-jwt/jwt/v5"
@@ -664,4 +668,70 @@ func TestApplyWebSocketSubprotocolAuthorizationReadsRepeatedHeaders(t *testing.T
 
 	assert.True(t, applyWebSocketSubprotocolAuthorization(header))
 	assert.Equal(t, "Bearer sk-later-field", header.Get("Authorization"))
+}
+
+func TestTokenAuthLegacyRouteStrategyCacheAndWarmSupplierSelection(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	server, _ := useRateLimitMiniRedis(t)
+	db := model.DB
+	require.NoError(t, db.AutoMigrate(&model.Token{}, &model.Channel{}, &model.Ability{}))
+	t.Setenv("LOG_SQL_DSN", "")
+	require.NoError(t, model.InitLogDB())
+	previousMemoryCache := common.MemoryCacheEnabled
+	savedGroups := setting.UserUsableGroups2JSONString()
+	savedRatios := ratio_setting.GroupRatio2JSONString()
+	t.Cleanup(func() {
+		common.MemoryCacheEnabled = previousMemoryCache
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(savedGroups))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(savedRatios))
+	})
+	common.MemoryCacheEnabled = true
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"auto":"Automatic","default":"Default","vip":"VIP","spare":"Spare"}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"vip":3,"spare":2}`))
+	user := createMiddlewarePATUser(t, "route-owner", "route-owner-pat")
+	const modelName = "warm-route-strategy"
+	require.NoError(t, model.UpdateUserSetting(user.Id, dto.UserSetting{DisabledSuppliers: map[string][]string{modelName: {"vip"}}}))
+	_, err := model.GetUserCache(user.Id)
+	require.NoError(t, err)
+	require.True(t, server.Exists(fmt.Sprintf("user:%d", user.Id)))
+	for id, group := range []string{"default", "vip", "spare"} {
+		channel := model.Channel{Id: id + 1, Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled, Name: group, Group: group, Models: modelName}
+		require.NoError(t, db.Create(&channel).Error)
+		require.NoError(t, db.Create(&model.Ability{Group: group, Model: modelName, ChannelId: channel.Id, Enabled: true}).Error)
+	}
+	model.InitChannelCache()
+
+	router := gin.New()
+	router.GET("/v1/route", TokenAuth(), func(c *gin.Context) {
+		param := &service.RetryParam{Ctx: c, TokenGroup: "auto", ModelName: modelName}
+		channel, group, err := service.CacheGetRandomSatisfiedChannel(param)
+		require.NoError(t, err)
+		require.NotNil(t, channel)
+		c.String(http.StatusOK, group)
+	})
+	for _, tc := range []struct{ strategy, group string }{{"", "spare"}, {"price", "default"}} {
+		t.Run(tc.group, func(t *testing.T) {
+			key := "routetestkey" + tc.group
+			token := &model.Token{UserId: user.Id, Key: key, Name: tc.group, Group: "auto", AutoGroups: `["vip","spare","default"]`,
+				RouteStrategy: tc.strategy, Status: common.TokenStatusEnabled, ExpiredTime: -1, UnlimitedQuota: true}
+			require.NoError(t, db.Create(token).Error)
+			_, err := model.GetTokenByKey(key, true)
+			require.NoError(t, err)
+			hashKey := "token:" + common.GenerateHMAC(key)
+			if tc.strategy == "" {
+				server.HDel(hashKey, "RouteStrategy")
+			}
+			queries := 0
+			const callback = "route_strategy_test_query_count"
+			require.NoError(t, db.Callback().Query().Before("gorm:query").Register(callback, func(*gorm.DB) { queries++ }))
+			t.Cleanup(func() { require.NoError(t, db.Callback().Query().Remove(callback)) })
+			request := httptest.NewRequest(http.MethodGet, "/v1/route", nil)
+			request.Header.Set("Authorization", "Bearer sk-"+key)
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, request)
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+			assert.Equal(t, tc.group, response.Body.String())
+			assert.Zero(t, queries)
+		})
+	}
 }

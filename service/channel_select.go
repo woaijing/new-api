@@ -121,8 +121,11 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 	affinityRetryOffset := param.Ctx.GetInt(ginKeyChannelAffinityRetryOffset)
 
 	if param.TokenGroup == "auto" {
-		userGroup := common.GetContextKeyString(param.Ctx, constant.ContextKeyUserGroup)
-		autoGroups := GetRequestAutoGroups(param.Ctx, userGroup)
+		order := requestSupplierGroupOrder(param.Ctx, param.ModelName, orderRequestSupplierGroups)
+		autoGroups := order.allowed
+		if len(autoGroups) == 0 && len(order.disabled) > 0 {
+			return nil, param.TokenGroup, errSuppliersDisabled
+		}
 		if len(autoGroups) == 0 {
 			return nil, param.TokenGroup, errors.New("auto groups is not enabled")
 		}
@@ -199,9 +202,20 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			}
 			return candidate, autoGroup, nil
 		}
+		if startGroupIndex == 0 && lookupErr == nil {
+			for _, group := range order.disabled {
+				candidate, _ := model.GetRandomSatisfiedChannel(group, param.ModelName, 0, filters)
+				if candidate != nil {
+					return nil, param.TokenGroup, errSuppliersDisabled
+				}
+			}
+		}
 		return nil, param.TokenGroup, lookupErr
 	}
 
+	if supplierDisabled(param.Ctx, param.ModelName, param.TokenGroup) {
+		return nil, param.TokenGroup, errSuppliersDisabled
+	}
 	channel, err := model.GetRandomSatisfiedChannel(
 		param.TokenGroup,
 		param.ModelName,
@@ -303,6 +317,16 @@ type ChannelSelectError struct {
 // callers. The caller still applies SetupContextForSelectedChannel.
 func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam) (*model.Channel, string, *ChannelSelectError) {
 	constraints := GetChannelConstraints(c)
+	usingGroup := retry.TokenGroup
+	var order supplierGroupOrder
+	if usingGroup == "auto" {
+		order = requestSupplierGroupOrder(c, modelName, orderRequestSupplierGroups)
+		if len(order.allowed) == 0 && len(order.disabled) != 0 {
+			return nil, "", suppliersDisabledSelectionError()
+		}
+	} else if supplierDisabled(c, modelName, usingGroup) {
+		return nil, "", suppliersDisabledSelectionError()
+	}
 	if pin, found, overridden := constraints.ResolvedPin(); found {
 		for _, lost := range overridden {
 			logger.LogWarn(c, common.LogText(
@@ -324,15 +348,19 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 				FilterKind: kind, Channel: channel,
 			}
 		}
+		if usingGroup == "auto" && model.IsChannelEnabledForAnyGroupModel(order.disabled, modelName, channel.Id) &&
+			!model.IsChannelEnabledForAnyGroupModel(order.allowed, modelName, channel.Id) {
+			return nil, "", suppliersDisabledSelectionError()
+		}
 		return channel, "", nil
 	}
 
-	usingGroup := retry.TokenGroup
 	var channel *model.Channel
 	var selectGroup string
 	if retry.GetRetry() == 0 {
 		if preferredChannelID, found := GetPreferredChannelByAffinity(c, modelName, usingGroup); found {
 			affinityUsable := false
+			affinityDisabledByUser := false
 			preferred, err := model.CacheGetChannel(preferredChannelID)
 			affinitySatisfied := false
 			if err == nil && preferred != nil && preferred.Status == common.ChannelStatusEnabled {
@@ -340,8 +368,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			}
 			if affinitySatisfied {
 				if usingGroup == "auto" {
-					userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
-					for _, g := range GetRequestAutoGroups(c, userGroup) {
+					for _, g := range order.allowed {
 						if model.IsChannelEnabledForGroupModel(g, modelName, preferred.Id) {
 							selectGroup = g
 							common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
@@ -350,6 +377,9 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 							MarkChannelAffinityUsed(c, g, preferred.Id)
 							break
 						}
+					}
+					if !affinityUsable {
+						affinityDisabledByUser = model.IsChannelEnabledForAnyGroupModel(order.disabled, modelName, preferred.Id)
 					}
 				} else if model.IsChannelEnabledForGroupModel(usingGroup, modelName, preferred.Id) {
 					channel = preferred
@@ -361,7 +391,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			if !affinityUsable && !ShouldKeepChannelAffinityOnChannelDisabled() {
 				ClearCurrentChannelAffinityCache(c)
 			}
-			if !affinityUsable && RequestPolicy(c).SessionMode == "strict" {
+			if !affinityUsable && !affinityDisabledByUser && RequestPolicy(c).SessionMode == "strict" {
 				return nil, "", &ChannelSelectError{StatusCode: http.StatusServiceUnavailable, Message: "strict_session_binding_unavailable"}
 			}
 		}
@@ -374,9 +404,12 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 		if channel == nil && err == nil {
 			groups := []string{usingGroup}
 			if usingGroup == "auto" {
-				groups = GetRequestAutoGroups(c, common.GetContextKeyString(c, constant.ContextKeyUserGroup))
+				groups = order.allowed
 			}
 			configured, err = model.IsModelConfiguredForGroups(groups, modelName)
+		}
+		if errors.Is(err, errSuppliersDisabled) {
+			return nil, selectGroup, suppliersDisabledSelectionError()
 		}
 		if err != nil {
 			showGroup := usingGroup
@@ -407,6 +440,12 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 		}
 	}
 	return channel, selectGroup, nil
+}
+
+func suppliersDisabledSelectionError() *ChannelSelectError {
+	return &ChannelSelectError{
+		StatusCode: http.StatusForbidden, Code: types.ErrorCodeAccessDenied, MessageID: suppliersDisabledMessage,
+	}
 }
 
 // Origin-task pins report a fixed code so task polling can tell a retired

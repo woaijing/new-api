@@ -1,11 +1,14 @@
 package service
 
 import (
+	"errors"
+	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
@@ -106,6 +109,53 @@ func GetRequestAutoGroups(c *gin.Context, userGroup string) []string {
 		return []string{}
 	}
 	return FilterUserTokenAutoGroups(userGroup, groups)
+}
+
+const suppliersDisabledMessage = "Your settings disable all candidate suppliers for this model. Re-enable a supplier in the Model Marketplace."
+
+var errSuppliersDisabled = errors.New(suppliersDisabledMessage)
+
+type supplierGroupOrder struct {
+	model    string
+	allowed  []string
+	disabled []string
+}
+
+// supplierDisabled also checks the routing alias so suffixes cannot bypass a
+// preference saved for the model advertised in the marketplace.
+func supplierDisabled(c *gin.Context, modelName, group string) bool {
+	settings, _ := common.GetContextKeyType[dto.UserSetting](c, constant.ContextKeyUserSetting)
+	if len(settings.DisabledSuppliers) == 0 {
+		return false
+	}
+	if slices.Contains(settings.DisabledSuppliers[modelName], group) {
+		return true
+	}
+	normalized := ratio_setting.RoutingMatchModelName(modelName)
+	return normalized != modelName && slices.Contains(settings.DisabledSuppliers[normalized], group)
+}
+
+func requestSupplierGroupOrder(c *gin.Context, modelName string, rank func(strategy, model, userGroup string, groups []string) []string) supplierGroupOrder {
+	const key = "request_supplier_group_order"
+	if value, found := c.Get(key); found {
+		if order, ok := value.(supplierGroupOrder); ok && order.model == modelName {
+			return order
+		}
+	}
+	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+	groups := GetRequestAutoGroups(c, userGroup)
+	order := supplierGroupOrder{model: modelName, allowed: groups[:0]}
+	for _, group := range groups {
+		if supplierDisabled(c, modelName, group) {
+			order.disabled = append(order.disabled, group)
+		} else {
+			order.allowed = append(order.allowed, group)
+		}
+	}
+	strategy := common.GetContextKeyString(c, constant.ContextKeyTokenRouteStrategy)
+	order.allowed = rank(strategy, modelName, userGroup, order.allowed)
+	c.Set(key, order)
+	return order
 }
 
 // GetGroupsEnabledModels 按 groups 顺序获取各分组启用的模型并去重
