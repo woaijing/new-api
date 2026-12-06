@@ -17,8 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { api } from '@/lib/api'
+import { requireServerSuccess } from '@/lib/server-error-message'
 
-import type { PricingData } from './types'
+import type {
+  PricingData,
+  SupplierPreference,
+  SupplierStatsResponse,
+} from './types'
 
 // ----------------------------------------------------------------------------
 // Pricing APIs
@@ -28,4 +33,20 @@ import type { PricingData } from './types'
 export async function getPricing(): Promise<PricingData> {
   const res = await api.get('/api/pricing')
   return res.data
+}
+
+export async function getSupplierStats(model: string, signal: AbortSignal) {
+  const response = await api.get<SupplierStatsResponse>(
+    '/api/pricing/supplier-stats',
+    { params: { model }, signal }
+  )
+  return requireServerSuccess(response.data)
+}
+
+export async function updateSupplierPreference(preference: SupplierPreference) {
+  const response = await api.put<{ success: boolean; message?: string }>(
+    '/api/user/supplier-preference',
+    preference
+  )
+  return requireServerSuccess(response.data)
 }

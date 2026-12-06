@@ -23,6 +23,7 @@ import { useStatus } from '@/hooks/use-status'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
 import { getPricing } from '../api'
+import { getModelSuppliers } from '../lib/suppliers'
 
 export function usePricingData(enabled = true) {
   const { status } = useStatus()
@@ -53,13 +54,20 @@ export function usePricingData(enabled = true) {
       const vendor = model.vendor_id
         ? vendorMap.get(model.vendor_id)
         : undefined
+      const suppliers = getModelSuppliers(model, data)
       return {
         ...model,
         key: model.model_name,
         vendor_name: vendor?.name,
         vendor_icon: vendor?.icon,
         vendor_description: vendor?.description,
-        group_ratio: data.group_ratio,
+        group_ratio: {
+          ...data.group_ratio,
+          ...Object.fromEntries(
+            suppliers.map(({ group, ratio }) => [group, ratio])
+          ),
+        },
+        suppliers: data.suppliers ? suppliers : undefined,
       }
     })
   }, [data])
