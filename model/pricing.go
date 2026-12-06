@@ -104,6 +104,14 @@ func InvalidatePricingCache() {
 	lastGetPricingTime = time.Time{}
 }
 
+// GetCachedModelEnableGroups returns the last published groups for a model
+// without triggering a database refresh. Callers must treat the slice as read-only.
+func GetCachedModelEnableGroups(modelName string) []string {
+	modelEnableGroupsLock.RLock()
+	defer modelEnableGroupsLock.RUnlock()
+	return modelEnableGroups[modelName]
+}
+
 // GetVendors 返回当前定价接口使用到的供应商信息
 func GetVendors() []PricingVendor {
 	if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
