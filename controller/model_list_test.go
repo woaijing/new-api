@@ -866,14 +866,25 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 		})
 	}, statsPath+modelName, "t10-tier")
 	require.Equal(t, http.StatusOK, statsResponse.Code)
-	var body struct {
-		Data map[string]pricingSupplierStats `json:"data"`
-		Age  *int64                          `json:"snapshot_age_sec"`
-	}
+	var body map[string]any
 	require.NoError(t, common.Unmarshal(statsResponse.Body.Bytes(), &body))
-	assert.Equal(t, map[string]pricingSupplierStats{"t10-model": pricingSupplierStats(value)}, body.Data)
-	assert.NotNil(t, body.Age)
-	assert.Contains(t, statsResponse.Body.String(), `"avg_ttft_ms":20`)
+	// Check the complete public response so extra channel fields cannot slip through decoding.
+	age, ok := body["snapshot_age_sec"].(float64)
+	require.True(t, ok, "snapshot_age_sec must be a JSON number")
+	assert.Equal(t, map[string]any{
+		"success":          true,
+		"snapshot_age_sec": age,
+		"data": map[string]any{
+			"t10-model": map[string]any{
+				"request_count":  float64(4),
+				"success_rate":   0.75,
+				"avg_ttft_ms":    float64(20),
+				"avg_latency_ms": float64(400),
+				"avg_tps":        12.5,
+				"window_sec":     float64(3600),
+			},
+		},
+	}, body)
 
 	for _, tc := range []struct {
 		name string
