@@ -18,6 +18,7 @@ rate_limit.total_reached: "您已達到總請求數限制：{{.Minutes}}分鐘�
 distributor.invalid_request: "無效的請求，{{.Error}}"
 distributor.invalid_channel_id: "無效的管道 Id"
 distributor.channel_disabled: "該管道已被禁用"
+distributor.suppliers_disabled: "你已在設定中關閉此模型的所有候選供應商。請前往模型廣場重新啟用供應商。"
 distributor.token_no_model_access: "該令牌無權存取任何模型"
 distributor.token_model_forbidden: "該令牌無權存取模型 {{.Model}}"
 distributor.model_name_required: "未指定模型名稱，模型名稱不能為空"

@@ -652,6 +652,13 @@ func responsesWSErrorEndsRequest(event responsesWSErrorEvent, streamID, response
 func (s *responsesWSSession) restoreConnectionContext(c *gin.Context, model string) *types.NewAPIError {
 	// The channel type is not rechecked: a locked channel keeps its type, and
 	// the FilterResponsesWebSocket rules were applied when it was selected.
+	group := s.lockedGroup
+	if group == "" {
+		group = common.GetContextKeyString(c, appconstant.ContextKeyUsingGroup)
+	}
+	if selectErr := service.CheckSupplierAccess(c, model, group, s.lockedChannelID); selectErr != nil {
+		return responsesWSChannelSelectError(c, selectErr)
+	}
 	channel, err := appmodel.CacheGetChannel(s.lockedChannelID)
 	if err != nil || channel == nil || channel.Status != common.ChannelStatusEnabled || !channel.GetSetting().ResponsesWebSocketEnabled {
 		return types.NewErrorWithStatusCode(errors.New("Responses WebSocket is disabled for this channel"), types.ErrorCode(appdto.FilterResponsesWebSocket), http.StatusForbidden, types.ErrOptionWithSkipRetry())
@@ -1094,18 +1101,22 @@ func selectResponsesWSChannel(c *gin.Context, modelName string, retryParam *serv
 	}
 	channel, _, selectErr := service.SelectChannelForRequest(c, modelName, retryParam)
 	if selectErr != nil {
-		message := selectErr.Message
-		if selectErr.MessageID != "" {
-			message = i18n.T(c, selectErr.MessageID, selectErr.Params)
-		}
-		code := selectErr.Code
-		if code == "" {
-			code = types.ErrorCodeGetChannelFailed
-		}
-		return nil, types.NewErrorWithStatusCode(errors.New(message), code, selectErr.StatusCode, types.ErrOptionWithSkipRetry())
+		return nil, responsesWSChannelSelectError(c, selectErr)
 	}
 	if err := middleware.SetupContextForSelectedChannel(c, channel, modelName); err != nil {
 		return nil, err
 	}
 	return channel, nil
+}
+
+func responsesWSChannelSelectError(c *gin.Context, selectErr *service.ChannelSelectError) *types.NewAPIError {
+	message := selectErr.Message
+	if selectErr.MessageID != "" {
+		message = i18n.T(c, selectErr.MessageID, selectErr.Params)
+	}
+	code := selectErr.Code
+	if code == "" {
+		code = types.ErrorCodeGetChannelFailed
+	}
+	return types.NewErrorWithStatusCode(errors.New(message), code, selectErr.StatusCode, types.ErrOptionWithSkipRetry())
 }

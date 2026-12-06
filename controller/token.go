@@ -82,11 +82,11 @@ func buildMaskedTokenResponses(tokens []*model.Token) []*tokenResponse {
 }
 
 func getTokenRequestUserGroup(c *gin.Context) (string, error) {
-	if userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup); userGroup != "" {
+	if userGroup, ok := common.GetContextKeyType[string](c, constant.ContextKeyUserGroup); ok {
 		return userGroup, nil
 	}
-	if userGroup := c.GetString("group"); userGroup != "" {
-		return userGroup, nil
+	if _, ok := c.Get("group"); ok {
+		return c.GetString("group"), nil
 	}
 	return model.GetUserGroup(c.GetInt("id"), false)
 }

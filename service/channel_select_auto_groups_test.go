@@ -263,6 +263,7 @@ func TestSupplierRoutingPreferencesAndAffinity(t *testing.T) {
 		SessionMode:     "strict",
 	}
 	setting.Enabled = true
+	setting.KeepOnChannelDisabled = true
 	setting.Rules = []operation_setting.ChannelAffinityRule{rule}
 
 	queries := 0
@@ -293,12 +294,21 @@ func TestSupplierRoutingPreferencesAndAffinity(t *testing.T) {
 				require.NotNil(t, err)
 				assert.Equal(t, http.StatusForbidden, err.StatusCode)
 				require.NoError(t, i18n.Init())
-				assert.Contains(t, i18n.T(ctx, err.MessageID), "Model Marketplace")
+				assert.Contains(t, i18n.Translate(i18n.LangEn, err.MessageID), "Model Marketplace")
+				assert.Contains(t, i18n.Translate(i18n.LangZhCN, err.MessageID), "模型广场")
+				assert.Contains(t, i18n.Translate(i18n.LangZhTW, err.MessageID), "模型廣場")
 				return
 			}
 			require.Nil(t, err)
 			require.NotNil(t, channel)
 			assert.Equal(t, tc.want, channel.Id)
+			assert.Equal(t, tc.want == 2111, ShouldSkipRetryAfterChannelAffinityFailure(ctx))
+			if len(tc.disabled) != 0 {
+				savedID, found, err := cache.Get(key)
+				require.NoError(t, err)
+				require.True(t, found)
+				assert.Equal(t, 2111, savedID)
+			}
 		})
 	}
 	assert.Zero(t, queries)
