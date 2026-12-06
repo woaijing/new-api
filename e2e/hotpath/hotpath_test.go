@@ -48,6 +48,8 @@ import (
 )
 
 const (
+	audioModel  = "t24b-hotpath-audio"
+	pcmResponse = "\x00\x00"
 	chatModel   = "t14-hotpath-chat"
 	retryModel  = "t14-hotpath-retry"
 	highBalance = 20_000_000
@@ -234,7 +236,12 @@ type scenario struct {
 func (s scenario) send(t *testing.T, engine *gin.Engine, key string) *httptest.ResponseRecorder {
 	t.Helper()
 	body := fmt.Sprintf(`{"model":%q,"stream":%t,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hello"}]}`, s.model, s.stream)
-	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	path := "/v1/chat/completions"
+	if s.model == audioModel {
+		path = "/v1/audio/speech"
+		body = fmt.Sprintf(`{"model":%q,"input":"hello","voice":"alloy","response_format":"pcm"}`, s.model)
+	}
+	r := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 	r.Header.Set("Authorization", "Bearer "+key)
 	r.Header.Set("Content-Type", "application/json")
 	if s.language != "" {
@@ -250,6 +257,11 @@ func (s scenario) verifyResponse(t *testing.T, w *httptest.ResponseRecorder) {
 	require.Equal(t, s.status, w.Code, "%s", w.Body.String())
 	if s.status != http.StatusOK {
 		assert.Contains(t, w.Body.String(), `"error"`)
+		return
+	}
+	if s.model == audioModel {
+		assert.Equal(t, "audio/pcm", w.Header().Get("Content-Type"))
+		assert.Equal(t, pcmResponse, w.Body.String())
 		return
 	}
 	assert.Contains(t, w.Body.String(), "t14 reply")
@@ -321,6 +333,7 @@ func TestRelayHotPath(t *testing.T) {
 
 	recorder := &sqlRecorder{}
 	gate := configureDatabase(t, dsn, recorder)
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"t24b-hotpath-audio":0.002}`))
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"t14-hotpath-chat":1,"t14-hotpath-retry":1}`))
 	require.NoError(t, ratio_setting.UpdateCompletionRatioByJSONString(`{"t14-hotpath-chat":1,"t14-hotpath-retry":1}`))
 	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"t14-fixed":1,"t14-cheap":2,"t14-fast":3,"t14-disabled":1,"t20-timeouts":1}`))
@@ -338,7 +351,16 @@ func TestRelayHotPath(t *testing.T) {
 			Model  string
 			Stream bool
 		}
-		if err := common.DecodeJson(r.Body, &request); err != nil || r.URL.Path != "/v1/chat/completions" {
+		if err := common.DecodeJson(r.Body, &request); err != nil {
+			http.Error(w, "unexpected upstream request", http.StatusBadRequest)
+			return
+		}
+		if r.URL.Path == "/v1/audio/speech" && request.Model == audioModel {
+			w.Header().Set("Content-Type", "audio/pcm")
+			_, _ = io.WriteString(w, pcmResponse)
+			return
+		}
+		if r.URL.Path != "/v1/chat/completions" {
 			http.Error(w, "unexpected upstream request", http.StatusBadRequest)
 			return
 		}
@@ -371,6 +393,7 @@ func TestRelayHotPath(t *testing.T) {
 		return channel
 	}
 	fixed := addChannel("t14-fixed", chatModel, "t14-fixed")
+	audio := addChannel("t14-cheap", audioModel, "t24b-audio")
 	cheap := addChannel("t14-cheap", chatModel+","+retryModel, "t14-cheap")
 	fast := addChannel("t14-fast", chatModel+","+retryModel, "t14-fast")
 	disabled := addChannel("t14-disabled", chatModel, "t14-disabled")
@@ -565,7 +588,12 @@ func TestRelayHotPath(t *testing.T) {
 		assert.Less(t, large, 4*small, "background SQL must grow by less than 4x when requests grow 10x")
 		t.Logf("background SQL scale: %d / %d = %.3fx", large, small, float64(large)/float64(small))
 	}
-	t.Run("database-outage", func(t *testing.T) { testDatabaseOutage(t, engine, fixed, recorder, gate, spoolDir, &upstreamCalls) })
+	t.Run("database-outage", func(t *testing.T) {
+		testDatabaseOutage(t, engine, fixed, recorder, gate, spoolDir, &upstreamCalls, chatModel, 200, 30)
+	})
+	t.Run("fixed-audio-database-outage", func(t *testing.T) {
+		testDatabaseOutage(t, engine, audio, recorder, gate, spoolDir, &upstreamCalls, audioModel, 1, 2000)
+	})
 	t.Run("redis-outage", func(t *testing.T) {
 		testRedisOutage(t, engine, fixed, fast, failing, recorder, redisOutage, &upstreamCalls)
 	})
@@ -791,10 +819,10 @@ func upstreamCallCount(calls *sync.Map, channel *model.Channel) int64 {
 	return 0
 }
 
-func testDatabaseOutage(t *testing.T, engine *gin.Engine, fixed *model.Channel, recorder *sqlRecorder, gate *postgresGate, spoolDir string, calls *sync.Map) {
-	const requests = 200
-	trusted := scenario{name: "outage-trusted", group: fixed.Group, model: chatModel, balance: highBalance, status: http.StatusOK}
-	untrusted := scenario{name: "outage-preconsume", group: fixed.Group, model: chatModel, balance: lowBalance, status: http.StatusOK}
+func testDatabaseOutage(t *testing.T, engine *gin.Engine, fixed *model.Channel, recorder *sqlRecorder, gate *postgresGate, spoolDir string, calls *sync.Map, modelName string, requests, charge int) {
+	trusted := scenario{name: "outage-trusted", group: fixed.Group, model: modelName, balance: highBalance, status: http.StatusOK}
+	untrusted := scenario{name: "outage-preconsume", group: fixed.Group, model: modelName, balance: lowBalance, status: http.StatusOK}
+	require.False(t, common.BatchUpdateEnabled, "the outage must exercise synchronous balance updates")
 	trustedUser, trustedToken := createIdentity(t, trusted)
 	untrustedUser, untrustedToken := createIdentity(t, untrusted)
 
@@ -935,13 +963,14 @@ func testDatabaseOutage(t *testing.T, engine *gin.Engine, fixed *model.Channel, 
 		assert.Equal(t, model.LogTypeConsume, entry.Type)
 		assert.Equal(t, fixed.Id, entry.ChannelId)
 		assert.Equal(t, fixed.Group, entry.Group)
-		assert.Equal(t, 30, entry.Quota)
+		assert.Equal(t, modelName, entry.ModelName)
+		assert.Equal(t, charge, entry.Quota)
 	}
 	assert.Equal(t, 1, countUserLogs(t, untrustedUser.Id), "only the successful warmup may log a charge")
 	trustedWalletAfter, trustedQuotaAfter := readBalances(t, trustedUser, trustedToken)
 	untrustedWalletAfter, untrustedQuotaAfter := readBalances(t, untrustedUser, untrustedToken)
-	assert.Equal(t, trustedWallet-requests*30, trustedWalletAfter)
-	assert.Equal(t, trustedQuota-requests*30, trustedQuotaAfter)
+	assert.Equal(t, trustedWallet-requests*charge, trustedWalletAfter)
+	assert.Equal(t, trustedQuota-requests*charge, trustedQuotaAfter)
 	assert.Equal(t, untrustedWallet, untrustedWalletAfter)
 	assert.Equal(t, untrustedQuota, untrustedQuotaAfter)
 
@@ -950,14 +979,14 @@ func testDatabaseOutage(t *testing.T, engine *gin.Engine, fixed *model.Channel, 
 	require.NoError(t, model.DB.First(&userAfter, trustedUser.Id).Error)
 	require.NoError(t, model.DB.First(&channelAfter, fixed.Id).Error)
 	assert.Equal(t, requests+1, userAfter.RequestCount)
-	assert.Equal(t, (requests+1)*30, userAfter.UsedQuota)
-	assert.EqualValues(t, requests*30, channelAfter.UsedQuota-channelAfterWarmup.UsedQuota)
+	assert.Equal(t, (requests+1)*charge, userAfter.UsedQuota)
+	assert.EqualValues(t, requests*charge, channelAfter.UsedQuota-channelAfterWarmup.UsedQuota)
 
 	var dashboardAfterRecovery int
 	require.NoError(t, model.DB.Model(&model.QuotaData{}).Where("user_id = ?", trustedUser.Id).
 		Select("COALESCE(SUM(count), 0)").Scan(&dashboardAfterRecovery).Error)
 	assert.Equal(t, dashboardAfterWarmup, dashboardAfterRecovery, "dashboard flush currently drops aggregates when PostgreSQL is unavailable")
-	t.Logf("replayed consume logs=%d, user/channel usage delta=%d, wallet/token SQL balance delta=%d, dashboard count delta=0", requests, requests*30, -requests*30)
+	t.Logf("replayed consume logs=%d, user/channel usage delta=%d, wallet/token SQL balance delta=%d, dashboard count delta=0", requests, requests*charge, -requests*charge)
 }
 
 func countUserLogs(t *testing.T, userID int) int {

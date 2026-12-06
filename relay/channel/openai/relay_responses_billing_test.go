@@ -767,6 +767,10 @@ func TestOpenAIStreamAttemptTimeout(t *testing.T) {
 	const reserve = 500
 
 	t.Run("fixed_audio_settlement", func(t *testing.T) {
+		quotaSetting := operation_setting.GetQuotaSetting()
+		oldTrust := quotaSetting.TrustQuotaUSD
+		quotaSetting.TrustQuotaUSD = 0.02
+		t.Cleanup(func() { quotaSetting.TrustQuotaUSD = oldTrust })
 		oldPrices, oldGroups := ratio_setting.ModelPrice2JSONString(), ratio_setting.GroupRatio2JSONString()
 		t.Cleanup(func() {
 			assert.NoError(t, ratio_setting.UpdateModelPriceByJSONString(oldPrices))
@@ -808,7 +812,7 @@ func TestOpenAIStreamAttemptTimeout(t *testing.T) {
 				info.UserId, info.TokenId, info.TokenKey, info.ChannelId = user.Id, token.Id, token.Key, channel.Id
 				info.UsingGroup, info.UserGroup = "t24-paid", "t24-paid"
 				info.UserSetting.BillingPreference = "wallet_only"
-				info.ForcePreConsume = true
+				c.Set("token_quota", balance)
 				info.StartTime = time.Now()
 
 				price, err := helper.ModelPriceHelper(c, info, 0, &types.TokenCountMeta{})
@@ -817,11 +821,11 @@ func TestOpenAIStreamAttemptTimeout(t *testing.T) {
 				assert.Zero(t, price.ModelRatio)
 				require.Equal(t, wantQuota, price.QuotaToPreConsume)
 				require.Nil(t, service.PreConsumeBilling(c, price.QuotaToPreConsume, info))
-				require.Equal(t, wantQuota, info.Billing.GetPreConsumedQuota())
+				require.Zero(t, info.Billing.GetPreConsumedQuota())
 				require.NoError(t, tx.First(&user, user.Id).Error)
 				require.NoError(t, tx.First(&token, token.Id).Error)
-				assert.Equal(t, balance-wantQuota, user.Quota)
-				assert.Equal(t, balance-wantQuota, token.RemainQuota)
+				assert.Equal(t, balance, user.Quota)
+				assert.Equal(t, balance, token.RemainQuota)
 
 				if tc.mode == relayconstant.RelayModeRealtime {
 					info.RelayFormat = types.RelayFormatOpenAIRealtime
