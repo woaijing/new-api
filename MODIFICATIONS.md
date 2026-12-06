@@ -19,3 +19,9 @@
 | 2026-12-06 | T13 | 管理端供应商资料与供应商模型倍率设置界面 | `web/src/features/system-settings/models/`、`web/src/i18n/` |
 | 2026-12-06 | T17 | 跨供应商重试换到更贵的供应商时，发送前按新价补足预扣 | `controller/relay.go`、`relay/helper/price.go`、`service/tiered_settle.go` |
 | 2026-12-06 | T18 | 计费模型名归一函数共用于转发计价、路由排序和定价接口；等级专属倍率保存时拒绝非法值 | `service/group.go`、`service/route_strategy.go`、`relay/helper/price.go`、`controller/pricing.go`、`model/option.go` |
+| 2026-12-06 | T11 | 模型广场供应商面板：各供应商报价、指标与账户级供应商开关 | `web/src/features/pricing/`、`web/src/features/profile/types.ts`、`web/src/i18n/` |
+| 2026-12-06 | T12 | 密钥表单与列表显示路由策略 | `web/src/features/keys/`、`web/src/i18n/` |
+| 2026-12-06 | T14 | 请求热路径 SQL 守护测试（登记余额同步写等例外） | `e2e/hotpath/` |
+| 2026-12-06 | T15 | Redis 熔断与等待预算、转发鉴权快照、降级时数据库条件预扣与准入、余额纪元、可重试 503 | `common/redis*.go`、`common/rate-limit.go`、`middleware/`、`model/relay_auth_snapshot.go`、`model/quota_reserve.go`、`model/user*.go`、`model/token*.go`、`service/billing_session.go`、`service/funding_source.go`、`service/quota.go`、`service/channel_affinity.go`、`controller/relay.go`、`i18n/` |
+| 2026-12-06 | T16 | 集群部署样例（compose、nginx）与服务器验证清单 | `deploy/` |
+| 2026-12-06 | T19 | 数据库写回失败的余额扣减进入持久待写队列并恢复后补写；待写期间拒绝旧余额回填；订阅补扣加法饱和 | `model/quota_reserve.go`、`model/utils.go`、`model/user*.go`、`model/token*.go`、`model/subscription.go` |
