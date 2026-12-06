@@ -189,6 +189,21 @@ beforeEach(() => {
         },
       }
     }
+    if (url === '/api/option/') {
+      return {
+        data: {
+          success: true,
+          data: [
+            {
+              key: 'supplier_setting.profiles',
+              value:
+                '{"premium":{"display_name":"Premium supplier","hidden":true}}',
+            },
+            { key: 'ModelRatio', value: '{"custom-model":0}' },
+          ],
+        },
+      }
+    }
     if (url === '/api/group/') {
       return { data: { success: true, data: ['default', 'premium'] } }
     }
@@ -426,6 +441,108 @@ test('model mapping help supports keyboard activation and wraps long model names
     ).not.toBeInTheDocument()
   )
   expect(trigger).toHaveAttribute('aria-expanded', 'false')
+})
+
+test('the supplier field precedes provider selection and channel name', async () => {
+  const user = userEvent.setup()
+  render(<ConfigurationHarness />)
+  const supplier = await screen.findByRole('combobox', {
+    name: 'Select suppliers',
+  })
+  const providerSearch = screen.getByRole('combobox', {
+    name: 'Search providers, plugins, or type numbers',
+  })
+  expect(
+    supplier.compareDocumentPosition(providerSearch) &
+      Node.DOCUMENT_POSITION_FOLLOWING
+  ).toBeTruthy()
+  await user.click(await screen.findByRole('option', { name: /Video A/ }))
+  const changeProvider = screen.getByRole('button', { name: 'Change provider' })
+  const channelName = screen.getByRole('textbox', { name: /^Name\s*\*$/ })
+  expect(
+    supplier.compareDocumentPosition(changeProvider) &
+      Node.DOCUMENT_POSITION_FOLLOWING
+  ).toBeTruthy()
+  expect(
+    changeProvider.compareDocumentPosition(channelName) &
+      Node.DOCUMENT_POSITION_FOLLOWING
+  ).toBeTruthy()
+})
+
+test('an empty supplier selection blocks submission', async () => {
+  const put = vi.spyOn(api, 'put')
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(
+    await screen.findByRole('combobox', { name: 'Select suppliers' })
+  )
+  await user.click(screen.getByRole('option', { name: 'default' }))
+  await user.keyboard('{Escape}')
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  expect(await screen.findByText('Select at least one supplier')).toBeVisible()
+  expect(put).not.toHaveBeenCalled()
+})
+
+test('a hidden supplier can be selected and a multi-supplier channel still saves', async () => {
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(
+    await screen.findByRole('combobox', { name: 'Select suppliers' })
+  )
+  const premium = await screen.findByRole('option', {
+    name: 'Premium supplier',
+  })
+  expect(premium).toHaveAccessibleDescription('Hidden')
+  await user.click(premium)
+  expect(
+    screen.getByText(/contributes its speed and success rate/)
+  ).toBeVisible()
+  await user.keyboard('{Escape}')
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() =>
+    expect(put).toHaveBeenCalledWith(
+      '/api/channel/',
+      expect.objectContaining({
+        id: 42,
+        group: 'default,premium',
+        models: 'custom-model',
+      }),
+      expect.anything()
+    )
+  )
+})
+
+test('existing multi-supplier channels show the same warning', async () => {
+  editingChannel.group = 'default,premium'
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  expect(
+    await screen.findByText(/contributes its speed and success rate/)
+  ).toBeVisible()
+})
+
+test('a long list of unpriced models can be expanded without losing the pricing settings link', async () => {
+  editingChannel.models =
+    'custom-model,missing-one,missing-two,missing-three,missing-four,missing-five,missing-six'
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  const toggle = await screen.findByRole('button', {
+    name: 'Show or hide models without a base price',
+  })
+  const alert = toggle.closest<HTMLElement>('[role="alert"]')
+  if (!alert) throw new Error('Missing base-price alert')
+  expect(toggle).toHaveAttribute('aria-expanded', 'false')
+  expect(
+    within(alert).getByRole('link', { name: 'Model Pricing' })
+  ).toHaveAttribute('href', '/system-settings/billing/model-pricing')
+  await user.click(toggle)
+  expect(toggle).toHaveAttribute('aria-expanded', 'true')
+  expect(within(alert).getByText(/^missing-one, .*missing-six$/)).toBeVisible()
+  expect(alert).not.toHaveTextContent('custom-model')
 })
 
 test('selecting a plugin opens a prefilled channel and creates its explicit binding', async () => {
@@ -1568,7 +1685,7 @@ test('opening and reselecting an existing plugin preserves its saved configurati
   await user.click(screen.getByRole('option', { name: /^Video B Plugin/ }))
   expect(screen.getByDisplayValue('Existing channel')).toBeVisible()
   expect(screen.getByDisplayValue('https://saved.example')).toBeVisible()
-  expect(screen.getByText('video-b-1')).toBeVisible()
+  expect(screen.getByRole('button', { name: 'video-b-1' })).toBeVisible()
   await user.click(screen.getByRole('tab', { name: /Routing & Mapping/ }))
   expect(screen.getByLabelText('Priority')).toHaveValue(7)
 })

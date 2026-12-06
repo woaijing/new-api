@@ -204,6 +204,7 @@ function addRequiredIssue(
 
 export const channelFormSchema = z
   .object({
+    group: z.array(z.string()).min(1, 'Select at least one supplier'),
     name: z.string().min(1, ERROR_MESSAGES.REQUIRED_NAME),
     type: z.number().min(0, ERROR_MESSAGES.REQUIRED_TYPE),
     base_url: z.string().optional(),
@@ -213,7 +214,6 @@ export const channelFormSchema = z
     key: z.string(),
     openai_organization: z.string().optional(),
     models: z.string().min(1, ERROR_MESSAGES.REQUIRED_MODELS),
-    group: z.array(z.string()).min(1, ERROR_MESSAGES.REQUIRED_GROUP),
     model_mapping: z
       .string()
       .optional()
