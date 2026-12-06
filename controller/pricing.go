@@ -75,34 +75,30 @@ func GetPricing(c *gin.Context) {
 		}
 	}
 
-	// The config's JSON representation contains only explicit model overrides.
-	// Decode a private copy so filtering cannot mutate the billing snapshot.
-	var groupModelRatio map[string]map[string]float64
-	configured, err := ratio_setting.GetGroupRatioSetting().GroupModelRatio.MarshalJSON()
-	if err == nil {
-		err = common.Unmarshal(configured, &groupModelRatio)
-	}
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
 	groupRatio := ratio_setting.GetGroupRatioCopy()
 	for group := range groupRatio {
 		if _, ok := usableGroup[group]; !ok {
 			delete(groupRatio, group)
 			continue
 		}
-		if userGroup != "" {
-			if ratio, ok := ratio_setting.GetGroupGroupRatio(userGroup, group); ok {
-				groupRatio[group] = ratio
-				delete(groupModelRatio, group)
-			}
-		}
+		groupRatio[group] = service.GetUserGroupRatio(userGroup, group)
 	}
-	for group := range groupModelRatio {
-		_, hasGroupRatio := groupRatio[group]
-		if _, visible := suppliers[group]; !visible || !hasGroupRatio || len(groupModelRatio[group]) == 0 {
-			delete(groupModelRatio, group)
+
+	groupModelRatio := make(map[string]map[string]float64)
+	for _, item := range pricing {
+		billingModelName := service.ResolveBillingModelName(item.ModelName)
+		for _, group := range item.EnableGroup {
+			if _, visible := suppliers[group]; !visible {
+				continue
+			}
+			resolved := service.ResolveGroupRatio(userGroup, group, billingModelName)
+			if resolved.Source != "group_model" {
+				continue
+			}
+			if groupModelRatio[group] == nil {
+				groupModelRatio[group] = make(map[string]float64)
+			}
+			groupModelRatio[group][item.ModelName] = resolved.GroupRatio
 		}
 	}
 

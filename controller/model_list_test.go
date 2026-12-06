@@ -16,6 +16,8 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/supplierstats"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
@@ -901,4 +903,82 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 		}
 	}
 	assert.Zero(t, sqlCalls)
+
+	t.Run("billing model variants", func(t *testing.T) {
+		const base = "t18-billing-model"
+		const low = base + "@effort:low"
+		const high = base + "@effort:high"
+		const preferred = "t10-model"
+		const fallback = "t10-base"
+		originalPrices := ratio_setting.ModelPrice2JSONString()
+		t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(originalPrices)) })
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"t18-billing-model":0.02}`))
+		require.NoError(t, ratios.GroupModelRatio.UnmarshalJSON([]byte(`{
+			"t10-model":{"t18-billing-model":0.25,"t18-billing-model@effort:high":8},
+			"t10-base":{"t18-billing-model@effort:high":0.1}
+		}`)))
+		for i, group := range []string{fallback, preferred} {
+			id := 100018 + i
+			require.NoError(t, tx.Create(&model.Channel{
+				Id: id, Name: group, Group: group, Key: "test", Type: constant.ChannelTypeOpenAI,
+				Status: common.ChannelStatusEnabled, Models: strings.Join([]string{base, low, high}, ","),
+			}).Error)
+			for _, name := range []string{base, low, high} {
+				require.NoError(t, tx.Create(&model.Ability{Group: group, Model: name, ChannelId: id, Enabled: true}).Error)
+			}
+		}
+		originalCache := common.MemoryCacheEnabled
+		common.MemoryCacheEnabled = true
+		model.InitChannelCache()
+		t.Cleanup(func() {
+			common.MemoryCacheEnabled = originalCache
+			if originalCache && previousDB != nil {
+				model.DB = previousDB
+				model.InitChannelCache()
+				model.DB = tx
+			}
+		})
+		model.InvalidatePricingCache()
+		quotes := readPricing("t10-tier")
+		groupModels := quotes["group_model_ratio"].(map[string]any)
+		assert.NotContains(t, groupModels, fallback)
+		sqlCalls = 0
+		for _, tc := range []struct{ name, model string }{
+			{"reasoning suffix", low},
+			{"ordinary model", base},
+			{"conflicting variant override", high},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				for _, strategy := range []string{"price", "balanced"} {
+					ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+					ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+					common.SetContextKey(ctx, constant.ContextKeyUserGroup, "t10-tier")
+					common.SetContextKey(ctx, constant.ContextKeyTokenAutoGroups, []string{fallback, preferred})
+					common.SetContextKey(ctx, constant.ContextKeyTokenRouteStrategy, strategy)
+					_, group, err := service.CacheGetRandomSatisfiedChannel(&service.RetryParam{
+						Ctx: ctx, TokenGroup: "auto", ModelName: tc.model,
+					})
+					require.NoError(t, err)
+					assert.Equal(t, preferred, group, strategy)
+				}
+				for group, want := range map[string]float64{preferred: 0.25, fallback: 2} {
+					quote := quotes["group_ratio"].(map[string]any)[group]
+					if byModel, ok := groupModels[group].(map[string]any); ok {
+						if override, exists := byModel[tc.model]; exists {
+							quote = override
+						}
+					}
+					ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+					ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+					info := &relaycommon.RelayInfo{OriginModelName: tc.model, UserGroup: "t10-tier", UsingGroup: group}
+					price, err := helper.ModelPriceHelper(ctx, info, 1000, &relaytypes.TokenCountMeta{})
+					require.NoError(t, err)
+					assert.Equal(t, base, info.GetBillingModelName())
+					assert.Equal(t, want, quote, group)
+					assert.Equal(t, quote, price.GroupRatioInfo.GroupRatio, group)
+				}
+			})
+		}
+		assert.Zero(t, sqlCalls)
+	})
 }

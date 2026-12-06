@@ -59,12 +59,13 @@ func orderSupplierGroups(strategy, modelName, userGroup string, groups []string,
 		return slices.Clone(groups)
 	}
 
+	billingModelName := ResolveBillingModelName(modelName)
 	scores := make([]routeScore, len(groups))
 	minPrice, minSpeed, maxSpeed := math.Inf(1), math.Inf(1), 0.0
 	for i, group := range groups {
 		entry := &scores[i]
 		entry.group = group
-		entry.price = ratio(userGroup, group, modelName)
+		entry.price = ratio(userGroup, group, billingModelName)
 		// A free supplier keeps a zero price term. Normalize paid suppliers
 		// against the cheapest positive price to avoid division by zero.
 		if entry.price > 0 {
