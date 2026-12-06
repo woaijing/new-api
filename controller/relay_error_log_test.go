@@ -244,6 +244,12 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 	if timeout == "expression" {
 		withTieredBillingConfig(t, map[string]string{modelName: "tiered_expr"}, map[string]string{modelName: "p * 2 + c * 4"})
 	}
+	if timeout == "fixed" {
+		// A tool call adds a settlement charge to the fixed base price. This
+		// makes settling at the reservation observable in the fixed-price case.
+		operation_setting.SetToolPriceForTest("r20_lookup", 1)
+		t.Cleanup(func() { operation_setting.DeleteToolPriceForTest("r20_lookup") })
+	}
 	user := model.User{Username: "r17-retry", AffCode: "r17-retry", Quota: balance, Status: common.UserStatusEnabled}
 	require.NoError(t, db.Create(&user).Error)
 	token := model.Token{UserId: user.Id, Key: "r17-retry-test-token", RemainQuota: balance, Status: common.TokenStatusEnabled}
@@ -283,6 +289,9 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 						w.WriteHeader(http.StatusOK)
 						if partial {
 							_, _ = io.WriteString(w, `data: {"id":"partial","model":"r17-chat","choices":[{"delta":{"content":"partial output"}}]}`+"\n\n")
+							if timeout == "fixed" {
+								_, _ = io.WriteString(w, `data: {"id":"partial","model":"r17-chat","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"r20_lookup","arguments":"{}"}}]}}]}`+"\n\n")
+							}
 							_, _ = io.WriteString(w, `data: {"id":"partial","model":"r17-chat","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30}}`+"\n\n")
 						}
 						w.(http.Flusher).Flush()
@@ -371,7 +380,12 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 	Relay(c, types.RelayFormatOpenAI)
 
 	if partial {
-		charge := map[string]int{"ratio": 140, "fixed": 5000, "expression": 50}[timeout]
+		charge := map[string]int{"ratio": 140, "fixed": 5500, "expression": 50}[timeout]
+		require.GreaterOrEqual(t, firstReservation.Load(), int64(0))
+		require.NotEqualValues(t, charge, firstReservation.Load(), "settlement must differ from the reservation")
+		if timeout == "fixed" {
+			assert.EqualValues(t, initialReserve, firstReservation.Load())
+		}
 		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 		assert.Contains(t, recorder.Body.String(), "partial output")
 		assert.Contains(t, recorder.Body.String(), timeoutMessage)
@@ -460,11 +474,11 @@ func TestChannelTimeoutRetryPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
 		cancelled, written bool
-		want               string
+		action, reason     string
 	}{
-		{"before output", false, false, "upstream_timeout"},
-		{"after output", false, true, "response_started"},
-		{"client disconnected", true, false, "client_cancelled"},
+		{"before output", false, false, "retry", "upstream_timeout"},
+		{"after output", false, true, "stop", "response_started"},
+		{"client disconnected", true, false, "stop", "client_cancelled"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -477,7 +491,9 @@ func TestChannelTimeoutRetryPolicy(t *testing.T) {
 			if tc.written {
 				c.Writer.WriteHeaderNow()
 			}
-			assert.Equal(t, tc.want, service.DecideRelayRetry(c, timeout, 1).Reason)
+			decision := service.DecideRelayRetry(c, timeout, 1)
+			assert.Equal(t, tc.action, decision.Action)
+			assert.Equal(t, tc.reason, decision.Reason)
 		})
 	}
 }

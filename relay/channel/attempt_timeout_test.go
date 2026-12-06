@@ -27,6 +27,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"weak"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -116,8 +117,13 @@ func TestChannelHTTPDeadline(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
 			})}
 			baseline := runtime.NumGoroutine()
+			type requestPayloadKey struct{}
+			var payload weak.Pointer[[64]byte]
 			for range 1000 {
-				req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://upstream.test", nil)
+				value := new([64]byte)
+				payload = weak.Make(value)
+				ctx := context.WithValue(t.Context(), requestPayloadKey{}, value)
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://upstream.test", nil)
 				require.NoError(t, err)
 				resp, err := DoWithChannelTimeouts(nil, client, req, dto.ChannelSettings{ResponseHeaderTimeout: 1, AttemptTimeout: 2}, 1)
 				require.NoError(t, err)
@@ -125,6 +131,11 @@ func TestChannelHTTPDeadline(t *testing.T) {
 			}
 			synctest.Wait()
 			assert.LessOrEqual(t, runtime.NumGoroutine(), baseline+2)
+			// Allow stopped timers to be removed without reaching the deadline.
+			// A queued AfterFunc can retain the request even with no goroutine.
+			time.Sleep(time.Nanosecond)
+			runtime.GC()
+			assert.Nil(t, payload.Value(), "a pending deadline retained the closed request")
 		})
 	})
 }
