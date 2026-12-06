@@ -17,7 +17,7 @@ var defaultGroupRatio = map[string]float64{
 	"svip":    1,
 }
 
-var groupRatioMap = types.NewRWMap[string, float64]()
+var groupRatioMap = groupRatios{types.NewRWMap[string, float64]()}
 
 var defaultGroupGroupRatio = map[string]map[string]float64{
 	"vip": {
@@ -25,7 +25,7 @@ var defaultGroupGroupRatio = map[string]map[string]float64{
 	},
 }
 
-var groupGroupRatioMap = types.NewRWMap[string, map[string]float64]()
+var groupGroupRatioMap = groupGroupRatios{types.NewRWMap[string, map[string]float64]()}
 
 var defaultGroupSpecialUsableGroup = map[string]map[string]string{}
 
@@ -107,10 +107,10 @@ func CheckGroupModelRatio(value string) error {
 }
 
 type GroupRatioSetting struct {
-	GroupModelRatio         GroupModelRatios                         `json:"group_model_ratio"`
-	GroupRatio              *types.RWMap[string, float64]            `json:"group_ratio"`
-	GroupGroupRatio         *types.RWMap[string, map[string]float64] `json:"group_group_ratio"`
-	GroupSpecialUsableGroup *types.RWMap[string, map[string]string]  `json:"group_special_usable_group"`
+	GroupModelRatio         GroupModelRatios                        `json:"group_model_ratio"`
+	GroupRatio              groupRatios                             `json:"group_ratio"`
+	GroupGroupRatio         groupGroupRatios                        `json:"group_group_ratio"`
+	GroupSpecialUsableGroup *types.RWMap[string, map[string]string] `json:"group_special_usable_group"`
 }
 
 var groupRatioSetting GroupRatioSetting
@@ -154,7 +154,7 @@ func GroupRatio2JSONString() string {
 }
 
 func UpdateGroupRatioByJSONString(jsonStr string) error {
-	return types.LoadFromJsonString(groupRatioMap, jsonStr)
+	return groupRatioMap.UnmarshalJSON([]byte(jsonStr))
 }
 
 func GetGroupRatio(name string) float64 {
@@ -183,19 +183,89 @@ func GroupGroupRatio2JSONString() string {
 }
 
 func UpdateGroupGroupRatioByJSONString(jsonStr string) error {
-	return types.LoadFromJsonString(groupGroupRatioMap, jsonStr)
+	return groupGroupRatioMap.UnmarshalJSON([]byte(jsonStr))
 }
 
-func CheckGroupRatio(jsonStr string) error {
-	checkGroupRatio := make(map[string]float64)
-	err := common.UnmarshalJsonStr(jsonStr, &checkGroupRatio)
+type groupRatios struct {
+	*types.RWMap[string, float64]
+}
+
+func (m *groupRatios) UnmarshalJSON(data []byte) error {
+	ratios, err := parseGroupRatios(data, false)
 	if err != nil {
 		return err
 	}
-	for name, ratio := range checkGroupRatio {
-		if ratio < 0 {
-			return errors.New("group ratio must be not less than 0: " + name)
+	clean, err := common.Marshal(ratios)
+	if err != nil {
+		return err
+	}
+	if m.RWMap == nil {
+		m.RWMap = types.NewRWMap[string, float64]()
+	}
+	return m.RWMap.UnmarshalJSON(clean)
+}
+
+type groupGroupRatios struct {
+	*types.RWMap[string, map[string]float64]
+}
+
+func (m *groupGroupRatios) UnmarshalJSON(data []byte) error {
+	var input map[string]map[string]common.RawMessage
+	if err := common.Unmarshal(data, &input); err != nil {
+		return err
+	}
+	ratios := make(map[string]map[string]float64, len(input))
+	for userGroup, groups := range input {
+		ratios[userGroup] = make(map[string]float64, len(groups))
+		for group, raw := range groups {
+			ratio, valid := decodeGroupRatio(raw)
+			if !valid {
+				common.SysError(fmt.Sprintf("Skipping invalid GroupGroupRatio for user group %q and group %q: expected a finite non-negative number", userGroup, group))
+				continue
+			}
+			ratios[userGroup][group] = ratio
 		}
 	}
-	return nil
+	clean, err := common.Marshal(ratios)
+	if err != nil {
+		return err
+	}
+	if m.RWMap == nil {
+		m.RWMap = types.NewRWMap[string, map[string]float64]()
+	}
+	return m.RWMap.UnmarshalJSON(clean)
+}
+
+func decodeGroupRatio(raw common.RawMessage) (float64, bool) {
+	var ratio *float64
+	if err := common.Unmarshal(raw, &ratio); err != nil || ratio == nil {
+		return 0, false
+	}
+	return *ratio, *ratio >= 0 && !math.IsNaN(*ratio) && !math.IsInf(*ratio, 0)
+}
+
+func parseGroupRatios(data []byte, strict bool) (map[string]float64, error) {
+	var input map[string]common.RawMessage
+	if err := common.Unmarshal(data, &input); err != nil {
+		return nil, err
+	}
+	ratios := make(map[string]float64, len(input))
+	for group, raw := range input {
+		ratio, valid := decodeGroupRatio(raw)
+		if !valid {
+			err := fmt.Errorf("GroupRatio for group %q must be a finite non-negative number", group)
+			if strict {
+				return nil, err
+			}
+			common.SysError(fmt.Sprintf("Skipping invalid %s", err))
+			continue
+		}
+		ratios[group] = ratio
+	}
+	return ratios, nil
+}
+
+func CheckGroupRatio(jsonStr string) error {
+	_, err := parseGroupRatios([]byte(jsonStr), true)
+	return err
 }
