@@ -16,6 +16,7 @@ const (
 )
 
 type GroupRatioInfo struct {
+	Source            string
 	GroupRatio        float64
 	GroupSpecialRatio float64
 	HasSpecialRatio   bool
