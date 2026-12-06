@@ -168,7 +168,10 @@ var RequestInterval time.Duration
 
 var SyncFrequency int // unit is second
 
+// BatchUpdateEnabled is the legacy balance batching switch. Runtime configuration
+// only enables usage batching because balances must survive cache reloads.
 var BatchUpdateEnabled = false
+var BatchUsageUpdateEnabled bool
 var BatchUpdateInterval int
 
 var RelayTimeout int // unit is second
