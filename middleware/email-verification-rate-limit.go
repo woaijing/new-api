@@ -15,13 +15,17 @@ const (
 )
 
 func redisEmailVerificationRateLimiter(c *gin.Context) {
-	allowed, _, ttlSeconds, err := redisFixedWindowTake(
-		c.Request.Context(),
+	allowed, ttlSeconds, err := redisRateLimitTake(
+		c,
 		redisIPRateLimitKey(EmailVerificationRateLimitMark, c.ClientIP()),
 		EmailVerificationMaxRequests,
 		EmailVerificationDuration,
 	)
 	if err != nil {
+		if c.Request.Context().Err() == nil {
+			common.MarkRedisRequestDegraded(c.Request.Context())
+			warnRateLimitFallback(c.Request.Context())
+		}
 		memoryEmailVerificationRateLimiter(c)
 		return
 	}
@@ -40,9 +44,9 @@ func redisEmailVerificationRateLimiter(c *gin.Context) {
 }
 
 func memoryEmailVerificationRateLimiter(c *gin.Context) {
-	key := EmailVerificationRateLimitMark + ":" + c.ClientIP()
+	key := redisIPRateLimitKey(EmailVerificationRateLimitMark, c.ClientIP())
 
-	if !inMemoryRateLimiter.Request(key, EmailVerificationMaxRequests, EmailVerificationDuration) {
+	if !inMemoryRateLimiter.Shard(key, common.RateLimitKeyExpirationDuration).Request(key, EmailVerificationMaxRequests, EmailVerificationDuration) {
 		common.ApiErrorStatus(c, http.StatusTooManyRequests, common.NewMessage("Please wait before requesting another verification code."))
 		c.Abort()
 		return
@@ -52,9 +56,6 @@ func memoryEmailVerificationRateLimiter(c *gin.Context) {
 }
 
 func EmailVerificationRateLimit() gin.HandlerFunc {
-	// Keep the fallback ready before requests arrive so a concurrent Redis
-	// outage cannot race the in-memory limiter's first initialization.
-	inMemoryRateLimiter.Init(common.RateLimitKeyExpirationDuration)
 	return func(c *gin.Context) {
 		if common.RedisEnabled {
 			redisEmailVerificationRateLimiter(c)

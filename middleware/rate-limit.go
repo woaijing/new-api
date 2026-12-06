@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"sync/atomic"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
@@ -41,11 +43,19 @@ return {1, count, ttl}
 // only keeps access logs from counting the abort as a server error.
 const statusClientClosedRequest = 499
 
-var inMemoryRateLimiter common.InMemoryRateLimiter
+var inMemoryRateLimiter common.ShardedRateLimiter
+var nextRateLimitFallbackWarning atomic.Int64
+
+func warnRateLimitFallback(ctx context.Context) {
+	now := time.Now()
+	next := nextRateLimitFallbackWarning.Load()
+	if now.UnixNano() >= next && nextRateLimitFallbackWarning.CompareAndSwap(next, now.Add(time.Minute).UnixNano()) {
+		logger.LogWarn(ctx, common.LogText("Redis rate limiting unavailable, using node-local limits"))
+	}
+}
 
 // requestCanceledByClient reports whether a Redis rate limit failure was caused
-// by the client closing its request. A deadline or any other Redis failure is
-// still a server error, so the limiter keeps failing closed for those.
+// by the client closing its request.
 func requestCanceledByClient(c *gin.Context, err error) bool {
 	return errors.Is(err, context.Canceled) && errors.Is(c.Request.Context().Err(), context.Canceled)
 }
@@ -119,33 +129,43 @@ func redisFixedWindowTake(ctx context.Context, key string, maxRequestNum int, du
 	return allowedValue == 1, count, ttlSeconds, nil
 }
 
-func redisRateLimiter(c *gin.Context, maxRequestNum int, duration int64, mark string) {
-	allowed, _, ttlSeconds, err := redisFixedWindowTake(
-		c.Request.Context(),
-		redisIPRateLimitKey(mark, c.ClientIP()),
-		maxRequestNum,
-		duration,
-	)
-	if err != nil {
+// redisRateLimitTake shares the Redis budget with other limiters on the same request.
+func redisRateLimitTake(c *gin.Context, key string, maxRequestNum int, duration int64) (bool, int64, error) {
+	ctx := common.WithRedisBudget(c.Request.Context())
+	c.Request = c.Request.WithContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return false, 0, err
+	}
+	if common.RedisRequestDegraded(ctx) {
+		return false, 0, common.ErrRedisUnavailable
+	}
+	allowed, _, ttl, err := redisFixedWindowTake(ctx, key, maxRequestNum, duration)
+	return allowed, ttl, err
+}
+
+func rateLimitRequest(c *gin.Context, key string, maxRequestNum int, duration int64) {
+	if common.RedisEnabled {
+		allowed, ttl, err := redisRateLimitTake(c, key, maxRequestNum, duration)
+		if err == nil {
+			if !allowed {
+				writeRateLimited(c, ttl)
+			}
+			return
+		}
 		if requestCanceledByClient(c, err) {
 			c.AbortWithStatus(statusClientClosedRequest)
 			return
 		}
-		logger.LogError(c.Request.Context(), common.LogText("rate limit check failed (mark=%s): %v", mark, err))
-		c.Status(http.StatusInternalServerError)
-		c.Abort()
-		return
+		if c.Request.Context().Err() != nil || maxRequestNum <= 0 || duration <= 0 {
+			logger.LogError(c.Request.Context(), common.LogText("rate limit check failed: %v", err))
+			c.AbortWithStatus(http.StatusInternalServerError)
+			return
+		}
+		common.MarkRedisRequestDegraded(c.Request.Context())
+		warnRateLimitFallback(c.Request.Context())
 	}
-	if !allowed {
-		writeRateLimited(c, ttlSeconds)
-	}
-}
-
-func memoryRateLimiter(c *gin.Context, maxRequestNum int, duration int64, mark string) {
-	key := mark + c.ClientIP()
-	if !inMemoryRateLimiter.Request(key, maxRequestNum, duration) {
+	if !inMemoryRateLimiter.Shard(key, common.RateLimitKeyExpirationDuration).Request(key, maxRequestNum, duration) {
 		writeRateLimited(c, duration)
-		return
 	}
 }
 
@@ -162,15 +182,8 @@ func writeRateLimited(c *gin.Context, retryAfterSeconds int64) {
 }
 
 func rateLimitFactory(maxRequestNum int, duration int64, mark string) func(c *gin.Context) {
-	if common.RedisEnabled {
-		return func(c *gin.Context) {
-			redisRateLimiter(c, maxRequestNum, duration, mark)
-		}
-	}
-	// It's safe to call multi times.
-	inMemoryRateLimiter.Init(common.RateLimitKeyExpirationDuration)
 	return func(c *gin.Context) {
-		memoryRateLimiter(c, maxRequestNum, duration, mark)
+		rateLimitRequest(c, redisIPRateLimitKey(mark, c.ClientIP()), maxRequestNum, duration)
 	}
 }
 
@@ -233,50 +246,13 @@ func UploadRateLimit() func(c *gin.Context) {
 // instead of client IP, making it resistant to proxy rotation attacks.
 // Must be used AFTER authentication middleware (UserAuth).
 func userRateLimitFactory(maxRequestNum int, duration int64, mark string) func(c *gin.Context) {
-	if common.RedisEnabled {
-		return func(c *gin.Context) {
-			userID := c.GetInt("id")
-			if userID == 0 {
-				c.Status(http.StatusUnauthorized)
-				c.Abort()
-				return
-			}
-			userRedisRateLimiter(c, maxRequestNum, duration, redisUserRateLimitKey(mark, userID))
-		}
-	}
-	// It's safe to call multi times.
-	inMemoryRateLimiter.Init(common.RateLimitKeyExpirationDuration)
 	return func(c *gin.Context) {
 		userID := c.GetInt("id")
 		if userID == 0 {
-			c.Status(http.StatusUnauthorized)
-			c.Abort()
+			c.AbortWithStatus(http.StatusUnauthorized)
 			return
 		}
-		key := fmt.Sprintf("%s:user:%d", mark, userID)
-		if !inMemoryRateLimiter.Request(key, maxRequestNum, duration) {
-			writeRateLimited(c, duration)
-			return
-		}
-	}
-}
-
-// userRedisRateLimiter is like redisRateLimiter but accepts a pre-built key
-// (to support user-ID-based keys).
-func userRedisRateLimiter(c *gin.Context, maxRequestNum int, duration int64, key string) {
-	allowed, _, ttlSeconds, err := redisFixedWindowTake(c.Request.Context(), key, maxRequestNum, duration)
-	if err != nil {
-		if requestCanceledByClient(c, err) {
-			c.AbortWithStatus(statusClientClosedRequest)
-			return
-		}
-		logger.LogError(c.Request.Context(), common.LogText("rate limit check failed (key=%s): %v", key, err))
-		c.Status(http.StatusInternalServerError)
-		c.Abort()
-		return
-	}
-	if !allowed {
-		writeRateLimited(c, ttlSeconds)
+		rateLimitRequest(c, redisUserRateLimitKey(mark, userID), maxRequestNum, duration)
 	}
 }
 

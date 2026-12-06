@@ -97,7 +97,9 @@ func redisRateLimitHandler(subject string, duration int64, totalMaxCount, succes
 		successKey := fmt.Sprintf("rateLimit:%s:%s", ModelRequestRateLimitSuccessCountMark, subject)
 		allowed, err := checkRedisRateLimit(ctx, rdb, successKey, successMaxCount, duration)
 		if err != nil {
-			if common.RedisUnavailable(err) {
+			if ctx.Err() == nil {
+				common.MarkRedisRequestDegraded(ctx)
+				warnRateLimitFallback(ctx)
 				fallback(c)
 				return
 			}
@@ -124,7 +126,9 @@ func redisRateLimitHandler(subject string, duration int64, totalMaxCount, succes
 			)
 
 			if err != nil {
-				if common.RedisUnavailable(err) {
+				if ctx.Err() == nil {
+					common.MarkRedisRequestDegraded(ctx)
+					warnRateLimitFallback(ctx)
 					fallback(c)
 					return
 				}
@@ -220,6 +224,9 @@ func ModelRequestRateLimit() func(c *gin.Context) {
 		if !common.RedisRequestDegraded(c.Request.Context()) {
 			redisRateLimitHandler(subject, duration, totalMaxCount, successMaxCount)(c)
 		} else {
+			if common.RedisEnabled && c.Request.Context().Err() == nil {
+				warnRateLimitFallback(c.Request.Context())
+			}
 			memoryRateLimitHandler(subject, duration, totalMaxCount, successMaxCount)(c)
 		}
 	}
