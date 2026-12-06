@@ -308,11 +308,17 @@ func GetTokenByKey(key string, fromDB bool) (token *Token, err error) {
 		// Don't return error - fall through to DB
 	}
 	ctx := withBalanceLoadEpoch(context.Background())
+	if err := checkPendingBalance(ctx, getTokenCacheKey(key), false); errors.Is(err, errBalanceWritePending) {
+		return nil, err
+	}
 	token = &Token{}
 	if err = DB.Where(commonKeyCol+" = ?", key).First(token).Error; err != nil {
 		return nil, err
 	}
 	if common.RedisEnabled {
+		if err := checkPendingBalance(ctx, getTokenCacheKey(key), false); errors.Is(err, errBalanceWritePending) {
+			return nil, err
+		}
 		// 用数据库快照初始化或修复元数据，Lua 保留正在使用的额度计数。
 		// 初始化失败不影响本次读取。
 		if _, cacheErr := cacheInitTokenContext(ctx, *token); cacheErr != nil {
@@ -428,33 +434,22 @@ func increaseTokenQuota(id int, quota int) (err error) {
 	return err
 }
 
-func DecreaseTokenQuota(id int, key string, quota int) (err error) {
+func DecreaseTokenQuota(id int, key string, quota int) error {
 	if quota < 0 {
 		return errors.New("quota cannot be negative")
 	}
-	if common.RedisEnabled {
-		gopool.Go(func() {
-			if _, err := cacheApplyTokenQuotaDelta(id, key, int64(-quota)); err != nil {
-				common.SysLog(common.LogText("failed to decrease token quota: %s", err.Error()))
-			}
-		})
-	}
 	if common.BatchUpdateEnabled {
+		if common.RedisEnabled {
+			gopool.Go(func() {
+				if _, err := cacheApplyTokenQuotaDelta(id, key, int64(-quota)); err != nil {
+					common.SysLog(common.LogText("failed to decrease token quota: %s", err.Error()))
+				}
+			})
+		}
 		addNewRecord(BatchUpdateTypeTokenQuota, id, -quota)
 		return nil
 	}
-	return decreaseTokenQuota(id, quota)
-}
-
-func decreaseTokenQuota(id int, quota int) (err error) {
-	err = DB.Model(&Token{}).Where("id = ?", id).Updates(
-		map[string]any{
-			"remain_quota":  gorm.Expr("remain_quota - ?", quota),
-			"used_quota":    gorm.Expr("used_quota + ?", quota),
-			"accessed_time": common.GetTimestamp(),
-		},
-	).Error
-	return err
+	return debitBalance(batchTokens, id, quota, getTokenCacheKey(key))
 }
 
 // CountUserTokens returns total number of tokens for the given user, used for pagination

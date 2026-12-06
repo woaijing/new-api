@@ -1546,7 +1546,12 @@ func PostConsumeUserSubscriptionDelta(userSubscriptionId int, delta int64) error
 			First(&sub).Error; err != nil {
 			return err
 		}
-		newUsed := max(sub.AmountUsed+delta, 0)
+		used := max(sub.AmountUsed, 0)
+		if delta > 0 && used > math.MaxInt64-delta {
+			common.SysError(common.LogText("subscription %d usage overflow: saturated at maximum", userSubscriptionId))
+			delta = math.MaxInt64 - used
+		}
+		newUsed := max(used+delta, 0)
 		if sub.AmountTotal > 0 && newUsed > sub.AmountTotal {
 			return fmt.Errorf("subscription used exceeds total, used=%d total=%d", newUsed, sub.AmountTotal)
 		}

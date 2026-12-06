@@ -55,9 +55,11 @@ type batchDelta struct {
 }
 
 type batchWork struct {
-	Receipt string
-	Kind    int
-	Deltas  []batchDelta
+	Receipt          string
+	BalanceKey       string `json:",omitempty"`
+	BalanceCommitted bool   `json:",omitempty"`
+	Kind             int
+	Deltas           []batchDelta
 }
 
 type batchShard struct {
@@ -273,7 +275,28 @@ func (w batchWork) quarantine(dir string) error {
 	return nil
 }
 
+// A direct balance debit leaves usage statistics to the existing accumulator.
+func (w batchWork) updateBalance(tx *gorm.DB) *gorm.DB {
+	delta := w.Deltas[0]
+	if w.Kind == batchUsers {
+		return tx.Model(&User{}).Where("id = ?", delta.ID).
+			Update("quota", gorm.Expr("quota - ?", -delta.Quota))
+	}
+	return tx.Model(&Token{}).Where("id = ?", delta.ID).Updates(map[string]any{
+		"remain_quota":  gorm.Expr("remain_quota - ?", -delta.Quota),
+		"used_quota":    gorm.Expr("used_quota + ?", -delta.Quota),
+		"accessed_time": common.GetTimestamp(),
+	})
+}
+
 func (w batchWork) update(tx *gorm.DB) error {
+	if w.BalanceKey != "" {
+		if len(w.Deltas) != 1 || w.Deltas[0].Quota >= 0 || w.Deltas[0].Quota == math.MinInt ||
+			(w.Kind != batchUsers && w.Kind != batchTokens) {
+			return errors.New("invalid pending balance debit")
+		}
+		return w.updateBalance(tx).Error
+	}
 	var target any
 	var columns []string
 	switch w.Kind {
@@ -518,7 +541,19 @@ func replayBatchFile(db *gorm.DB, path string) error {
 	}
 	var applyErr error
 	for _, item := range work {
-		if _, err := item.settle(db, filepath.Dir(path)); err != nil && applyErr == nil {
+		var retain bool
+		var err error
+		if !item.BalanceCommitted {
+			retain, err = item.settle(db, filepath.Dir(path))
+		}
+		if err == nil && item.BalanceKey != "" {
+			if retain {
+				err = fmt.Errorf("pending balance debit %s requires reconciliation", item.Receipt)
+			} else {
+				err = item.releaseBalancePending(db.Statement.Context, true)
+			}
+		}
+		if err != nil && applyErr == nil {
 			applyErr = err
 		}
 	}

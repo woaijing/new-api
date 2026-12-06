@@ -184,7 +184,7 @@ func configureDatabase(t *testing.T, dsn string, recorder *sqlRecorder) *postgre
 	parsed, err := url.Parse(dsn)
 	require.NoError(t, err)
 	require.Contains(t, []string{"postgres", "postgresql"}, parsed.Scheme)
-	require.Equal(t, "t14", parsed.Query().Get("search_path"), "use the dedicated T14 schema")
+	require.Contains(t, []string{"t14", "t19"}, parsed.Query().Get("search_path"), "use the dedicated T14 or T19 schema")
 	t.Setenv("SQL_DSN", dsn)
 	t.Setenv("LOG_SQL_DSN", "")
 	require.NoError(t, model.InitDB())
@@ -253,7 +253,7 @@ func (s scenario) verifyResponse(t *testing.T, w *httptest.ResponseRecorder) {
 func TestRelayHotPath(t *testing.T) {
 	dsn := os.Getenv("TEST_POSTGRES_DSN")
 	if dsn == "" {
-		t.Skip("TEST_POSTGRES_DSN must target a dedicated T14 PostgreSQL schema")
+		t.Skip("TEST_POSTGRES_DSN must target the dedicated T14 or T19 PostgreSQL schema")
 	}
 	gin.SetMode(gin.TestMode)
 	gin.DefaultWriter, gin.DefaultErrorWriter = io.Discard, io.Discard
@@ -629,11 +629,15 @@ func testDatabaseOutage(t *testing.T, engine *gin.Engine, fixed *model.Channel, 
 	recorder.enabled.Store(true)
 	background := 0
 	for _, test := range []struct {
-		scenario     scenario
-		key, attempt string
+		scenario scenario
+		key      string
+		attempts []sqlEvent
 	}{
-		{trusted, trustedToken.Key, "UPDATE users"},
-		{untrusted, untrustedToken.Key, "UPDATE tokens"},
+		{trusted, trustedToken.Key, []sqlEvent{
+			{statement: "UPDATE users", failed: true, request: true},
+			{statement: "UPDATE tokens", failed: true, request: true},
+		}},
+		{untrusted, untrustedToken.Key, []sqlEvent{{statement: "UPDATE tokens", failed: true, request: true}}},
 	} {
 		for range requests {
 			recorder.requestGoroutine.Store(goroutineID())
@@ -647,10 +651,10 @@ func testDatabaseOutage(t *testing.T, engine *gin.Engine, fixed *model.Channel, 
 					background++
 				}
 			}
-			require.Equal(t, []sqlEvent{{statement: test.attempt, failed: true, request: true}}, attempts)
+			require.Equal(t, test.attempts, attempts)
 			test.scenario.verifyResponse(t, w)
 		}
-		t.Logf("%s requests=%d status=%d request SQL built=0 failed attempts=%d (%s)", test.scenario.name, requests, test.scenario.status, requests, test.attempt)
+		t.Logf("%s requests=%d status=%d request SQL built=0 failed attempts=%d", test.scenario.name, requests, test.scenario.status, requests*len(test.attempts))
 	}
 	assert.EqualValues(t, requests, upstreamCallCount(calls, fixed)-beforeCalls)
 	require.EqualValues(t, requests, model.GetLogWriterStats().Enqueued)
@@ -671,7 +675,13 @@ func testDatabaseOutage(t *testing.T, engine *gin.Engine, fixed *model.Channel, 
 	require.Len(t, logFiles, 1)
 	quotaFiles, err := filepath.Glob(filepath.Join(*common.LogDir, "quota-batch-*.json"))
 	require.NoError(t, err)
-	require.Len(t, quotaFiles, 1)
+	require.Len(t, quotaFiles, requests*2+1)
+	savedBatches := make(map[string][]byte, len(quotaFiles))
+	for _, path := range quotaFiles {
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		savedBatches[path] = data
+	}
 
 	replayed := make(chan int64, 1)
 	require.NoError(t, model.LOG_DB.Callback().Create().After("*").Register("t14:replayed_logs", func(tx *gorm.DB) {
@@ -699,7 +709,17 @@ func testDatabaseOutage(t *testing.T, engine *gin.Engine, fixed *model.Channel, 
 	require.NoError(t, model.ShutdownBatchUpdater())
 	batchRunning = false
 	assert.NoFileExists(t, logFiles[0])
-	assert.NoFileExists(t, quotaFiles[0])
+	for _, path := range quotaFiles {
+		assert.NoFileExists(t, path)
+		require.NoError(t, os.WriteFile(path, savedBatches[path], 0600))
+	}
+	require.NoError(t, model.InitBatchUpdater())
+	batchRunning = true
+	require.NoError(t, model.ShutdownBatchUpdater())
+	batchRunning = false
+	for _, path := range quotaFiles {
+		assert.NoFileExists(t, path)
+	}
 
 	var logs []model.Log
 	require.NoError(t, model.LOG_DB.Where("user_id = ? AND id > ?", trustedUser.Id, beforeLog).Find(&logs).Error)
@@ -713,8 +733,8 @@ func testDatabaseOutage(t *testing.T, engine *gin.Engine, fixed *model.Channel, 
 	assert.Equal(t, 1, countUserLogs(t, untrustedUser.Id), "only the successful warmup may log a charge")
 	trustedWalletAfter, trustedQuotaAfter := readBalances(t, trustedUser, trustedToken)
 	untrustedWalletAfter, untrustedQuotaAfter := readBalances(t, untrustedUser, untrustedToken)
-	assert.Equal(t, trustedWallet, trustedWalletAfter)
-	assert.Equal(t, trustedQuota, trustedQuotaAfter)
+	assert.Equal(t, trustedWallet-requests*30, trustedWalletAfter)
+	assert.Equal(t, trustedQuota-requests*30, trustedQuotaAfter)
 	assert.Equal(t, untrustedWallet, untrustedWalletAfter)
 	assert.Equal(t, untrustedQuota, untrustedQuotaAfter)
 
@@ -730,7 +750,7 @@ func testDatabaseOutage(t *testing.T, engine *gin.Engine, fixed *model.Channel, 
 	require.NoError(t, model.DB.Model(&model.QuotaData{}).Where("user_id = ?", trustedUser.Id).
 		Select("COALESCE(SUM(count), 0)").Scan(&dashboardAfterRecovery).Error)
 	assert.Equal(t, dashboardAfterWarmup, dashboardAfterRecovery, "dashboard flush currently drops aggregates when PostgreSQL is unavailable")
-	t.Logf("replayed consume logs=%d, user/channel usage delta=%d, wallet/token SQL balance delta=0, dashboard count delta=0", requests, requests*30)
+	t.Logf("replayed consume logs=%d, user/channel usage delta=%d, wallet/token SQL balance delta=%d, dashboard count delta=0", requests, requests*30, -requests*30)
 }
 
 func countUserLogs(t *testing.T, userID int) int {
