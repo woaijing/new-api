@@ -16,7 +16,28 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { type StatusBadgeProps } from '@/components/status-badge'
+import type { StatusBadgeProps } from '@/components/status-badge'
+
+import type { RouteStrategy } from './types'
+
+export const ROUTE_STRATEGIES = {
+  price: {
+    label: 'Price priority',
+    description: 'Try the cheapest supplier first.',
+  },
+  speed: {
+    label: 'Speed priority',
+    description: 'Try the fastest supplier first.',
+  },
+  balanced: {
+    label: 'Balanced',
+    description: 'Balance price and speed.',
+  },
+  manual: {
+    label: 'Manual order',
+    description: 'Try suppliers in the order listed below.',
+  },
+} satisfies Record<RouteStrategy, { label: string; description: string }>
 
 // ============================================================================
 // API Key Status Configuration

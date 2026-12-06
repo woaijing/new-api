@@ -16,7 +16,22 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterContextProvider,
+} from '@tanstack/react-router'
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 
 import type { ApiKey } from '../../types'
@@ -28,6 +43,14 @@ const { QueryClient, QueryClientProvider } =
 const { api } = await import('@/lib/api')
 const { ApiKeysProvider } = await import('../api-keys-provider')
 const { ApiKeysMutateDrawer } = await import('../api-keys-mutate-drawer')
+
+const rootRoute = createRootRoute()
+const router = createRouter({
+  routeTree: rootRoute.addChildren([
+    createRoute({ getParentRoute: () => rootRoute, path: '/pricing' }),
+  ]),
+  history: createMemoryHistory(),
+})
 
 const i18n = createInstance()
 await i18n.use(initReactI18next).init({
@@ -126,9 +149,11 @@ async function renderCreateDrawer(): Promise<void> {
   render(
     <QueryClientProvider client={queryClient}>
       <I18nextProvider i18n={i18n}>
-        <ApiKeysProvider>
-          <ApiKeysMutateDrawer open onOpenChange={() => undefined} />
-        </ApiKeysProvider>
+        <RouterContextProvider router={router}>
+          <ApiKeysProvider>
+            <ApiKeysMutateDrawer open onOpenChange={() => undefined} />
+          </ApiKeysProvider>
+        </RouterContextProvider>
       </I18nextProvider>
     </QueryClientProvider>
   )
@@ -213,15 +238,21 @@ describe('API keys mutate drawer Auto group integration', () => {
 
     const groupTrigger = getControlByLabel('Group')
     expect(groupTrigger.textContent?.includes('auto')).toBe(true)
+    expect(screen.getByRole('radio', { name: 'Price priority' })).toBeChecked()
     expect(
-      document.body.textContent?.includes(
-        'Using the complete global Auto order (2 groups)'
-      )
-    ).toBe(true)
+      screen.getByRole('switch', {
+        name: 'Try the next supplier after a failure',
+      })
+    ).toBeChecked()
     expect(
-      [
-        ...document.querySelectorAll('[data-slot="global-auto-order-name"]'),
-      ].map((item) => item.textContent)
+      screen.getByRole('link', {
+        name: 'Manage suppliers by model in the Model Square',
+      })
+    ).toHaveAttribute('href', '/pricing')
+    expect(
+      within(screen.getByRole('list', { name: 'Allowed suppliers' }))
+        .getAllByRole('listitem')
+        .map((item) => item.textContent)
     ).toEqual(['vip', 'default'])
     expect(findButton('Restore global Auto', true).disabled).toBe(true)
 
@@ -234,6 +265,7 @@ describe('API keys mutate drawer Auto group integration', () => {
     expect(createdPayloads[0]?.name).toBe('batch')
     for (const payload of createdPayloads) {
       expect(payload.group).toBe('auto')
+      expect(payload.route_strategy).toBe('price')
       expect(payload.auto_groups).toEqual([])
       expect(payload.cross_group_retry).toBe(true)
     }
@@ -244,6 +276,7 @@ describe('API keys mutate drawer Auto group integration', () => {
     installApiFixtures(createdPayloads)
     await renderCreateDrawer()
 
+    fireEvent.click(screen.getByRole('radio', { name: 'Manual order' }))
     const autoOrderControl = getControlByLabel('Auto group order')
     const addGroupTrigger = autoOrderControl.querySelector<HTMLButtonElement>(
       'button[role="combobox"]'
@@ -281,6 +314,36 @@ describe('API keys mutate drawer Auto group integration', () => {
   })
 })
 
+test('switching strategies hides and restores ordering without changing selected suppliers', async () => {
+  installApiFixtures([])
+  await renderCreateDrawer()
+
+  const price = screen.getByRole('radio', { name: 'Price priority' })
+  expect(price).toHaveAccessibleDescription('Try the cheapest supplier first.')
+  await act(async () => price.focus())
+  await userEvent.keyboard('{ArrowUp}')
+  const manual = screen.getByRole('radio', { name: 'Manual order' })
+  expect(manual).toBeChecked()
+  const addGroup = within(
+    screen.getByRole('group', { name: 'Auto group order' })
+  ).getByRole<HTMLButtonElement>('combobox')
+  selectComboboxOption(addGroup, 'Priority access')
+  selectComboboxOption(addGroup, 'Standard access')
+  const moveDown = { name: 'Move vip down' }
+  expect(screen.getByRole('button', moveDown)).toBeEnabled()
+
+  fireEvent.click(price)
+  expect(screen.getByRole('list', { name: 'Allowed suppliers' })).toBeVisible()
+  expect(screen.queryByRole('button', moveDown)).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('button', { name: 'Drag vip to reorder' })
+  ).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Remove vip' })).toBeVisible()
+
+  fireEvent.click(manual)
+  expect(screen.getByRole('button', moveDown)).toBeEnabled()
+})
+
 describe('API key expiry across editing sessions', () => {
   test.each(['close', 'save'] as const)(
     'keeps an uncached key non-expiring after %s of a key with an expiry',
@@ -297,7 +360,8 @@ describe('API key expiry across editing sessions', () => {
         expired_time: 2000000000,
         created_time: 1,
         accessed_time: 0,
-        group: 'default',
+        group: 'auto',
+        route_strategy: '',
         auto_groups: [],
         cross_group_retry: false,
         model_limits_enabled: false,
@@ -305,7 +369,13 @@ describe('API key expiry across editing sessions', () => {
         allow_ips: '',
         allow_user_quota_query: true,
       }
-      const second = { ...first, id: 2, name: 'non-expiring', expired_time: -1 }
+      const second = {
+        ...first,
+        id: 2,
+        name: 'non-expiring',
+        expired_time: -1,
+        group: 'default',
+      }
       let resolveDetail!: (value: { data: unknown }) => void
       const detail = new Promise<{ data: unknown }>((resolve) => {
         resolveDetail = resolve
@@ -329,13 +399,15 @@ describe('API key expiry across editing sessions', () => {
       const tree = (currentRow: ApiKey, open: boolean) => (
         <QueryClientProvider client={queryClient}>
           <I18nextProvider i18n={i18n}>
-            <ApiKeysProvider>
-              <ApiKeysMutateDrawer
-                open={open}
-                currentRow={currentRow}
-                onOpenChange={close}
-              />
-            </ApiKeysProvider>
+            <RouterContextProvider router={router}>
+              <ApiKeysProvider>
+                <ApiKeysMutateDrawer
+                  open={open}
+                  currentRow={currentRow}
+                  onOpenChange={close}
+                />
+              </ApiKeysProvider>
+            </RouterContextProvider>
           </I18nextProvider>
         </QueryClientProvider>
       )
@@ -346,12 +418,16 @@ describe('API key expiry across editing sessions', () => {
       await waitFor(() => expect(screen.getByLabelText('Time')).toBeEnabled())
 
       if (finish === 'save') {
+        expect(
+          screen.getByRole('radio', { name: 'Manual order' })
+        ).toBeChecked()
         fireEvent.click(findButton('Save changes', true))
         await waitFor(() => expect(put).toHaveBeenCalled())
         expect(put.mock.calls[0][1]).toMatchObject({
           id: 1,
           expired_time: 2000000000,
         })
+        expect(put.mock.calls[0][1]).not.toHaveProperty('route_strategy')
       } else {
         fireEvent.click(screen.getAllByRole('button', { name: 'Close' })[0])
       }
@@ -373,6 +449,9 @@ describe('API key expiry across editing sessions', () => {
         screen.getByRole('button', { name: 'Never expires' })
       ).toBeVisible()
       expect(screen.getByLabelText('Time')).toBeDisabled()
+      expect(
+        screen.queryByRole('radiogroup', { name: 'Routing strategy' })
+      ).not.toBeInTheDocument()
       fireEvent.click(findButton('Save changes', true))
       await waitFor(() =>
         expect(put).toHaveBeenLastCalledWith(

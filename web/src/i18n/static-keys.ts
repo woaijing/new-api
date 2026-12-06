@@ -19,6 +19,17 @@ For commercial licensing, please contact support@quantumnous.com
 // Static translation keys that don't get picked up by the t('...') regex.
 // These cover dynamic labels (e.g. constants, configs) that are passed into t at runtime.
 export const STATIC_I18N_KEYS = [
+  'Price priority',
+  'Try the cheapest supplier first.',
+  'Speed priority',
+  'Try the fastest supplier first.',
+  'Balanced',
+  'Balance price and speed.',
+  'Manual order',
+  'Try suppliers in the order listed below.',
+  'Using global Auto suppliers ({{count}})',
+  'No suppliers in global Auto.',
+  'No valid suppliers remain. Add a supplier or restore global Auto.',
   'Generic / Gemini',
   'GPT',
   'Cache reads',
