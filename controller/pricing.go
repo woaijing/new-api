@@ -100,7 +100,8 @@ func GetPricing(c *gin.Context) {
 		}
 	}
 	for group := range groupModelRatio {
-		if _, ok := groupRatio[group]; !ok || len(groupModelRatio[group]) == 0 {
+		_, hasGroupRatio := groupRatio[group]
+		if _, visible := suppliers[group]; !visible || !hasGroupRatio || len(groupModelRatio[group]) == 0 {
 			delete(groupModelRatio, group)
 		}
 	}
@@ -160,10 +161,15 @@ func getPricingSupplierStats(c *gin.Context, lookup func(string, string) (suppli
 		return
 	}
 
+	age := supplierstats.SnapshotAge()
+	ageSeconds := age / time.Second
+	if age == time.Duration(1<<63-1) {
+		ageSeconds = -1
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success":          true,
 		"data":             stats,
-		"snapshot_age_sec": supplierstats.SnapshotAge() / time.Second,
+		"snapshot_age_sec": ageSeconds,
 	})
 }
 

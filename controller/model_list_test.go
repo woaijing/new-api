@@ -811,7 +811,7 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 	assert.True(t, found)
 
 	require.NoError(t, supplier_setting.LoadProfiles(`{"t10-model":{"display_name":"Named","description":"Description","icon":"https://example.com/icon.png","tags":["tag"],"sort":3},"t10-hidden":{"hidden":true},"t10-private":{"display_name":"Private"}}`))
-	require.NoError(t, ratios.GroupModelRatio.UnmarshalJSON([]byte(`{"t10-special":{"t10-pricing-model":1.5},"t10-model":{"t10-pricing-model":1.25},"t10-private":{"t10-pricing-model":1.75}}`)))
+	require.NoError(t, ratios.GroupModelRatio.UnmarshalJSON([]byte(`{"t10-special":{"t10-pricing-model":1.5},"t10-model":{"t10-pricing-model":1.25},"t10-private":{"t10-pricing-model":1.75},"t10-hidden":{"t10-pricing-model":1.6}}`)))
 	pricing := readPricing("t10-tier")
 	suppliers := pricing["suppliers"].(map[string]any)
 	assert.NotContains(t, suppliers, "t10-hidden")
@@ -869,11 +869,9 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 	var body map[string]any
 	require.NoError(t, common.Unmarshal(statsResponse.Body.Bytes(), &body))
 	// Check the complete public response so extra channel fields cannot slip through decoding.
-	age, ok := body["snapshot_age_sec"].(float64)
-	require.True(t, ok, "snapshot_age_sec must be a JSON number")
 	assert.Equal(t, map[string]any{
 		"success":          true,
-		"snapshot_age_sec": age,
+		"snapshot_age_sec": float64(-1),
 		"data": map[string]any{
 			"t10-model": map[string]any{
 				"request_count":  float64(4),

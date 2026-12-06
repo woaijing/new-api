@@ -131,6 +131,12 @@ func TestAccessTokenRouteRulesCoverEveryDashboardRoute(t *testing.T) {
 		assert.True(t, panel[key], "declared route %s is not a registered panel route", key)
 	}
 
+	pricingRule, ok := middleware.AccessTokenRouteRule("GET /api/pricing")
+	require.True(t, ok)
+	statsRule, ok := middleware.AccessTokenRouteRule("GET /api/pricing/supplier-stats")
+	require.True(t, ok)
+	assert.Equal(t, pricingRule, statsRule)
+
 	permissionRoutes := map[string]authz.Permission{}
 	for _, route := range channelPermissionRoutes {
 		permissionRoutes[route.method+" "+joinPaths("/api/channel", route.path)] = route.permission
