@@ -25,10 +25,14 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/router"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/supplierstats"
 	"github.com/QuantumNous/new-api/setting"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/supplier_setting"
 	"github.com/alicebob/miniredis/v2"
@@ -565,6 +569,37 @@ func TestRelayHotPath(t *testing.T) {
 
 func testRedisOutage(t *testing.T, engine *gin.Engine, fixed, fast, failing *model.Channel, recorder *sqlRecorder, outage *redisOutageHook, calls *sync.Map) {
 	t.Helper()
+	t.Run("stale-wallet", func(t *testing.T) {
+		user, token := createIdentity(t, scenario{name: "stale-wallet", group: fixed.Group, balance: highBalance})
+		settings := operation_setting.GetQuotaSetting()
+		trustQuotaUSD := settings.TrustQuotaUSD
+		settings.TrustQuotaUSD = 1
+		t.Cleanup(func() { settings.TrustQuotaUSD = trustQuotaUSD })
+
+		// This request has already loaded balances above the trust threshold.
+		// Another request spends the wallet before Redis fails and billing starts.
+		require.NoError(t, model.DB.Model(&user).Update("quota", 0).Error)
+		outage.down.Store(true)
+		defer outage.down.Store(false)
+		requestCtx := common.WithRedisBudget(t.Context())
+		common.MarkRedisRequestDegraded(requestCtx)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(requestCtx)
+		c.Set("token_quota", token.RemainQuota)
+		info := &relaycommon.RelayInfo{
+			UserId: user.Id, UserQuota: highBalance, TokenId: token.Id, TokenKey: token.Key,
+			UserSetting: dto.UserSetting{BillingPreference: "wallet_only"},
+		}
+
+		apiErr := service.PreConsumeBilling(c, 30, info)
+		require.NotNil(t, apiErr)
+		assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+		assert.Equal(t, relaytypes.ErrorCodeInsufficientUserQuota, apiErr.GetErrorCode())
+		walletAfter, tokenAfter := readBalances(t, user, token)
+		assert.Zero(t, walletAfter)
+		assert.Equal(t, token.RemainQuota, tokenAfter)
+	})
+
 	cases := []struct {
 		scenario
 		unlimited bool
