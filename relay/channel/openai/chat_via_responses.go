@@ -348,12 +348,22 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return usage, nil
 	}
 
+	timeoutErr := helper.StreamAttemptTimeout(info)
+	if timeoutErr != nil && !c.Writer.Written() {
+		return nil, timeoutErr
+	}
+
 	usage := state.Usage()
 	if usage == nil || usage.TotalTokens == 0 {
 		usage = service.ResponseText2Usage(c, state.UsageText(), info.UpstreamModelName, info.GetEstimatePromptTokens())
 		state.SetUsage(usage)
 	}
 	if info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone {
+		return usage, nil
+	}
+
+	if timeoutErr != nil {
+		helper.WriteStreamAttemptTimeout(c, info, timeoutErr)
 		return usage, nil
 	}
 

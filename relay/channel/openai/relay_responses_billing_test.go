@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -16,15 +17,19 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
 )
 
 // The next upstream read stays blocked until the scanner closes its body.
@@ -703,6 +708,164 @@ func TestAzureHostedWebSearch(t *testing.T) {
 				}
 			}
 			assert.Equal(t, map[string]int{"bing_web_search": 5}, billed)
+		})
+	}
+}
+
+func TestOpenAIStreamAttemptTimeout(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN is not configured")
+	}
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, sqlDB.Close()) })
+	tx := db.Begin()
+	require.NoError(t, tx.Error)
+	t.Cleanup(func() { assert.NoError(t, tx.Rollback().Error) })
+	var schema, version string
+	require.NoError(t, tx.Raw("SELECT current_schema()").Scan(&schema).Error)
+	require.NoError(t, tx.Raw("SHOW server_version").Scan(&version).Error)
+	t.Logf("PostgreSQL %s, schema %s", version, schema)
+
+	oldDB, oldLogDB := model.DB, model.LOG_DB
+	oldDialect := common.MainDatabaseType()
+	oldTimeout := constant.StreamingTimeout
+	oldLogs, oldBatch, oldBatchUsage := common.LogConsumeEnabled, common.BatchUpdateEnabled, common.BatchUsageUpdateEnabled
+	oldRedis := common.RedisEnabled
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = oldDB, oldLogDB
+		common.SetMainDatabaseType(oldDialect)
+		constant.StreamingTimeout = oldTimeout
+		common.LogConsumeEnabled, common.BatchUpdateEnabled, common.BatchUsageUpdateEnabled = oldLogs, oldBatch, oldBatchUsage
+		common.RedisEnabled = oldRedis
+	})
+	model.DB, model.LOG_DB = tx, tx
+	common.SetMainDatabaseType(common.DatabaseTypePostgreSQL)
+	constant.StreamingTimeout = 30
+	common.LogConsumeEnabled, common.BatchUpdateEnabled, common.BatchUsageUpdateEnabled = true, false, false
+	common.RedisEnabled = false
+	require.NoError(t, tx.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.Log{}))
+	oldAudioRatio, oldAudioCompletionRatio := ratio_setting.AudioRatio2JSONString(), ratio_setting.AudioCompletionRatio2JSONString()
+	t.Cleanup(func() {
+		assert.NoError(t, ratio_setting.UpdateAudioRatioByJSONString(oldAudioRatio))
+		assert.NoError(t, ratio_setting.UpdateAudioCompletionRatioByJSONString(oldAudioCompletionRatio))
+	})
+	require.NoError(t, ratio_setting.UpdateAudioRatioByJSONString(`{"gpt-4o-mini-tts":25}`))
+	require.NoError(t, ratio_setting.UpdateAudioCompletionRatioByJSONString(`{"gpt-4o-mini-tts":1}`))
+
+	const balance = 100_000
+	const reserve = 500
+	const responseDelta = `{"type":"response.output_text.delta","delta":"hello","output_index":0,"content_index":0}`
+	handleAudio := func(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
+		info.RelayMode = relayconstant.RelayModeAudioSpeech
+		usage, apiErr := (&Adaptor{}).DoResponse(c, resp, info)
+		return usage.(*dto.Usage), apiErr
+	}
+	for _, tc := range []struct {
+		name, payload, output, errorFrame string
+		format                            types.RelayFormat
+		handler                           func(*gin.Context, *relaycommon.RelayInfo, *http.Response) (*dto.Usage, *types.NewAPIError)
+		completion                        int
+	}{
+		{"responses", responseDelta, "hello", "event: error", types.RelayFormatOpenAIResponses, OaiResponsesStreamHandler, 1},
+		{"chat_to_responses", `{"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":null}]}`, "hello", "event: response.failed", types.RelayFormatOpenAIResponses, OaiChatToResponsesStreamHandler, 1},
+		{"responses_to_chat", responseDelta, "hello", `"error":`, types.RelayFormatOpenAI, OaiResponsesToChatStreamHandler, 1},
+		{"responses_to_claude", responseDelta, "hello", "event: error", types.RelayFormatClaude, OaiResponsesToChatStreamHandler, 1},
+		{"responses_to_gemini", responseDelta, "hello", "DEADLINE_EXCEEDED", types.RelayFormatGemini, OaiResponsesToChatStreamHandler, 1},
+		{"image", `{"type":"image_generation.completed","b64_json":"image-payload","usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30}}`, "image-payload", `"error":`, types.RelayFormatOpenAI, OpenaiImageStreamHandler, 20},
+		{"audio", `{"type":"speech.audio.done","usage":{"input_tokens":10,"output_tokens":20,"total_tokens":30}}`, "speech.audio.done", `"error":`, types.RelayFormatOpenAI, handleAudio, 20},
+		{"audio_delta", `{"type":"speech.audio.delta","audio":"AAEC"}`, "speech.audio.delta", `"error":`, types.RelayFormatOpenAI, handleAudio, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, started := range []bool{false, true} {
+				t.Run(fmt.Sprintf("output=%t", started), func(t *testing.T) {
+					body := ""
+					if started {
+						body = "data: " + tc.payload + "\n\n"
+					}
+					c, recorder, resp, info := newImageTestContext(t, body, "text/event-stream", true)
+					resp.Header.Set("X-Upstream-Test", "first-channel")
+					info.RelayFormat = tc.format
+					info.ChannelSetting.AttemptTimeout = 1
+					info.UpstreamModelName, info.OriginModelName = "gpt-4o", "gpt-4o"
+					if tc.name == "audio_delta" {
+						info.UpstreamModelName, info.OriginModelName = "gpt-4o-mini-tts", "gpt-4o-mini-tts"
+					}
+					info.SetEstimatePromptTokens(10)
+					if tc.completion == 20 {
+						info.SetEstimatePromptTokens(50)
+					}
+					timeout := types.NewErrorWithStatusCode(fmt.Errorf("Upstream request timed out: %w", context.DeadlineExceeded), types.ErrorCodeChannelTimeout, http.StatusGatewayTimeout)
+					resp.Body = &responsesLifecycleBody{data: strings.NewReader(body), waiting: make(chan struct{}), closed: make(chan struct{}), readErr: timeout}
+
+					if !started {
+						usage, apiErr := tc.handler(c, info, resp)
+						require.NotNil(t, apiErr)
+						assert.Equal(t, types.ErrorCodeChannelTimeout, apiErr.GetErrorCode())
+						assert.Nil(t, usage)
+						assert.False(t, c.Writer.Written())
+						assert.Empty(t, recorder.Body.String())
+						assert.Empty(t, c.Writer.Header().Get("Content-Type"))
+						assert.Empty(t, c.Writer.Header().Get("X-Upstream-Test"))
+						assert.True(t, service.ShouldRetryRelayError(c, apiErr, 1))
+						return
+					}
+
+					name := "t20c-" + tc.name
+					user := model.User{Username: name, AffCode: name, Quota: balance}
+					require.NoError(t, tx.Create(&user).Error)
+					token := model.Token{UserId: user.Id, Key: name, RemainQuota: balance}
+					require.NoError(t, tx.Create(&token).Error)
+					channel := model.Channel{Name: name}
+					require.NoError(t, tx.Create(&channel).Error)
+					info.UserId, info.TokenId, info.TokenKey, info.ChannelId = user.Id, token.Id, token.Key, channel.Id
+					info.UserSetting.BillingPreference = "wallet_only"
+					info.ForcePreConsume = true
+					info.StartTime = time.Now()
+					info.PriceData.ModelRatio = 2
+					info.PriceData.CompletionRatio = 3
+					info.PriceData.GroupRatioInfo.GroupRatio = 1
+					require.Nil(t, service.PreConsumeBilling(c, reserve, info))
+					require.Equal(t, reserve, info.Billing.GetPreConsumedQuota())
+
+					usage, apiErr := tc.handler(c, info, resp)
+					require.Nil(t, apiErr)
+					require.NotNil(t, usage)
+					assert.Equal(t, 10, usage.PromptTokens)
+					assert.Equal(t, tc.completion, usage.CompletionTokens)
+					assert.True(t, c.Writer.Written())
+					assert.Equal(t, relaycommon.StreamEndReasonTimeout, info.StreamStatus.EndReason)
+					assert.False(t, service.ShouldRetryRelayError(c, apiErr, 1))
+					out := recorder.Body.String()
+					require.Contains(t, out, tc.output)
+					require.Contains(t, out, tc.errorFrame)
+					assert.Greater(t, strings.Index(out, tc.errorFrame), strings.Index(out, tc.output))
+					assert.Contains(t, out, "Upstream request timed out")
+					assert.NotContains(t, out, "event: response.completed")
+					assert.NotContains(t, out, `"finish_reason":"stop"`)
+
+					wantQuota := 20 + 6*tc.completion
+					if tc.name == "audio_delta" {
+						assert.Equal(t, 1, usage.CompletionTokenDetails.AudioTokens)
+						// gpt-4o-mini-tts: audio ratio 25, audio completion ratio 1.
+						wantQuota = 2 * (10 + 25)
+						service.PostAudioConsumeQuota(c, info, usage, nil)
+					} else {
+						service.PostTextConsumeQuota(c, info, usage, nil)
+					}
+					require.NoError(t, tx.First(&user, user.Id).Error)
+					require.NoError(t, tx.First(&token, token.Id).Error)
+					assert.Equal(t, balance-wantQuota, user.Quota)
+					assert.Equal(t, balance-wantQuota, token.RemainQuota)
+					var logEntry model.Log
+					require.NoError(t, tx.Where("user_id = ? AND type = ?", user.Id, model.LogTypeConsume).Last(&logEntry).Error)
+					assert.Equal(t, wantQuota, logEntry.Quota)
+					assert.Contains(t, logEntry.Other, `"end_reason":"timeout"`)
+				})
+			}
 		})
 	}
 }
