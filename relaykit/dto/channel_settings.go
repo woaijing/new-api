@@ -3,16 +3,20 @@ package dto
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/MoeForge/moego/regexp"
 	"github.com/QuantumNous/new-api/relaykit/types"
 )
 
 type ChannelSettings struct {
+	ResponseHeaderTimeout     int    `json:"response_header_timeout,omitempty"`
+	AttemptTimeout            int    `json:"attempt_timeout,omitempty"`
 	TaskPluginKey             string `json:"task_plugin_key,omitempty"`
 	ForceFormat               bool   `json:"force_format,omitempty"`
 	ThinkingToContent         bool   `json:"thinking_to_content,omitempty"`
@@ -88,6 +92,25 @@ func (s *ChannelSettings) ValidateHTTPTransport() error {
 	}
 	if protocol == HTTPProtocolHTTP1 && s.HTTP2ConnectionShards > 1 {
 		return fmt.Errorf("http2_connection_shards must be 1 when http_protocol is http1")
+	}
+	return nil
+}
+
+const MaxChannelTimeoutSeconds = math.MaxInt64 / int64(time.Second)
+
+// ValidateTimeouts checks channel limits against the shared transport ceiling.
+func (s ChannelSettings) ValidateTimeouts(globalHeaderTimeout int) error {
+	if s.ResponseHeaderTimeout < 0 || int64(s.ResponseHeaderTimeout) > MaxChannelTimeoutSeconds {
+		return fmt.Errorf("response_header_timeout must be between 0 and %d seconds", MaxChannelTimeoutSeconds)
+	}
+	if s.AttemptTimeout < 0 || int64(s.AttemptTimeout) > MaxChannelTimeoutSeconds {
+		return fmt.Errorf("attempt_timeout must be between 0 and %d seconds", MaxChannelTimeoutSeconds)
+	}
+	if globalHeaderTimeout > 0 && s.ResponseHeaderTimeout > globalHeaderTimeout {
+		return fmt.Errorf("response_header_timeout must not exceed the global limit of %d seconds", globalHeaderTimeout)
+	}
+	if s.AttemptTimeout > 0 && s.AttemptTimeout < s.ResponseHeaderTimeout {
+		return fmt.Errorf("attempt_timeout must be at least response_header_timeout")
 	}
 	return nil
 }

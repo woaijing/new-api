@@ -16,9 +16,12 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
+	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
@@ -37,8 +40,9 @@ func RelayMidjourneyImage(c *gin.Context) {
 	}
 	var httpClient *http.Client
 	var proxy string
+	var channelSetting kitdto.ChannelSettings
 	if channel, err := model.CacheGetChannel(midjourneyTask.ChannelId); err == nil {
-		channelSetting := channel.GetSetting()
+		channelSetting = channel.GetSetting()
 		proxy = channelSetting.Proxy
 		if proxy != "" {
 			if httpClient, err = service.GetHttpClientWithProxySettings(proxy, channelSetting); err != nil {
@@ -67,7 +71,16 @@ func RelayMidjourneyImage(c *gin.Context) {
 		})
 		return
 	}
-	resp, err := httpClient.Get(midjourneyTask.ImageUrl)
+	req, err := http.NewRequest(http.MethodGet, midjourneyTask.ImageUrl, nil)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "http_get_image_failed"})
+		return
+	}
+	resp, err := channel.DoWithChannelTimeouts(c, httpClient, req, channelSetting, midjourneyTask.ChannelId)
+	if types.IsChannelTimeout(err) {
+		c.JSON(http.StatusGatewayTimeout, gin.H{"error": string(types.ErrorCodeChannelTimeout)})
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"error": "http_get_image_failed",

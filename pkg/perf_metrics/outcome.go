@@ -38,6 +38,10 @@ func ClassifyRelayOutcome(ctx context.Context, info *relaycommon.RelayInfo, apiE
 	if ctx != nil && ctx.Err() == context.Canceled && !completedNormally {
 		return OutcomeIgnored
 	}
+	if apiErr != nil && apiErr.GetErrorCode() == types.ErrorCodeChannelTimeout ||
+		info.StreamStatus != nil && types.IsChannelTimeout(info.StreamStatus.EndError) {
+		return OutcomeFailure
+	}
 	if apiErr != nil && errors.Is(apiErr, context.Canceled) {
 		return OutcomeIgnored
 	}

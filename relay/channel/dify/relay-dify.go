@@ -13,6 +13,7 @@ import (
 	"github.com/MoeForge/moego/base64"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -99,7 +100,7 @@ func uploadDifyFile(c *gin.Context, info *relaycommon.RelayInfo, user string, me
 
 		// Send request
 		client := service.GetHttpClient()
-		resp, err := client.Do(req)
+		resp, err := channel.DoWithChannelTimeouts(c, client, req, info.ChannelSetting, info.GetChannelID())
 		if err != nil {
 			common.SysLog(common.LogText("failed to send request: %s", err.Error()))
 			return nil

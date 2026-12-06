@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -136,6 +137,24 @@ func flushRelayLogsForTest(t *testing.T) {
 }
 
 func TestRelaySupplierRetryRejectsInsufficientSubscription(t *testing.T) {
+	testRelaySupplierRetryBilling(t, "", false)
+}
+
+func TestChannelTimeoutSupplierRetryBilling(t *testing.T) {
+	t.Run("sufficient balance", func(t *testing.T) {
+		testRelaySupplierRetryBilling(t, "headers", true)
+	})
+	t.Run("insufficient balance", func(t *testing.T) {
+		testRelaySupplierRetryBilling(t, "headers", false)
+	})
+	t.Run("response body before client output", func(t *testing.T) {
+		testRelaySupplierRetryBilling(t, "body", true)
+	})
+}
+
+func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool) {
+	t.Helper()
+
 	if os.Getenv("TEST_POSTGRES_DSN") == "" {
 		t.Skip("TEST_POSTGRES_DSN is not configured")
 	}
@@ -202,22 +221,45 @@ func TestRelaySupplierRetryRejectsInsufficientSubscription(t *testing.T) {
 	plan := model.SubscriptionPlan{Title: "R17 subscription"}
 	require.NoError(t, db.Create(&plan).Error)
 	now := time.Now()
-	sub := model.UserSubscription{UserId: user.Id, PlanId: plan.Id, AmountTotal: 10_000, Status: "active", StartTime: now.Unix(), EndTime: now.Add(time.Hour).Unix()}
+	subscriptionQuota := int64(10_000)
+	if affordable {
+		subscriptionQuota = 20_000
+	}
+	sub := model.UserSubscription{UserId: user.Id, PlanId: plan.Id, AmountTotal: subscriptionQuota, Status: "active", StartTime: now.Unix(), EndTime: now.Add(time.Hour).Unix()}
 	require.NoError(t, db.Create(&sub).Error)
 
 	var hits [3]atomic.Int32
-	var firstReservation atomic.Int64
+	var firstReservation, secondReservation atomic.Int64
 	firstReservation.Store(-1)
 	channels := make([]model.Channel, 3)
 	groups := []string{"r17-a", "r17-b", "r17-c"}
 	for i, group := range groups {
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			hits[i].Add(1)
 			if i == 0 {
 				var stored model.UserSubscription
 				if assert.NoError(t, db.First(&stored, sub.Id).Error) {
 					firstReservation.Store(stored.AmountUsed)
 				}
+				if timeout != "" {
+					_, _ = io.Copy(io.Discard, r.Body)
+					if timeout == "body" {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusOK)
+						w.(http.Flusher).Flush()
+					}
+					<-r.Context().Done()
+					return
+				}
+			}
+			if i == 1 && affordable {
+				var stored model.UserSubscription
+				if assert.NoError(t, db.First(&stored, sub.Id).Error) {
+					secondReservation.Store(stored.AmountUsed)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"id":"retry","object":"chat.completion","model":"r17-chat","choices":[{"message":{"role":"assistant","content":"settled"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30}}`)
+				return
 			}
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusTooManyRequests)
@@ -226,6 +268,14 @@ func TestRelaySupplierRetryRejectsInsufficientSubscription(t *testing.T) {
 		t.Cleanup(upstream.Close)
 		baseURL := upstream.URL
 		channels[i] = model.Channel{Name: group, Group: group, Models: modelName, BaseURL: &baseURL, Key: "test-key", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled, AutoBan: common.GetPointer(0)}
+		if i == 0 {
+			switch timeout {
+			case "headers":
+				channels[i].SetSetting(dto.ChannelSettings{ResponseHeaderTimeout: 1})
+			case "body":
+				channels[i].SetSetting(dto.ChannelSettings{AttemptTimeout: 1})
+			}
+		}
 		require.NoError(t, db.Create(&channels[i]).Error)
 		require.NoError(t, channels[i].AddAbilities(db))
 	}
@@ -264,6 +314,22 @@ func TestRelaySupplierRetryRejectsInsufficientSubscription(t *testing.T) {
 
 	Relay(c, types.RelayFormatOpenAI)
 
+	if affordable {
+		const finalCharge = 15_000
+		require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		assert.Contains(t, recorder.Body.String(), "settled")
+		assert.EqualValues(t, initialReserve, firstReservation.Load())
+		assert.EqualValues(t, finalCharge, secondReservation.Load())
+		assert.EqualValues(t, 2, hits[0].Load())
+		assert.EqualValues(t, 1, hits[1].Load())
+		assert.Zero(t, hits[2].Load())
+		require.NoError(t, db.First(&sub, sub.Id).Error)
+		assert.EqualValues(t, finalCharge, sub.AmountUsed)
+		require.NoError(t, db.First(&token, token.Id).Error)
+		assert.Equal(t, balance-finalCharge, token.RemainQuota)
+		return
+	}
+
 	assert.Equal(t, http.StatusForbidden, recorder.Code, recorder.Body.String())
 	var response struct {
 		Error types.OpenAIError `json:"error"`
@@ -289,4 +355,41 @@ func TestRelaySupplierRetryRejectsInsufficientSubscription(t *testing.T) {
 	require.NoError(t, db.First(&token, token.Id).Error)
 	assert.Equal(t, balance, token.RemainQuota)
 	assert.Zero(t, token.UsedQuota)
+}
+
+func TestChannelTimeoutRetryPolicy(t *testing.T) {
+	oldEnabled := common.AutomaticDisableChannelEnabled
+	oldStatuses := operation_setting.AutomaticDisableStatusCodesToString()
+	t.Cleanup(func() {
+		common.AutomaticDisableChannelEnabled = oldEnabled
+		require.NoError(t, operation_setting.AutomaticDisableStatusCodesFromString(oldStatuses))
+	})
+	common.AutomaticDisableChannelEnabled = true
+	require.NoError(t, operation_setting.AutomaticDisableStatusCodesFromString("504"))
+	timeout := types.NewErrorWithStatusCode(context.DeadlineExceeded, types.ErrorCodeChannelTimeout, http.StatusGatewayTimeout)
+	assert.False(t, service.ShouldDisableChannel(timeout))
+
+	for _, tc := range []struct {
+		name               string
+		cancelled, written bool
+		want               string
+	}{
+		{"before output", false, false, "upstream_timeout"},
+		{"after output", false, true, "response_started"},
+		{"client disconnected", true, false, "client_cancelled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/", nil)
+			if tc.cancelled {
+				cancel()
+			}
+			if tc.written {
+				c.Writer.WriteHeaderNow()
+			}
+			assert.Equal(t, tc.want, service.DecideRelayRetry(c, timeout, 1).Reason)
+		})
+	}
 }

@@ -49,6 +49,9 @@ func newAwsInvokeContext(parent context.Context) (context.Context, context.Cance
 }
 
 func newAwsInvokeError(requestContext context.Context, err error, operation string) *types.NewAPIError {
+	if types.IsChannelTimeout(err) {
+		return types.NewError(err, types.ErrorCodeChannelTimeout)
+	}
 	options := make([]types.NewAPIErrorOptions, 0, 1)
 	if requestContext.Err() != nil {
 		options = append(options, types.ErrOptionWithSkipRetry())
@@ -61,12 +64,13 @@ func newAwsInvokeError(requestContext context.Context, err error, operation stri
 	)
 }
 
-func newAwsClient(c *gin.Context, info *relaycommon.RelayInfo) (*bedrockruntime.Client, error) {
+func newAwsClient(_ *gin.Context, info *relaycommon.RelayInfo) (*bedrockruntime.Client, error) {
 	httpClient, err := service.GetHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting)
 	if err != nil {
 		return nil, fmt.Errorf("new proxy http client failed: %w", err)
 	}
 
+	timedClient := channel.ChannelHTTPClient{Client: httpClient, Settings: info.ChannelSetting, ChannelID: info.GetChannelID()}
 	awsSecret := strings.Split(info.ApiKey, "|")
 	var client *bedrockruntime.Client
 	switch len(awsSecret) {
@@ -76,7 +80,7 @@ func newAwsClient(c *gin.Context, info *relaycommon.RelayInfo) (*bedrockruntime.
 		client = bedrockruntime.New(bedrockruntime.Options{
 			Region:                  region,
 			BearerAuthTokenProvider: bearer.StaticTokenProvider{Token: bearer.Token{Value: apiKey}},
-			HTTPClient:              httpClient,
+			HTTPClient:              timedClient,
 		})
 	case 3:
 		ak := awsSecret[0]
@@ -85,7 +89,7 @@ func newAwsClient(c *gin.Context, info *relaycommon.RelayInfo) (*bedrockruntime.
 		client = bedrockruntime.New(bedrockruntime.Options{
 			Region:      region,
 			Credentials: aws.NewCredentialsCache(credentials.NewStaticCredentialsProvider(ak, sk, "")),
-			HTTPClient:  httpClient,
+			HTTPClient:  timedClient,
 		})
 	default:
 		return nil, errors.New("invalid aws secret key")
@@ -317,6 +321,18 @@ streamLoop:
 		}
 	}
 
+	if err := stream.Err(); types.IsChannelTimeout(err) {
+		timeoutErr := types.NewError(err, types.ErrorCodeChannelTimeout)
+		if !started && !c.Writer.Written() {
+			return timeoutErr, nil
+		}
+		if info.StreamStatus == nil {
+			info.StreamStatus = relaycommon.NewStreamStatus()
+		}
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonTimeout, timeoutErr)
+		usage, apiErr := claude.HandleStartedStreamError(c, info, claudeInfo, true, timeoutErr)
+		return apiErr, usage
+	}
 	_ = stream.Close()
 	claude.HandleStreamFinalResponse(c, info, claudeInfo)
 	return nil, claudeInfo.Usage

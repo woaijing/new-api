@@ -516,6 +516,10 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 			newAPIError: respErr,
 		}
 	}
+	if info.StreamStatus != nil && types.IsChannelTimeout(info.StreamStatus.EndError) {
+		apiErr := types.NewError(info.StreamStatus.EndError, types.ErrorCodeChannelTimeout)
+		return testResult{context: c, localErr: apiErr, newAPIError: apiErr}
+	}
 	usage, usageErr := coerceTestUsage(usageA, isStream, info.GetEstimatePromptTokens())
 	if usageErr != nil {
 		return testResult{

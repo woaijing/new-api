@@ -195,3 +195,34 @@ func TestInferencePresetSettingsAndDatabaseRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestChannelTimeoutValidation(t *testing.T) {
+	oldLimit := common.RelayResponseHeaderTimeout
+	t.Cleanup(func() { common.RelayResponseHeaderTimeout = oldLimit })
+	for _, tc := range []struct {
+		name, setting, wantError string
+		limit                    int
+	}{
+		{"omitted", `{}`, "", 10},
+		{"zero", `{"response_header_timeout":0,"attempt_timeout":0}`, "", 10},
+		{"negative header", `{"response_header_timeout":-1}`, "response_header_timeout must be between", 10},
+		{"negative attempt", `{"attempt_timeout":-1}`, "attempt_timeout must be between", 10},
+		{"fractional", `{"attempt_timeout":1.5}`, "attempt_timeout", 10},
+		{"overflow header", `{"response_header_timeout":9223372037}`, "response_header_timeout must be between", 0},
+		{"overflow attempt", `{"attempt_timeout":9223372037}`, "attempt_timeout must be between", 0},
+		{"global ceiling", `{"response_header_timeout":11}`, "global limit of 10 seconds", 10},
+		{"unlimited global", `{"response_header_timeout":11}`, "", 0},
+		{"attempt below header", `{"response_header_timeout":10,"attempt_timeout":9}`, "attempt_timeout must be at least", 10},
+		{"attempt equals header", `{"response_header_timeout":10,"attempt_timeout":10}`, "", 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			common.RelayResponseHeaderTimeout = tc.limit
+			err := (&Channel{Setting: &tc.setting}).ValidateSettings()
+			if tc.wantError == "" {
+				require.NoError(t, err)
+			} else {
+				assert.ErrorContains(t, err, tc.wantError)
+			}
+		})
+	}
+}

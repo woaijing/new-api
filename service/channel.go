@@ -66,7 +66,7 @@ func ShouldDisableChannel(err *types.NewAPIError) bool {
 	if !common.AutomaticDisableChannelEnabled {
 		return false
 	}
-	if err == nil {
+	if err == nil || err.GetErrorCode() == types.ErrorCodeChannelTimeout {
 		return false
 	}
 	// Channel key and config errors fail for every request, so they disable.
