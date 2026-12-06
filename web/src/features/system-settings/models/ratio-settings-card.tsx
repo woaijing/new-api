@@ -45,6 +45,7 @@ import { useUpdateOption } from '../hooks/use-update-option'
 import { positiveIntegerSchema } from '../utils/numeric-field'
 import { GroupRatioForm } from './group-ratio-form'
 import { ModelRatioForm } from './model-ratio-form'
+import { SupplierSettings } from './supplier-settings'
 import { ToolPriceSettings } from './tool-price-settings'
 import { UpstreamRatioSync } from './upstream-ratio-sync'
 import {
@@ -333,7 +334,7 @@ export function RatioSettingsCard({
   }, [modelDefaults, modelForm])
 
   useEffect(() => {
-    groupNormalizedDefaults.current = {
+    const normalized = {
       GroupRatio: normalizeJsonString(groupDefaults.GroupRatio),
       TopupGroupRatio: normalizeJsonString(groupDefaults.TopupGroupRatio),
       UserUsableGroups: normalizeJsonString(groupDefaults.UserUsableGroups),
@@ -345,6 +346,17 @@ export function RatioSettingsCard({
         groupDefaults.GroupSpecialUsableGroup
       ),
     }
+
+    // Saving supplier settings refreshes the option list shared by this form.
+    const keys = Object.keys(normalized) as (keyof typeof normalized)[]
+    if (
+      keys.every(
+        (key) => normalized[key] === groupNormalizedDefaults.current[key]
+      )
+    ) {
+      return
+    }
+    groupNormalizedDefaults.current = normalized
 
     groupForm.reset({
       ...groupDefaults,
@@ -512,11 +524,14 @@ export function RatioSettingsCard({
     }
     if (tab === 'groups') {
       return (
-        <GroupRatioForm
-          form={groupForm}
-          onSave={saveGroupRatios}
-          isSaving={updateOption.isPending}
-        />
+        <>
+          <GroupRatioForm
+            form={groupForm}
+            onSave={saveGroupRatios}
+            isSaving={updateOption.isPending}
+          />
+          <SupplierSettings />
+        </>
       )
     }
     if (tab === 'tool-prices') {
