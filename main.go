@@ -81,6 +81,14 @@ func main() {
 		}
 	}()
 
+	batchStarted := false
+	if err := model.InitBatchUpdater(); err != nil {
+		common.SysError(common.LogText("failed to initialize quota batch updater: %v", err))
+		common.BatchUsageUpdateEnabled = false
+	} else {
+		batchStarted = true
+	}
+
 	if common.RedisEnabled {
 		// for compatibility with old versions
 		common.MemoryCacheEnabled = true
@@ -191,12 +199,6 @@ func main() {
 	controller.RegisterScheduledSystemTasks()
 	service.StartSystemTaskRunner()
 
-	if os.Getenv("BATCH_UPDATE_ENABLED") == "true" {
-		common.BatchUpdateEnabled = true
-		common.SysLog(common.LogText("batch update enabled with interval %ss", strconv.Itoa(common.BatchUpdateInterval)))
-		model.InitBatchUpdater()
-	}
-
 	host := os.Getenv("HOST")
 	if os.Getenv("ENABLE_PPROF") == "true" {
 		gopool.Go(func() {
@@ -263,6 +265,11 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
 		common.SysError(common.LogText("server forced to shutdown: %v", err))
+	}
+	if batchStarted {
+		if err := model.ShutdownBatchUpdater(); err != nil {
+			common.SysError(common.LogText("failed to save pending quota batches: %v", err))
+		}
 	}
 	// 内存中的看板数据保存入库，避免重启丢失未落库数据 (issue #5679)
 	if common.DataExportEnabled {

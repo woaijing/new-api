@@ -1,14 +1,22 @@
 package model
 
 import (
+	"errors"
 	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
 )
 
 func createReserveTestUser(t *testing.T, quota int) User {
@@ -57,26 +65,20 @@ func getTokenFromDB(t *testing.T, id int) Token {
 
 func resetBatchUpdateTestState(t *testing.T) {
 	t.Helper()
-	oldBatchEnabled := common.BatchUpdateEnabled
-	common.BatchUpdateEnabled = false
-	for i := range BatchUpdateTypeCount {
-		batchUpdateLocks[i].Lock()
-		batchUpdateStores[i] = make(map[int]int)
-		batchUpdateLocks[i].Unlock()
-	}
+	oldBalance, oldUsage := common.BatchUpdateEnabled, common.BatchUsageUpdateEnabled
+	common.BatchUpdateEnabled, common.BatchUsageUpdateEnabled = false, false
+	quotaBatch = batchAccumulator{}
+	require.NoError(t, DB.AutoMigrate(&quotaBatchReceipt{}))
 	t.Cleanup(func() {
-		common.BatchUpdateEnabled = oldBatchEnabled
-		for i := range BatchUpdateTypeCount {
-			batchUpdateLocks[i].Lock()
-			batchUpdateStores[i] = make(map[int]int)
-			batchUpdateLocks[i].Unlock()
-		}
+		common.BatchUpdateEnabled, common.BatchUsageUpdateEnabled = oldBalance, oldUsage
+		quotaBatch = batchAccumulator{}
 	})
 }
 
 func TestTryReserveQuotaWithoutRedis(t *testing.T) {
 	truncateTables(t)
 	resetBatchUpdateTestState(t)
+	common.BatchUsageUpdateEnabled = true
 
 	user := createReserveTestUser(t, 100)
 	reserved, err := TryReserveUserQuota(user.Id, 60)
@@ -103,39 +105,34 @@ func TestTryReserveQuotaWithoutRedis(t *testing.T) {
 	assert.Equal(t, 55, getTokenFromDB(t, token.Id).RemainQuota)
 }
 
-func TestRedisBatchReserveNeverFallsBackToStaleDatabaseBalance(t *testing.T) {
+func TestRedisReserveReloadsCommittedBalancesWithUsageBatching(t *testing.T) {
 	truncateTables(t)
 	resetBatchUpdateTestState(t)
-	useUserCacheMiniRedis(t)
-	common.BatchUpdateEnabled = true
+	server := useUserCacheMiniRedis(t)
+	common.BatchUsageUpdateEnabled = true
 
 	user := createReserveTestUser(t, 10)
+	token := createReserveTestToken(t, 9)
 	reserved, err := TryReserveUserQuota(user.Id, 8)
 	require.NoError(t, err)
-	assert.True(t, reserved)
-	assert.Equal(t, 10, getUserQuotaFromDB(t, user.Id), "batch delta is not flushed yet")
-
-	reserved, err = TryReserveUserQuota(user.Id, 3)
-	require.NoError(t, err)
-	assert.False(t, reserved, "stale DB balance must not authorize a second spend")
-	cachedUser, err := GetUserCache(user.Id)
-	require.NoError(t, err)
-	assert.Equal(t, 2, cachedUser.Quota)
-
-	token := createReserveTestToken(t, 9)
+	require.True(t, reserved)
 	reserved, err = TryReserveTokenQuota(token.Id, token.Key, 7, false)
 	require.NoError(t, err)
-	assert.True(t, reserved)
+	require.True(t, reserved)
+	assert.Equal(t, 2, getUserQuotaFromDB(t, user.Id))
+	assert.Equal(t, 2, getTokenFromDB(t, token.Id).RemainQuota)
+
+	server.FastForward(time.Duration(max(userCacheTTLSeconds(), tokenCacheTTLSeconds())+1) * time.Second)
+	require.False(t, server.Exists(getUserCacheKey(user.Id)))
+	require.False(t, server.Exists(getTokenCacheKey(token.Key)))
+	reserved, err = TryReserveUserQuota(user.Id, 3)
+	require.NoError(t, err)
+	assert.False(t, reserved)
 	reserved, err = TryReserveTokenQuota(token.Id, token.Key, 3, false)
 	require.NoError(t, err)
 	assert.False(t, reserved)
-	assert.Equal(t, 9, getTokenFromDB(t, token.Id).RemainQuota)
-
-	batchUpdate()
 	assert.Equal(t, 2, getUserQuotaFromDB(t, user.Id))
-	reloadedToken := getTokenFromDB(t, token.Id)
-	assert.Equal(t, 2, reloadedToken.RemainQuota)
-	assert.Equal(t, 7, reloadedToken.UsedQuota)
+	assert.Equal(t, 2, getTokenFromDB(t, token.Id).RemainQuota)
 }
 
 func TestBatchUpdateAccumulatesTwoMaximumRequestCharges(t *testing.T) {
@@ -152,22 +149,14 @@ func TestBatchUpdateAccumulatesTwoMaximumRequestCharges(t *testing.T) {
 }
 
 func TestBatchUpdateAccumulatorSaturatesOverflow(t *testing.T) {
-	resetBatchUpdateTestState(t)
-
-	addNewRecord(BatchUpdateTypeUserQuota, 1, math.MaxInt)
-	addNewRecord(BatchUpdateTypeUserQuota, 1, 1)
-	batchUpdateLocks[BatchUpdateTypeUserQuota].Lock()
-	assert.Equal(t, math.MaxInt, batchUpdateStores[BatchUpdateTypeUserQuota][1])
-	batchUpdateLocks[BatchUpdateTypeUserQuota].Unlock()
-
-	batchUpdateLocks[BatchUpdateTypeUserQuota].Lock()
-	batchUpdateStores[BatchUpdateTypeUserQuota] = make(map[int]int)
-	batchUpdateLocks[BatchUpdateTypeUserQuota].Unlock()
-	addNewRecord(BatchUpdateTypeUserQuota, 1, math.MinInt)
-	addNewRecord(BatchUpdateTypeUserQuota, 1, -1)
-	batchUpdateLocks[BatchUpdateTypeUserQuota].Lock()
-	assert.Equal(t, math.MinInt, batchUpdateStores[BatchUpdateTypeUserQuota][1])
-	batchUpdateLocks[BatchUpdateTypeUserQuota].Unlock()
+	var batch batchAccumulator
+	batch.add(batchUsers, batchDelta{ID: 1, Used: math.MaxInt})
+	batch.add(batchUsers, batchDelta{ID: 1, Used: 1})
+	batch.add(batchUsers, batchDelta{ID: 2, Used: math.MinInt})
+	batch.add(batchUsers, batchDelta{ID: 2, Used: -1})
+	work := batch.drain()
+	require.Len(t, work, 1)
+	assert.Equal(t, []batchDelta{{ID: 1, Used: math.MaxInt}, {ID: 2, Used: math.MinInt}}, work[0].Deltas)
 }
 
 func TestReserveFallsBackToDatabaseWhenRedisIsUnavailable(t *testing.T) {
@@ -258,4 +247,131 @@ func TestTokenCacheInitPreservesLiveQuotaAndFenceBlocksStaleSnapshot(t *testing.
 	cached, err = cacheGetTokenByKey(token.Key)
 	require.NoError(t, err)
 	assert.Equal(t, 100, cached.RemainQuota)
+}
+
+func TestQuotaBatchPostgres(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN is not configured")
+	}
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{
+		NamingStrategy: schema.NamingStrategy{TablePrefix: "t08_batch_test_"},
+	})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, sqlDB.Close()) })
+	tables := []any{&User{}, &Channel{}, &quotaBatchReceipt{}}
+	require.NoError(t, db.AutoMigrate(tables...))
+	t.Cleanup(func() { assert.NoError(t, db.Migrator().DropTable(tables...)) })
+	require.NoError(t, db.AutoMigrate(tables...))
+
+	t.Run("partial failure then retry", func(t *testing.T) {
+		var batch batchAccumulator
+		for id := 1; id <= 10; id++ {
+			require.NoError(t, db.Create(&User{Id: id, Username: "batch-user-" + strconv.Itoa(id), AffCode: strconv.Itoa(id)}).Error)
+			batch.add(batchUsers, batchDelta{ID: id, Used: 7, Requests: 1})
+		}
+		require.NoError(t, db.Exec("ALTER TABLE t08_batch_test_users ADD CONSTRAINT quota_batch_injected_failure CHECK (id NOT IN (2, 5, 9) OR used_quota = 0)").Error)
+		batch.flush(db)
+		var once []User
+		require.NoError(t, db.Order("id").Find(&once).Error)
+		require.Len(t, once, 10)
+		for _, user := range once {
+			if user.Id == 2 || user.Id == 5 || user.Id == 9 {
+				assert.Zero(t, user.UsedQuota)
+				assert.Zero(t, user.RequestCount)
+				continue
+			}
+			assert.Equal(t, 7, user.UsedQuota)
+			assert.Equal(t, 1, user.RequestCount)
+		}
+		require.NoError(t, db.Exec("ALTER TABLE t08_batch_test_users DROP CONSTRAINT quota_batch_injected_failure").Error)
+		batch.flush(db)
+		var final []User
+		require.NoError(t, db.Order("id").Find(&final).Error)
+		require.Len(t, final, 10)
+		for _, user := range final {
+			assert.Equal(t, 7, user.UsedQuota)
+			assert.Equal(t, 1, user.RequestCount)
+		}
+	})
+
+	t.Run("independent nodes and concurrent accumulation", func(t *testing.T) {
+		require.NoError(t, db.Create(&Channel{Id: 1, Key: "batch"}).Error)
+		var first, second batchAccumulator
+		var producers sync.WaitGroup
+		for range 1000 {
+			producers.Go(func() {
+				first.add(batchChannels, batchDelta{ID: 1, Used: 3})
+			})
+		}
+		producers.Wait()
+		second.add(batchChannels, batchDelta{ID: 1, Used: 300})
+		var flushers sync.WaitGroup
+		flushers.Go(func() { first.flush(db) })
+		flushers.Go(func() { second.flush(db) })
+		flushers.Wait()
+		var channel Channel
+		require.NoError(t, db.First(&channel, 1).Error)
+		assert.Equal(t, int64(3300), channel.UsedQuota)
+	})
+
+	t.Run("failed shutdown and replay with a surviving file", func(t *testing.T) {
+		var batch batchAccumulator
+		require.NoError(t, db.Create(&Channel{Id: 2, Key: "shutdown"}).Error)
+		batch.add(batchChannels, batchDelta{ID: 2, Used: 19})
+		dir := t.TempDir()
+		require.NoError(t, db.Callback().Update().After("gorm:update").Register("test:shutdown", func(tx *gorm.DB) {
+			tx.AddError(errors.New("injected shutdown write failure"))
+		}))
+		require.NoError(t, batch.shutdown(db, dir))
+		require.NoError(t, db.Callback().Update().Remove("test:shutdown"))
+		files, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		require.Len(t, files, 1)
+		path := filepath.Join(dir, files[0].Name())
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		var channel Channel
+		require.NoError(t, db.First(&channel, 2).Error)
+		require.Zero(t, channel.UsedQuota)
+
+		require.NoError(t, replayQuotaBatches(db, dir))
+		require.NoError(t, os.WriteFile(path, data, 0600))
+		require.NoError(t, replayQuotaBatches(db, dir))
+		require.NoError(t, db.First(&channel, 2).Error)
+		assert.Equal(t, int64(19), channel.UsedQuota)
+		assert.NoFileExists(t, path)
+	})
+}
+
+func TestUsageBatchRequestUpdatesOnlyBalancesSynchronously(t *testing.T) {
+	truncateTables(t)
+	resetBatchUpdateTestState(t)
+	common.BatchUsageUpdateEnabled = true
+	previousRedis := common.RedisEnabled
+	common.RedisEnabled = false
+	t.Cleanup(func() { common.RedisEnabled = previousRedis })
+	user := createReserveTestUser(t, 100)
+	token := createReserveTestToken(t, 100)
+	channel := Channel{Key: "batch-request"}
+	require.NoError(t, DB.Create(&channel).Error)
+
+	var updates atomic.Int32
+	require.NoError(t, DB.Callback().Update().Before("gorm:update").Register("test:request", func(tx *gorm.DB) {
+		switch tx.Statement.Table {
+		case "users", "tokens", "channels":
+			updates.Add(1)
+		}
+	}))
+	t.Cleanup(func() { assert.NoError(t, DB.Callback().Update().Remove("test:request")) })
+	UpdateUserUsedQuotaAndRequestCount(user.Id, 8)
+	UpdateChannelUsedQuota(channel.Id, 8)
+	assert.Zero(t, updates.Load())
+	require.NoError(t, DecreaseUserQuota(user.Id, 8, false))
+	require.NoError(t, DecreaseTokenQuota(token.Id, token.Key, 8))
+	assert.EqualValues(t, 2, updates.Load())
+	batchUpdate()
+	assert.EqualValues(t, 4, updates.Load())
 }

@@ -130,6 +130,7 @@ func TestUsageAccountingSupportsSignedDirectAndBatchDeltas(t *testing.T) {
 	require.NoError(t, DB.Select("used_quota").First(&gotChannel, channel.Id).Error)
 	assert.Equal(t, int64(850), gotChannel.UsedQuota)
 
+	resetBatchUpdateTestState(t)
 	common.BatchUpdateEnabled = true
 	UpdateUserUsedQuota(user.Id, 400)
 	UpdateUserUsedQuota(user.Id, -100)
