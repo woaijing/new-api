@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -14,6 +15,8 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/setting"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-contrib/static"
 	"github.com/gin-gonic/gin"
@@ -200,33 +203,112 @@ func TestRedisFixedWindowRepairsCounterWithoutTTL(t *testing.T) {
 	assert.False(t, redisServer.Exists(key), "a recovered counter must not remain permanently rate-limited")
 }
 
+type rateLimitRedisCommands struct {
+	redis.Hook
+	calls int
+}
+
+func (h *rateLimitRedisCommands) BeforeProcess(ctx context.Context, _ redis.Cmder) (context.Context, error) {
+	h.calls++
+	return ctx, nil
+}
+
+func (*rateLimitRedisCommands) AfterProcess(context.Context, redis.Cmder) error { return nil }
+
 func TestRedisFailurePolicies(t *testing.T) {
+	const childEnv = "T26_RATE_LIMIT_BREAKER_TEST"
+	if os.Getenv(childEnv) != "1" {
+		// The production probe has process lifetime. Keep its global state out
+		// of the other middleware tests.
+		t.Setenv(childEnv, "1")
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRedisFailurePolicies$")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		return
+	}
+
 	gin.SetMode(gin.TestMode)
-	_, redisClient := useRateLimitMiniRedis(t)
-	require.NoError(t, redisClient.Close())
+	require.NoError(t, i18n.Init())
+	redisServer := miniredis.RunT(t)
+	t.Setenv("REDIS_CONN_STRING", "redis://"+redisServer.Addr())
+	t.Setenv("REDIS_FAILURE_THRESHOLD", "2")
+	t.Setenv("REDIS_PROBE_INITIAL_MS", "20")
+	t.Setenv("REDIS_PROBE_MAX_MS", "100")
+	t.Setenv("REDIS_PROBE_SUCCESSES", "2")
+	require.NoError(t, common.InitRedisClient())
+	require.True(t, common.RedisHealthy())
+	t.Cleanup(func() { _ = common.RDB.Close() })
+	commands := &rateLimitRedisCommands{}
+	common.RDB.AddHook(commands)
+
+	var logs bytes.Buffer
+	gin.DefaultErrorWriter = &logs
+	common.GlobalApiRateLimitEnable = true
+	common.GlobalApiRateLimitNum = 2
+	common.GlobalApiRateLimitDuration = 30
+	common.CriticalRateLimitEnable = true
+	common.CriticalRateLimitNum = 1
+	common.CriticalRateLimitDuration = 30
+	setting.ModelRequestRateLimitEnabled = true
+	setting.ModelRequestRateLimitDurationMinutes = 1
+	setting.ModelRequestRateLimitCount = 0
+	setting.ModelRequestRateLimitSuccessCount = 1
 
 	router := gin.New()
 	require.NoError(t, router.SetTrustedProxies(nil))
-	router.GET("/ip", rateLimitFactory(1, 30, "FAIL-IP"), func(c *gin.Context) {
-		c.Status(http.StatusNoContent)
-	})
-	router.GET(
-		"/user",
-		func(c *gin.Context) { c.Set("id", 7) },
-		userRateLimitFactory(1, 30, "FAIL-USER"),
-		func(c *gin.Context) { c.Status(http.StatusNoContent) },
-	)
-	router.GET("/email", EmailVerificationRateLimit(), func(c *gin.Context) {
-		c.Status(http.StatusNoContent)
-	})
+	ok := func(c *gin.Context) { c.Status(http.StatusOK) }
+	router.GET("/api/status", GlobalAPIRateLimit(), ok)
+	router.POST("/api/user/login", CriticalRateLimit(), ok)
+	router.GET("/user", func(c *gin.Context) { c.Set("id", 7) }, UserCriticalRateLimit("test"), ok)
+	router.GET("/email", EmailVerificationRateLimit(), ok)
+	router.GET("/model", func(c *gin.Context) { c.Set("id", 8) }, ModelRequestRateLimit(), ok)
 
-	ipResponse := performRateLimitRequest(router, "/ip", "192.0.2.60:12345")
-	assert.Equal(t, http.StatusInternalServerError, ipResponse.Code)
-	assert.Empty(t, ipResponse.Body.String())
-	userResponse := performRateLimitRequest(router, "/user", "192.0.2.61:12345")
-	assert.Equal(t, http.StatusInternalServerError, userResponse.Code)
-	assert.Empty(t, userResponse.Body.String())
-	assert.Equal(t, http.StatusNoContent, performRateLimitRequest(router, "/email", "192.0.2.62:12345").Code)
+	const ip = "192.0.2.60:12345"
+	assert.Equal(t, http.StatusOK, performRateLimitRequest(router, "/api/status", ip).Code)
+
+	redisServer.Close()
+	for range 2 {
+		assert.Equal(t, http.StatusOK, performRateLimitRequest(router, "/api/status", ip).Code)
+	}
+	require.False(t, common.RedisHealthy())
+	require.Equal(t, 3, commands.calls, "one healthy request and two failed Redis commands")
+
+	status := performRateLimitRequest(router, "/api/status", ip)
+	assert.Equal(t, http.StatusTooManyRequests, status.Code)
+	assert.Equal(t, "30", status.Header().Get("Retry-After"))
+
+	for _, tc := range []struct {
+		method, path string
+		limit        int
+	}{
+		{http.MethodPost, "/api/user/login", 1},
+		{http.MethodGet, "/user", 1},
+		{http.MethodGet, "/email", 2},
+		{http.MethodGet, "/model", 1},
+	} {
+		for attempt := range tc.limit + 1 {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			req.RemoteAddr = ip
+			if tc.path == "/user" && attempt == tc.limit {
+				req.RemoteAddr = "192.0.2.61:12345"
+			}
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, req)
+			if attempt < tc.limit {
+				assert.Equal(t, http.StatusOK, response.Code, tc.path)
+			} else {
+				assert.Equal(t, http.StatusTooManyRequests, response.Code, tc.path)
+			}
+		}
+	}
+	assert.Equal(t, 3, commands.calls, "open breaker must bypass Redis commands")
+	assert.Equal(t, 1, strings.Count(logs.String(), "Redis rate limiting unavailable"))
+
+	require.NoError(t, redisServer.Restart())
+	require.Eventually(t, common.RedisHealthy, 3*time.Second, 10*time.Millisecond)
+	assert.Equal(t, http.StatusOK, performRateLimitRequest(router, "/api/status", ip).Code)
+	assert.Equal(t, 4, commands.calls, "the request returned to Redis after recovery")
+	assert.Equal(t, http.StatusTooManyRequests, performRateLimitRequest(router, "/api/status", ip).Code)
 }
 
 func TestRedisRateLimiterRequestContextErrors(t *testing.T) {
