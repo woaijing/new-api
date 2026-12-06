@@ -375,6 +375,10 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		}
 	})
 	info.StreamStatus.RequireTerminal()
+	timeoutErr := helper.StreamAttemptTimeout(info)
+	if timeoutErr != nil && !c.Writer.Written() {
+		return nil, timeoutErr
+	}
 
 	if !hasBillableUsageMetadata {
 		if info.ReceivedResponseCount > 0 {
@@ -391,6 +395,9 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		patchGeminiZeroCompletionUsage(c, info, usage, responseText.String(), inlineOutput)
 	}
 
+	if timeoutErr != nil {
+		return usage, timeoutErr
+	}
 	if streamErr != nil {
 		return usage, types.NewOpenAIError(streamErr, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
@@ -520,6 +527,10 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 	})
 
 	if err != nil {
+		if err.GetErrorCode() == types.ErrorCodeChannelTimeout && c.Writer.Written() {
+			helper.WriteStreamAttemptTimeout(c, info, err)
+			return usage, nil
+		}
 		return usage, err
 	}
 

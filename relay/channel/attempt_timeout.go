@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -36,10 +37,12 @@ import (
 // DoWithChannelTimeouts uses the existing HTTP client and stops the header
 // timer as soon as Do returns. The response body owns the remaining deadline.
 func DoWithChannelTimeouts(c *gin.Context, client *http.Client, req *http.Request, settings dto.ChannelSettings, channelID int) (*http.Response, error) {
+	clientConfig := ChannelHTTPClient{Client: client, Settings: settings, ChannelID: channelID}
 	if c != nil && (settings.ResponseHeaderTimeout > 0 || settings.AttemptTimeout > 0) {
 		req = req.WithContext(c.Request.Context())
+		clientConfig.Language = i18n.StatedLang(c)
 	}
-	return ChannelHTTPClient{Client: client, Settings: settings, ChannelID: channelID}.Do(req)
+	return clientConfig.Do(req)
 }
 
 // ChannelHTTPClient also implements the HTTP client interface used by Bedrock.
@@ -47,6 +50,7 @@ type ChannelHTTPClient struct {
 	Client    *http.Client
 	Settings  dto.ChannelSettings
 	ChannelID int
+	Language  string
 }
 
 func (client ChannelHTTPClient) Do(req *http.Request) (*http.Response, error) {
@@ -82,6 +86,9 @@ func (client ChannelHTTPClient) Do(req *http.Request) (*http.Response, error) {
 	if headerTimer != nil && !headerTimer.Stop() {
 		<-headerExpired
 	}
+	if client.Language == "" {
+		client.Language = i18n.ParseAcceptLanguage(req.Header.Get("Accept-Language"))
+	}
 	body := &channelTimeoutBody{ctx: ctx, release: release, client: client}
 	result := body.timeoutError()
 	if err != nil || result != nil {
@@ -99,7 +106,8 @@ func (client ChannelHTTPClient) Do(req *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
-func dialWithChannelHeaderTimeout(c *gin.Context, dialer *websocket.Dialer, target string, headers http.Header, settings dto.ChannelSettings, channelID int) (*websocket.Conn, *http.Response, error) {
+// DialWithChannelHeaderTimeout applies the channel limit only to the upgrade.
+func DialWithChannelHeaderTimeout(c *gin.Context, dialer *websocket.Dialer, target string, headers http.Header, settings dto.ChannelSettings, channelID int) (*websocket.Conn, *http.Response, error) {
 	ctx := c.Request.Context()
 	seconds := min(int64(settings.ResponseHeaderTimeout), dto.MaxChannelTimeoutSeconds)
 	if seconds <= 0 {
@@ -115,15 +123,21 @@ func dialWithChannelHeaderTimeout(c *gin.Context, dialer *websocket.Dialer, targ
 	if resp != nil && resp.Body != nil {
 		_ = resp.Body.Close()
 	}
-	return nil, nil, cause.apiError(ctx, channelID)
+	return nil, nil, cause.apiError(ctx, channelID, i18n.StatedLang(c))
 }
 
 type channelTimeout struct {
 	setting string
 	seconds int64
+	message string
 }
 
-func (channelTimeout) Error() string { return "Upstream request timed out" }
+func (cause channelTimeout) Error() string {
+	if cause.message != "" {
+		return cause.message
+	}
+	return "Upstream request timed out"
+}
 func (channelTimeout) Unwrap() error { return context.DeadlineExceeded }
 
 type channelTimeoutBody struct {
@@ -138,12 +152,15 @@ func (b *channelTimeoutBody) timeoutError() error {
 	if !errors.As(context.Cause(b.ctx), &cause) {
 		return nil
 	}
-	return cause.apiError(b.ctx, b.client.ChannelID)
+	return cause.apiError(b.ctx, b.client.ChannelID, b.client.Language)
 }
 
-func (cause channelTimeout) apiError(ctx context.Context, channelID int) *types.NewAPIError {
+func (cause channelTimeout) apiError(ctx context.Context, channelID int, lang string) *types.NewAPIError {
 	if channelID > 0 {
 		logger.LogError(ctx, common.LogText("channel #%d timed out after %d seconds (%s)", channelID, cause.seconds, cause.setting))
+	}
+	if i18n.Init() == nil {
+		cause.message = i18n.Translate(lang, i18n.MsgRelayChannelTimeout)
 	}
 	return types.NewErrorWithStatusCode(cause, types.ErrorCodeChannelTimeout, http.StatusGatewayTimeout)
 }

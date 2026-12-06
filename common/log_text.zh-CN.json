@@ -723,6 +723,7 @@
   "retry: %s": "重试：%s",
   "running in debug mode": "调试模式已开启",
   "saved dashboard data, %d records": "保存数据看板数据成功，共保存%d条数据",
+  "channel #%d timed out after %d seconds (%s)": "渠道 #%d 在 %d 秒后超时（%s）",
   "scanner error: %s": "读取流出错: %s",
   "scanner goroutine exited": "scanner goroutine 已退出",
   "scanner goroutine panic: %v": "scanner goroutine 发生 panic: %v",

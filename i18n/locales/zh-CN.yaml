@@ -103,3 +103,5 @@ channel.notify_scheduled_subject: "渠道“{{.Name}}” (#{{.Id}}) 插件通知
 
 relay.database_busy: "计费服务暂时繁忙，请稍后重试。"
 quota.wallet_reservation_insufficient: "钱包余额不足以支付此请求。"
+
+relay.channel_timeout: "上游请求超时"

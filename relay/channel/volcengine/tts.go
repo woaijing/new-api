@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/MoeForge/moego/base64"
+	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -209,8 +210,18 @@ func handleTTSWebSocketResponse(c *gin.Context, requestURL string, volcRequest V
 	header := http.Header{}
 	header.Set("Authorization", fmt.Sprintf("Bearer;%s", token))
 
-	conn, resp, dialErr := websocket.DefaultDialer.DialContext(context.Background(), requestURL, header)
+	var conn *websocket.Conn
+	var resp *http.Response
+	var dialErr error
+	if info.ChannelSetting.ResponseHeaderTimeout > 0 {
+		conn, resp, dialErr = channel.DialWithChannelHeaderTimeout(c, websocket.DefaultDialer, requestURL, header, info.ChannelSetting, info.GetChannelID())
+	} else {
+		conn, resp, dialErr = websocket.DefaultDialer.DialContext(context.Background(), requestURL, header)
+	}
 	if dialErr != nil {
+		if types.IsChannelTimeout(dialErr) {
+			return nil, types.NewError(dialErr, types.ErrorCodeChannelTimeout)
+		}
 		if resp != nil {
 			return nil, types.NewErrorWithStatusCode(
 				fmt.Errorf("failed to connect to websocket: %w, status: %d", dialErr, resp.StatusCode),

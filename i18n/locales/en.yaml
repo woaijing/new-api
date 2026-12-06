@@ -102,3 +102,5 @@ channel.notify_scheduled_subject: "Channel \"{{.Name}}\" (#{{.Id}}) plugin notif
 
 relay.database_busy: "Billing is temporarily busy. Please retry shortly."
 quota.wallet_reservation_insufficient: "Wallet quota is insufficient for this request."
+
+relay.channel_timeout: "Upstream request timed out"

@@ -153,6 +153,15 @@ func GeminiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, r
 		return sendChunk(geminiResponse)
 	})
 	if streamAPIError != nil {
+		if streamAPIError.GetErrorCode() == types.ErrorCodeChannelTimeout {
+			if !c.Writer.Written() {
+				return nil, streamAPIError
+			}
+			if !failResponsesStream(streamAPIError) {
+				helper.WriteStreamAttemptTimeout(c, info, streamAPIError)
+			}
+			return usage, nil
+		}
 		if failResponsesStream(streamAPIError) && streamErr == nil {
 			return usage, nil
 		}

@@ -499,7 +499,7 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	if info.ChannelSetting.TLSInsecureSkipVerify {
 		dialer.TLSClientConfig = common2.InsecureTLSConfig
 	}
-	targetConn, resp, err := dialWithChannelHeaderTimeout(c, &dialer, fullRequestURL, targetHeader, info.ChannelSetting, info.GetChannelID())
+	targetConn, resp, err := DialWithChannelHeaderTimeout(c, &dialer, fullRequestURL, targetHeader, info.ChannelSetting, info.GetChannelID())
 	if err != nil {
 		if types.IsChannelTimeout(err) {
 			return nil, err
@@ -563,11 +563,11 @@ func doRequestWithSettings(c *gin.Context, req *http.Request, info *common.Relay
 			policy.String())
 	}
 
-	if info.IsStream {
+	if info.IsStream && settings.ResponseHeaderTimeout <= 0 && settings.AttemptTimeout <= 0 {
 		helper.SetEventStreamHeaders(c)
 		// 处理流式请求的 ping 保活
 		generalSettings := operation_setting.GetGeneralSetting()
-		if generalSettings.PingIntervalEnabled && !info.DisablePing && settings.ResponseHeaderTimeout <= 0 && settings.AttemptTimeout <= 0 {
+		if generalSettings.PingIntervalEnabled && !info.DisablePing {
 			pingInterval := time.Duration(generalSettings.PingIntervalSeconds) * time.Second
 			stopPinger := helper.StartStreamKeepAlive(c, pingInterval)
 			defer stopPinger()

@@ -145,6 +145,10 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	}, helper.WithFirstResponsePredicate(hasOpenAIStreamOutput))
 
 	info.StreamStatus.RequireTerminal()
+	timeoutErr := helper.StreamAttemptTimeout(info)
+	if timeoutErr != nil && !c.Writer.Written() {
+		return nil, timeoutErr
+	}
 
 	// 处理最后的响应
 	shouldSendLastResp := true
@@ -193,6 +197,10 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 		info.CountBillableToolCall(dto.BuildInCallFunctionCall, name)
 	}
 
+	if timeoutErr != nil {
+		helper.WriteStreamAttemptTimeout(c, info, timeoutErr)
+		return usage, nil
+	}
 	HandleFinalResponse(c, info, lastStreamData, responseId, createAt, model, systemFingerprint, usage, containStreamUsage)
 
 	return usage, nil
