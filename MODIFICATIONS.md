@@ -29,3 +29,7 @@
 | 2026-12-06 | T21 | 渠道表单：所属供应商置顶必填、多供应商提示、缺少基准价的模型提示、价格规则说明 | `web/src/features/channels/`、`web/src/i18n/` |
 | 2026-12-06 | T22 | 每次失败的上游尝试按实际供应商记指标样本；Coze 轮询受单次超时约束 | `controller/relay.go`、`pkg/perf_metrics/`、`relay/channel/coze/` |
 | 2026-12-06 | 派发人 | 新增供应商添加渠道表单说明 | `docs/channel/supplier_channel_form.md` |
+| 2026-12-06 | T23 | 服务器测试工具包：标准库假上游、测试数据脚本；验证清单补齐 SV14–SV16；部署说明的密钥文件权限改为 0600 | `deploy/testkit/`、`deploy/server-checklist.md`、`deploy/README.md` |
+| 2026-12-06 | T24、T24b | 固定价格模型的语音、转写、翻译和 Realtime 按固定价 × 组倍率扣费（上游此处按零单价结算）；预扣决策与固定价 Chat 一致 | `types/price_data.go`、`relay/helper/price.go`、`relay/request_billing.go`、`relay/audio_handler.go`、`service/quota.go`、`e2e/hotpath/` |
+| 2026-12-06 | T25 | 数据库不可用导致无法确认密钥时返回 503、`Retry-After: 1`、`auth_unavailable`，响应不含数据库细节 | `middleware/auth.go` |
+| 2026-12-06 | T26 | Redis 不可用时站点、管理接口和邮件限流改用本节点内存限流，阈值不变（上游此处返回 500） | `middleware/rate-limit.go`、`middleware/email-verification-rate-limit.go`、`middleware/model-rate-limit.go` |
