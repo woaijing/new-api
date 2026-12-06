@@ -174,6 +174,9 @@ func TestRelaySupplierAttemptMetrics(t *testing.T) {
 		{"rate-limit", true},
 		{"canceled", true},
 		{"insufficient", false},
+		{"token-top-up", true},
+		{"database-admission", true},
+		{"no-backup", true},
 		{"single", true},
 		{"coze-poll", true},
 		{"coze-detail", true},
@@ -288,7 +291,18 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 	user := model.User{Username: "r17-retry", AffCode: "r17-retry", Quota: balance, Status: common.UserStatusEnabled}
 	require.NoError(t, db.Create(&user).Error)
 	token := model.Token{UserId: user.Id, Key: "r17-retry-test-token", RemainQuota: balance, Status: common.TokenStatusEnabled}
+	if scenario == "token-top-up" {
+		// Cover the initial reservation, but leave too little for the backup.
+		token.RemainQuota = initialReserve
+	}
 	require.NoError(t, db.Create(&token).Error)
+	if scenario == "database-admission" {
+		require.NoError(t, db.Callback().Update().Before("gorm:update").Register("r22:database_admission", func(update *gorm.DB) {
+			if update.Statement.Table == db.NamingStrategy.TableName("Token") {
+				_ = update.AddError(model.ErrRelayDatabaseBusy)
+			}
+		}))
+	}
 	plan := model.SubscriptionPlan{Title: "R17 subscription"}
 	require.NoError(t, db.Create(&plan).Error)
 	now := time.Now()
@@ -447,6 +461,9 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 						body = `{"code":0,"data":{"conversation_id":"conversation","id":"chat"}}`
 					case "/v3/chat/retrieve":
 						polls = append(polls, time.Since(metricsAt))
+						if len(polls) > 3 {
+							return nil, errors.New("Coze polled at or after the attempt deadline")
+						}
 						body = `{"code":0,"data":{"status":"in_progress"}}`
 						if scenario == "coze-detail" {
 							time.Sleep(2 * time.Second)
@@ -470,7 +487,10 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 						case "canceled":
 							cancel()
 							return nil, context.Canceled
-						case "rate-limit", "insufficient":
+						case "rate-limit", "insufficient", "token-top-up", "no-backup":
+							if scenario == "no-backup" {
+								common.SetContextKey(c, constant.ContextKeyAutoGroupIndex, len(groups))
+							}
 							time.Sleep(2 * time.Second)
 							response.StatusCode = http.StatusTooManyRequests
 							body = `{"error":{"message":"rate limited","type":"rate_limit_error"}}`
@@ -484,7 +504,7 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 			})
 			Relay(c, types.RelayFormatOpenAI)
 		})
-		if !affordable || scenario == "canceled" {
+		if !affordable || scenario == "canceled" || scenario == "token-top-up" || scenario == "no-backup" {
 			select {
 			case err := <-refunded:
 				require.NoError(t, err)
@@ -496,7 +516,9 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 		require.NoError(t, err)
 		primary := summaries[perfmetrics.SupplierKey{Model: modelName, Group: groups[0]}]
 		backup := summaries[perfmetrics.SupplierKey{Model: modelName, Group: groups[1]}]
-		assert.EqualValues(t, 1, hits[0].Load())
+		if scenario != "database-admission" {
+			assert.EqualValues(t, 1, hits[0].Load())
+		}
 		switch scenario {
 		case "single":
 			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
@@ -505,8 +527,26 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 		case "canceled":
 			assert.Zero(t, primary)
 			assert.Zero(t, backup)
-		case "insufficient":
-			require.Equal(t, http.StatusForbidden, recorder.Code, recorder.Body.String())
+		case "database-admission":
+			require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
+			assert.Zero(t, primary)
+			assert.Zero(t, backup)
+			assert.Zero(t, hits[0].Load())
+			assert.Zero(t, hits[1].Load())
+		case "insufficient", "token-top-up", "no-backup":
+			status, code := http.StatusForbidden, types.ErrorCodeInsufficientUserQuota
+			switch scenario {
+			case "token-top-up":
+				code = types.ErrorCodePreConsumeTokenQuotaFailed
+			case "no-backup":
+				status, code = http.StatusInternalServerError, types.ErrorCodeGetChannelFailed
+			}
+			require.Equal(t, status, recorder.Code, recorder.Body.String())
+			var response struct {
+				Error types.OpenAIError `json:"error"`
+			}
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+			assert.Equal(t, string(code), response.Error.Code)
 			assert.Equal(t, perfmetrics.SupplierSummary{RequestCount: 1, AvgLatencyMs: 2_000}, primary)
 			assert.Zero(t, backup)
 			assert.Zero(t, hits[1].Load())
