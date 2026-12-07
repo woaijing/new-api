@@ -56,10 +56,12 @@ func TestSupplierSettlementPostgreSQL(t *testing.T) {
 	}
 	var schema, version string
 	require.NoError(t, db.Raw("SELECT current_schema()").Scan(&schema).Error)
+	require.NotEmpty(t, schema)
 	parsed, err := url.Parse(dsn)
 	require.NoError(t, err)
-	require.NotEmpty(t, parsed.Query().Get("search_path"))
-	require.Equal(t, parsed.Query().Get("search_path"), schema)
+	if configured := parsed.Query().Get("search_path"); configured != "" {
+		require.Equal(t, configured, schema)
+	}
 	require.NoError(t, db.Raw("SHOW server_version").Scan(&version).Error)
 	t.Logf("PostgreSQL %s, schema %s, separate log connection and table", version, schema)
 

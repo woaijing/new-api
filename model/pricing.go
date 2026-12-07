@@ -98,9 +98,12 @@ func (pricing *Pricing) SetBaseModelPricing(billingModel string) (string, bool) 
 		pricing.AudioCompletionRatio = &audioCompletionRatio
 	}
 	if billingMode := billing_setting.GetBillingMode(billingModel); billingMode == billing_setting.BillingModeTieredExpr {
-		pricing.BillingMode = billingMode
-		pricing.BillingExpr, _ = billing_setting.GetBillingExpr(billingModel)
-		return billingModel, strings.TrimSpace(pricing.BillingExpr) != ""
+		expr, ok := billing_setting.GetBillingExpr(billingModel)
+		if !ok || strings.TrimSpace(expr) == "" {
+			return billingModel, false
+		}
+		pricing.BillingMode, pricing.BillingExpr = billingMode, expr
+		return billingModel, true
 	}
 	return billingModel, priced
 }
