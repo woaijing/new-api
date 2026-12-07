@@ -204,6 +204,8 @@ it('keeps only the selected supplier models and displays its model-specific pric
           ...shared,
           id: 1,
           model_name: 'shared-model',
+          input_modalities: ['image'],
+          created_time: 20,
           enable_groups: ['Acme', 'Other'],
         },
         {
@@ -211,6 +213,13 @@ it('keeps only the selected supplier models and displays its model-specific pric
           id: 2,
           model_name: 'other-model',
           enable_groups: ['Other'],
+        },
+        {
+          ...shared,
+          id: 3,
+          model_name: 'older-model',
+          enable_groups: ['Acme'],
+          created_time: 10,
         },
       ],
       suppliers: { Acme: supplier('Acme'), Other: supplier('Other') },
@@ -225,13 +234,35 @@ it('keeps only the selected supplier models and displays its model-specific pric
   expect(models.queryByText('other-model')).not.toBeInTheDocument()
   expect(models.getByText(/^\$8$/)).toBeVisible()
   const user = userEvent.setup()
+  expect(models.queryByText('All Suppliers')).not.toBeInTheDocument()
+  await user.click(models.getByRole('button', { name: 'Filter' }))
+  const filters = within(await screen.findByRole('dialog', { name: 'Filter' }))
+  expect(filters.queryByText('All Suppliers')).not.toBeInTheDocument()
+  await user.click(filters.getByRole('button', { name: /^Image\s*1$/ }))
+  expect(models.queryByText('older-model')).not.toBeInTheDocument()
+  await user.click(filters.getByRole('button', { name: 'Reset' }))
+  await user.keyboard('{Escape}')
+  await user.click(models.getByRole('button', { name: 'Recommended' }))
+  await user.click(screen.getByRole('menuitem', { name: 'Latest' }))
+  expect(
+    models
+      .getByText('shared-model')
+      .compareDocumentPosition(models.getByText('older-model')) &
+      Node.DOCUMENT_POSITION_FOLLOWING
+  ).toBeTruthy()
+  await user.click(models.getByRole('button', { name: 'Table view' }))
+  const table = within(models.getByRole('table'))
+  expect(table.getByText('shared-model')).toBeVisible()
+  expect(table.getByText(/\$8/)).toBeVisible()
+  expect(table.queryByText('other-model')).not.toBeInTheDocument()
+  await user.click(models.getByRole('button', { name: 'Card view' }))
   await user.type(
     models.getByRole('textbox', { name: 'Search models' }),
     'other'
   )
-  expect(models.getByText('No Data')).toBeVisible()
+  expect(await models.findByText('No models found')).toBeVisible()
   await user.click(models.getByRole('button', { name: 'Clear search' }))
-  expect(models.getByText('shared-model')).toBeVisible()
+  expect(await models.findByText('shared-model')).toBeVisible()
 })
 
 it('offers a retry after a network error', async () => {
@@ -249,4 +280,23 @@ it('offers a retry after a network error', async () => {
   })
   await userEvent.click(retry)
   expect(await screen.findByText('No Data')).toBeVisible()
+})
+
+it('offers a retry when the supplier model catalog fails', async () => {
+  const get = mockResponses({
+    '/api/pricing/suppliers/Acme': { success: true, data: supplier('Acme') },
+    '/api/pricing': new AxiosError('Network Error'),
+  })
+  renderPage('/suppliers/Acme')
+  const catalog = within(await screen.findByRole('region', { name: 'Models' }))
+  const retry = await catalog.findByRole('button', { name: 'Retry' })
+  const initialGet = get.getMockImplementation()
+  get.mockImplementation(async (url, config) => {
+    if (url === '/api/pricing') {
+      return { data: { success: true, data: [] } }
+    }
+    return initialGet?.(url, config)
+  })
+  await userEvent.click(retry)
+  expect(await catalog.findByText('No models found')).toBeVisible()
 })

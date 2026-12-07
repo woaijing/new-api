@@ -39,7 +39,6 @@ import {
 } from '@/lib/server-error-message'
 
 import {
-  defaultPaidNote,
   saveSupplierAction,
   supplierAdminKey,
   termsPayload,
@@ -314,7 +313,6 @@ export function PaidDialog({ id, close }: { id: number; close: () => void }) {
               label={t('Note')}
               multiline
               maxLength={2000}
-              placeholder={t('Offline payment confirmed')}
             />
           </>
         ),
@@ -323,7 +321,7 @@ export function PaidDialog({ id, close }: { id: number; close: () => void }) {
           if (transfer) {
             return {
               transfer_number: transfer,
-              note: String(data.get('note')).trim() || defaultPaidNote,
+              note: String(data.get('note')).trim(),
             }
           }
         },

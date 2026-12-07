@@ -13,7 +13,10 @@ import (
 	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
 )
 
-const maxUptimeDays = 30
+const (
+	maxUptimeDays      = 30
+	supplierUptimeDays = 7
+)
 
 type UptimePoint struct {
 	Date         string   `json:"date"`
@@ -23,10 +26,11 @@ type UptimePoint struct {
 }
 
 type UptimeResult struct {
-	ModelName string                   `json:"model_name"`
-	Timezone  string                   `json:"timezone"`
-	Overall   []UptimePoint            `json:"overall"`
-	Groups    map[string][]UptimePoint `json:"groups"`
+	ModelName        string                   `json:"model_name"`
+	Timezone         string                   `json:"timezone"`
+	Overall          []UptimePoint            `json:"overall"`
+	Groups           map[string][]UptimePoint `json:"groups"`
+	GroupUptime7Days map[string]float64       `json:"group_uptime_7d"`
 }
 
 var uptimeCache = struct {
@@ -136,10 +140,11 @@ func QueryUptime(ctx context.Context, name string, days int, groups []string) (U
 	today := siteDay(time.Now())
 	days = min(maxUptimeDays, max(1, days))
 	result := UptimeResult{
-		ModelName: name,
-		Timezone:  today.Location().String(),
-		Overall:   make([]UptimePoint, days),
-		Groups:    make(map[string][]UptimePoint, len(groups)),
+		ModelName:        name,
+		Timezone:         today.Location().String(),
+		Overall:          make([]UptimePoint, days),
+		Groups:           make(map[string][]UptimePoint, len(groups)),
+		GroupUptime7Days: make(map[string]float64, len(groups)),
 	}
 	common.OptionMapRWMutex.RLock()
 	minSamples := max(1, perf_metrics_setting.GetSetting().UptimeMinSamples)
@@ -161,10 +166,21 @@ func QueryUptime(ctx context.Context, name string, days int, groups []string) (U
 		return UptimeResult{}, err
 	}
 	successes := make([]int64, days)
+	weekly := make(map[string]struct{ samples, successes int64 }, len(groups))
+	weekStart := today.AddDate(0, 0, -supplierUptimeDays).Format(time.DateOnly)
 	for _, row := range rows {
 		points, visible := result.Groups[row.Group]
+		if row.ModelName == "" || !visible {
+			continue
+		}
+		if row.Date >= weekStart {
+			total := weekly[row.Group]
+			total.samples += row.SampleCount
+			total.successes += row.SuccessCount
+			weekly[row.Group] = total
+		}
 		i, inWindow := dateIndex[row.Date]
-		if row.ModelName == "" || !visible || !inWindow {
+		if !inWindow {
 			continue
 		}
 		points[i].SampleCount = row.SampleCount
@@ -174,6 +190,11 @@ func QueryUptime(ctx context.Context, name string, days int, groups []string) (U
 		}
 		result.Overall[i].SampleCount += row.SampleCount
 		successes[i] += row.SuccessCount
+	}
+	for group, total := range weekly {
+		if rate := uptimeRate(total.successes, total.samples, minSamples); rate != nil {
+			result.GroupUptime7Days[group] = *rate
+		}
 	}
 	for i := range result.Overall {
 		point := &result.Overall[i]
@@ -196,7 +217,7 @@ func SupplierUptime7Days(ctx context.Context, group string) (*float64, error) {
 	err := model.DB.WithContext(ctx).Model(&model.PerfMetricDaily{}).
 		Select("COALESCE(SUM(success_count), 0) AS success_count, COALESCE(SUM(sample_count), 0) AS sample_count").
 		Where(map[string]any{"group": group, "timezone": today.Location().String()}).
-		Where("date >= ? AND date < ?", today.AddDate(0, 0, -7).Format(time.DateOnly), today.Format(time.DateOnly)).
+		Where("date >= ? AND date < ?", today.AddDate(0, 0, -supplierUptimeDays).Format(time.DateOnly), today.Format(time.DateOnly)).
 		Scan(&totals).Error
 	if err != nil {
 		return nil, err
@@ -204,8 +225,12 @@ func SupplierUptime7Days(ctx context.Context, group string) (*float64, error) {
 	common.OptionMapRWMutex.RLock()
 	minSamples := max(1, perf_metrics_setting.GetSetting().UptimeMinSamples)
 	common.OptionMapRWMutex.RUnlock()
-	if totals.SampleCount < minSamples {
-		return nil, nil
+	return uptimeRate(totals.SuccessCount, totals.SampleCount, minSamples), nil
+}
+
+func uptimeRate(successes, samples, minSamples int64) *float64 {
+	if samples < minSamples {
+		return nil
 	}
-	return sampleRatio(totals.SuccessCount, totals.SampleCount), nil
+	return sampleRatio(successes, samples)
 }

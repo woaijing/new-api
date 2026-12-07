@@ -102,6 +102,7 @@ function renderPanel(
           success: true,
           data: {
             overall: [],
+            group_uptime_7d: { alpha: 0.625 },
             groups: {
               alpha: [
                 { date: '2026-12-05', uptime_rate: 0, sample_count: 20 },
@@ -354,7 +355,7 @@ it('omits a strategy badge when no visible supplier was returned as preferred', 
   ).not.toBeInTheDocument()
 })
 
-it('shows a sample-weighted weekly rate and marks missing rates as insufficient', async () => {
+it('shows the server weekly rate and marks missing rates as insufficient', async () => {
   const { get } = renderPanel()
   const table = await screen.findByRole('table', { name: 'Suppliers' })
   const headers = within(table).getAllByRole('columnheader')
@@ -364,7 +365,9 @@ it('shows a sample-weighted weekly rate and marks missing rates as insufficient'
   const alpha = within(table).getByRole('row', { name: /Alpha/ })
   const beta = within(table).getByRole('row', { name: /Beta/ })
   await waitFor(() =>
-    expect(within(alpha).getAllByRole('cell')[column]).toHaveTextContent('75%')
+    expect(within(alpha).getAllByRole('cell')[column]).toHaveTextContent(
+      '62.5%'
+    )
   )
   expect(within(beta).getAllByRole('cell')[column]).toHaveTextContent(
     'Insufficient data'

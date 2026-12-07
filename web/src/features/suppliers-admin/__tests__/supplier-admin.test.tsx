@@ -129,7 +129,7 @@ it('blocks a blank transfer reference and submits a trimmed reference after corr
     expect(request).toHaveBeenCalledWith(
       expect.objectContaining({
         url: '/api/admin/suppliers/withdrawals/5/paid',
-        data: { transfer_number: 'TX-500', note: 'Offline payment confirmed' },
+        data: { transfer_number: 'TX-500', note: '' },
       })
     )
   )

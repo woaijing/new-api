@@ -153,7 +153,7 @@ func CreateSupplierWithdrawal(db *gorm.DB, supplierID int, quota int64, key stri
 func ReviewSupplierWithdrawal(db *gorm.DB, id int64, actorID int, paid bool, transfer, note string) (SupplierWithdrawal, error) {
 	var withdrawal SupplierWithdrawal
 	transfer, note = strings.TrimSpace(transfer), strings.TrimSpace(note)
-	if len(transfer) > 128 || len(note) > 2000 || note == "" || paid != (transfer != "") {
+	if len(transfer) > 128 || len(note) > 2000 || (!paid && note == "") || paid != (transfer != "") {
 		return withdrawal, ErrSupplierTerms
 	}
 	status, kind := "rejected", "withdrawal_release"

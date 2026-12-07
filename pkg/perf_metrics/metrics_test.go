@@ -500,6 +500,7 @@ func TestPostgresDailyUptimeAndCacheHitRate(t *testing.T) {
 		bucket         time.Time
 		count, success int64
 	}{
+		{yesterday.Add(-2 * 24 * time.Hour), 5, 0},
 		{yesterday.Add(-time.Hour), 200, 200},
 		{yesterday, 19, 19},
 		{today.Add(-time.Hour), recorded.requestCount, recorded.successCount},
@@ -557,7 +558,18 @@ func TestPostgresDailyUptimeAndCacheHitRate(t *testing.T) {
 	rate, err := SupplierUptime7Days(ctx, "t38-supplier")
 	require.NoError(t, err)
 	require.NotNil(t, rate)
-	assert.Equal(t, 219.0/220, *rate)
+	assert.Equal(t, 219.0/225, *rate)
+	assert.Equal(t, map[string]float64{"t38-supplier": 219.0 / 225}, result.GroupUptime7Days)
+
+	// The cached rows serve different chart windows even with no usable SQL context.
+	warm, err := QueryUptime(canceled, info.OriginModelName, 7, []string{"t38-supplier", "missing"})
+	require.NoError(t, err)
+	assert.Equal(t, result.GroupUptime7Days, warm.GroupUptime7Days)
+	assert.EqualValues(t, 5, warm.Groups["t38-supplier"][4].SampleCount)
+	assert.True(t, warm.Groups["t38-supplier"][4].Insufficient)
+	assert.Nil(t, warm.Groups["t38-supplier"][4].UptimeRate)
+	assert.NotEqual(t, 219.0/220, warm.GroupUptime7Days["t38-supplier"])
+	t.Logf("weekly availability %d/%d = %.6f, excluding low-sample dates = %.6f", 219, 225, *rate, 219.0/220)
 
 	oldDate := today.AddDate(0, 0, -401)
 	require.NoError(t, db.Create(&model.PerfMetricDaily{Date: oldDate.Format(time.DateOnly), Timezone: today.Location().String(), ModelName: "t38-expired", Group: "a"}).Error)
