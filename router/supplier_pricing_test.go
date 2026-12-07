@@ -39,6 +39,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
@@ -93,7 +94,7 @@ func TestSupplierPricingPostgreSQL(t *testing.T) {
 	const tokenModel, callModel, exprModel = "t29-token", "t29-call", "t29-expr"
 	const alias = "t29-token@temperature:0.2"
 	const ratiosKey = ratio_setting.GroupModelRatioOption
-	keys := []string{ratiosKey, model.SupplierOnboardingOption}
+	keys := []string{ratiosKey, model.SupplierOnboardingOption, "GroupRatio"}
 	var previous []model.Option
 	require.NoError(t, db.Where("key IN ?", keys).Find(&previous).Error)
 	t.Cleanup(func() {
@@ -105,9 +106,9 @@ func TestSupplierPricingPostgreSQL(t *testing.T) {
 	options := []model.Option{
 		{Key: ratiosKey, Value: `{"t29-b":{"t29-other":0.5}}`},
 		{Key: model.SupplierOnboardingOption, Value: `{}`},
+		{Key: "GroupRatio", Value: `{"default":1,"t29-a":1.25,"t29-b":1}`},
 	}
 	require.NoError(t, db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&options).Error)
-	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"t29-a":1,"t29-b":1}`))
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"t29-token":2,"t29-other":1,"t29-disabled":1}`))
 	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"t29-call":0.0001}`))
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
@@ -191,6 +192,36 @@ func TestSupplierPricingPostgreSQL(t *testing.T) {
 		return entry.Value
 	}
 	initial := ratios()
+	// Probe the same row from another connection while the writer is still
+	// resolving models, before an UPDATE could acquire the lock itself.
+	probedLock := false
+	require.NoError(t, model.UpdateSupplierModelRatios(b.ID, bUser.Id, "",
+		map[string]*float64{"t29-other": new(0.5)}, func(name string) (string, bool) {
+			probedLock = true
+			var option model.Option
+			err := db.Clauses(clause.Locking{Strength: "UPDATE", Options: "NOWAIT"}).
+				Where(&model.Option{Key: ratiosKey}).Take(&option).Error
+			var pgErr *pgconn.PgError
+			if assert.ErrorAs(t, err, &pgErr) {
+				assert.Equal(t, "55P03", pgErr.Code)
+			}
+			return name, true
+		}))
+	require.True(t, probedLock)
+	check(http.MethodPut, "/api/option/", adminToken,
+		`{"key":"group_ratio_setting.group_model_ratio","value":"{}"}`, http.StatusConflict)
+
+	// Changing the site defaults changes the inherited limit without
+	// narrowing a supplier's explicit override.
+	onboarding := db.Model(&model.Option{}).Where(&model.Option{Key: model.SupplierOnboardingOption})
+	require.NoError(t, onboarding.Update("value", `{"ratio_min":0.6,"ratio_max":1}`).Error)
+	for _, ratio := range []string{"0.5", "1.1"} {
+		check(http.MethodPut, pricing, aToken, `{"ratios":{"t29-token":`+ratio+`}}`, http.StatusBadRequest)
+	}
+	// The current 0.5 is outside the new defaults but valid for supplier B.
+	check(http.MethodPut, pricing, bToken, `{"ratios":{"t29-other":0.5}}`, http.StatusOK)
+	require.NoError(t, onboarding.Update("value", "{}").Error)
+	require.JSONEq(t, initial, ratios())
 	check(http.MethodGet, pricing, "", "", http.StatusUnauthorized)
 	check(http.MethodPut, pricing, customerToken, `{"ratios":{"t29-token":1}}`, http.StatusForbidden)
 	for _, tc := range []struct{ token, body, model, reason string }{
@@ -209,6 +240,7 @@ func TestSupplierPricingPostgreSQL(t *testing.T) {
 		assert.Equal(t, tc.reason, payload["reason"])
 	}
 	check(http.MethodPut, pricing, aToken, `{"group_name":"t29-b","ratios":{"t29-other":1}}`, http.StatusBadRequest)
+	check(http.MethodPut, pricing, aToken, `{"group_name":"t29-b","ratios":{"t29-token":1}}`, http.StatusBadRequest)
 	assert.JSONEq(t, initial, ratios())
 
 	quote := check(http.MethodGet, pricing, aToken, "", http.StatusOK)
@@ -226,7 +258,7 @@ func TestSupplierPricingPostgreSQL(t *testing.T) {
 	var names []string
 	for _, row := range response.Data {
 		names = append(names, row.Name)
-		assert.Equal(t, 1.0, row.Ratio)
+		assert.Equal(t, 1.25, row.Ratio)
 		assert.Equal(t, row.Ratio, row.UserPrice.Ratio)
 		if row.Name == alias {
 			assert.Equal(t, 2.0, row.UserPrice.Base.ModelRatio)
@@ -286,6 +318,18 @@ func TestSupplierPricingPostgreSQL(t *testing.T) {
 		assert.Equal(t, want, before.Quota-after.Quota, "wallet debit for %s", name)
 		t.Logf("model %s, multiplier %g, tokens %d, settled quota %d", name, price.GroupRatioInfo.GroupRatio, tokens, before.Quota-after.Quota)
 	}
+	published := ratio_setting.GetGroupRatioSetting().GroupModelRatio.Snapshot()
+	for _, price := range []struct {
+		group, model string
+		ratio        float64
+	}{
+		{groupA, tokenModel, 3}, {groupA, callModel, 2},
+		{groupA, exprModel, 2}, {groupB, "t29-other", 1.5},
+	} {
+		ratio, ok := published.Get(price.group, price.model)
+		assert.True(t, ok, "%s/%s", price.group, price.model)
+		assert.Equal(t, price.ratio, ratio)
+	}
 	charge(alias, 100, 600)
 	charge(callModel, 100, 100)
 	charge(exprModel, 100, 400)
@@ -294,9 +338,22 @@ func TestSupplierPricingPostgreSQL(t *testing.T) {
 	charge(callModel, 1, 0)
 	charge(exprModel, 1, 0)
 	check(http.MethodPut, pricing, aToken, `{"ratios":{"t29-token":null}}`, http.StatusOK)
-	charge(tokenModel, 1, 2)
+	charge(tokenModel, 2, 5)
+	var groupOption model.Option
+	require.NoError(t, db.Take(&groupOption, &model.Option{Key: "GroupRatio"}).Error)
+	assert.JSONEq(t, `{"default":1,"t29-a":1.25,"t29-b":1}`, groupOption.Value)
+	assert.JSONEq(t, `{"t29-a":{"t29-call":0.001,"t29-expr":0.001},"t29-b":{"t29-other":1.5}}`, ratios())
+	// A large enough request distinguishes a surviving low multiplier
+	// from fallback to the group multiplier despite integer rounding.
+	charge(callModel, 100, 0)
+	charge(exprModel, 100, 0)
 
 	require.NoError(t, db.Model(&a).Update("status", model.SupplierSuspended).Error)
+	// State can change after middleware authorizes a request.
+	require.ErrorIs(t, model.UpdateSupplierModelRatios(a.ID, aUser.Id, "",
+		map[string]*float64{exprModel: new(1.0)}, func(name string) (string, bool) {
+			return name, true
+		}), model.ErrSupplierForbidden)
 	check(http.MethodPut, pricing, aToken, `{"ratios":{"t29-expr":1}}`, http.StatusForbidden)
 	check(http.MethodGet, pricing, aToken, "", http.StatusOK)
 	check(http.MethodGet, adminHistory, aToken, "", http.StatusForbidden)
@@ -332,6 +389,23 @@ func TestSupplierPricingPostgreSQL(t *testing.T) {
 	require.NotNil(t, aHistory[0].OldRatio)
 	assert.Equal(t, 0.001, *aHistory[0].OldRatio)
 	assert.Nil(t, aHistory[0].NewRatio)
+	type priceChange struct {
+		model, actor string
+		old, next    *float64
+	}
+	changes := make([]priceChange, 0, len(aHistory))
+	for _, row := range aHistory {
+		changes = append(changes, priceChange{row.Model, row.ActorType, row.OldRatio, row.NewRatio})
+	}
+	assert.ElementsMatch(t, []priceChange{
+		{tokenModel, "supplier", nil, new(3.0)},
+		{callModel, "supplier", nil, new(2.0)},
+		{exprModel, "admin", nil, new(2.0)},
+		{tokenModel, "supplier", new(3.0), new(0.001)},
+		{callModel, "supplier", new(2.0), new(0.001)},
+		{exprModel, "supplier", new(2.0), new(0.001)},
+		{tokenModel, "supplier", new(0.001), nil},
+	}, changes)
 	bHistory := readHistory(pricing+"/history", bToken)
 	require.Len(t, bHistory, 1)
 	assert.Equal(t, b.ID, bHistory[0].SupplierID)
