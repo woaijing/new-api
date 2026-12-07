@@ -30,9 +30,11 @@ import {
   getSuccessRateDotClass,
   getSuccessRateTextClass,
 } from '@/features/performance-metrics/lib/format'
+import { formatNumber } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
 import { aggregateUptime, type UptimeDayPoint } from '../lib/mock-stats'
+import type { DailyUptime } from './model-details-data'
 
 // ---------------------------------------------------------------------------
 // Uptime sparkline
@@ -205,6 +207,64 @@ export function UptimeStatusRow(props: {
           {formatUptimePct(summary.uptime_pct)} {t('overall')}
         </span>
       </div>
+    </div>
+  )
+}
+
+export function DailyUptimeBars(props: {
+  series: DailyUptime[]
+  locale?: string
+}) {
+  const { t } = useTranslation()
+  const hasInsufficientDays = props.series.some(
+    (day) => day.insufficient || day.uptime_rate == null
+  )
+  return (
+    <div className='space-y-2'>
+      <ul aria-label={t('Last 30 days uptime')} className='flex gap-1'>
+        {props.series.map((day) => {
+          const rate = day.insufficient ? undefined : day.uptime_rate
+          const label =
+            rate == null
+              ? t('Insufficient data')
+              : t('{{value}}%', {
+                  value: formatNumber(rate * 100, props.locale),
+                })
+          return (
+            <li key={day.date} className='min-w-0 flex-1'>
+              <Tooltip>
+                <TooltipTrigger
+                  aria-label={`${day.date} · ${label}`}
+                  className='bg-muted flex h-12 w-full items-end rounded-sm'
+                >
+                  {rate != null && (
+                    <span
+                      aria-hidden='true'
+                      className={cn(
+                        'min-h-0.5 w-full rounded-sm',
+                        getSuccessRateDotClass(rate * 100)
+                      )}
+                      style={{ height: `${rate * 100}%` }}
+                    />
+                  )}
+                </TooltipTrigger>
+                <TooltipContent>
+                  {day.date} · {label}
+                </TooltipContent>
+              </Tooltip>
+            </li>
+          )
+        })}
+      </ul>
+      {hasInsufficientDays && (
+        <p className='text-muted-foreground flex items-center gap-2 text-xs'>
+          <span
+            aria-hidden='true'
+            className='bg-muted size-3 rounded-sm border'
+          />
+          {t('Insufficient data')}
+        </p>
+      )}
     </div>
   )
 }
