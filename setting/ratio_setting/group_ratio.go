@@ -36,15 +36,26 @@ type GroupModelRatios struct {
 	ratios *atomic.Pointer[map[string]map[string]float64]
 }
 
+// GroupModelRatioSnapshot is an immutable view of one published option version.
+type GroupModelRatioSnapshot struct {
+	ratios map[string]map[string]float64
+}
+
+func (m GroupModelRatios) Snapshot() GroupModelRatioSnapshot {
+	if m.ratios != nil {
+		if snapshot := m.ratios.Load(); snapshot != nil {
+			return GroupModelRatioSnapshot{ratios: *snapshot}
+		}
+	}
+	return GroupModelRatioSnapshot{}
+}
+
 func (m GroupModelRatios) Get(group, model string) (float64, bool) {
-	if m.ratios == nil {
-		return 0, false
-	}
-	snapshot := m.ratios.Load()
-	if snapshot == nil {
-		return 0, false
-	}
-	ratio, ok := (*snapshot)[group][model]
+	return m.Snapshot().Get(group, model)
+}
+
+func (s GroupModelRatioSnapshot) Get(group, model string) (float64, bool) {
+	ratio, ok := s.ratios[group][model]
 	return ratio, ok
 }
 

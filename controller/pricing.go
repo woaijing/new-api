@@ -93,6 +93,7 @@ func GetPricing(c *gin.Context) {
 	}
 
 	groupModelRatio := make(map[string]map[string]float64)
+	snapshot := ratio_setting.GetGroupRatioSetting().GroupModelRatio.Snapshot()
 	for i, item := range pricing {
 		billingModelName := service.ResolveBillingModelName(item.ModelName)
 		pricing[i] = publicPricingModel(item, billingModelName)
@@ -100,7 +101,7 @@ func GetPricing(c *gin.Context) {
 			if _, visible := suppliers[group]; !visible {
 				continue
 			}
-			resolved := service.ResolveGroupRatio(userGroup, group, billingModelName)
+			resolved := service.ResolveGroupRatioWithSnapshot(userGroup, group, billingModelName, snapshot)
 			if resolved.Source != "group_model" {
 				continue
 			}

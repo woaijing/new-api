@@ -34,7 +34,7 @@ func lockSupplierOptions(tx *gorm.DB, keys []string) (map[string]string, error) 
 	for _, key := range keys {
 		var initial string
 		switch key {
-		case SupplierOnboardingOption:
+		case SupplierOnboardingOption, ratio_setting.GroupModelRatioOption:
 			initial = "{}"
 		case supplierAutoGroups:
 			initial = setting.AutoGroups2JsonString()

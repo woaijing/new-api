@@ -55,3 +55,18 @@
 明细行包含 `created_at`、`request_id`、`user_id`、`model_name`、`prompt_tokens`、`completion_tokens`、`quota`、`use_time`、`is_stream`、`type`、`channel_id`、`channel_name` 和 `other`。`type` 的值为消费 2、错误 5、退款 6。`use_time` 沿用日志的秒单位。`other` 只可能包含数值型 `cache_tokens`、`cache_creation_tokens`，零值省略。
 
 统计行包含 `day`（UTC 午夜的 Unix 秒）、`model_name`、`request_count`、`success_count`、`prompt_tokens`、`completion_tokens`、`quota`、`success_rate`、`avg_use_time`（秒）和 `revenue`。统计按消费和错误日志行计数，消费行算成功，退款不参与统计。同一请求如留下多条消费或错误日志，会逐行计数。收入暂为 `null`，由 T30 汇总表后续接入。
+
+## 供应商定价
+
+| 方法 | 路径 | 请求及返回 |
+| --- | --- | --- |
+| GET | `/api/supplier/pricing` | 返回当前分组有启用渠道及基准价的模型。每项含目录模型名 `model_name`、计费键 `billing_model_name`、`base_price`、`model_ratio`（未设置时为 `null`）、`current_ratio`、`ratio_min`、`ratio_max` 和 `user_price`。 |
+| PUT | `/api/supplier/pricing` | 提交 `{"ratios":{"model-a":0.5,"model-b":null}}`。模型名及其计费键均可使用，同一批中不能同时传入指向同一个计费键的不同名字。传 `null` 删除独立倍率。暂停时返回 403。 |
+| GET | `/api/supplier/pricing/history` | 返回自己的改价记录，支持 `p`、`page_size`，按 ID 倒序。 |
+| GET | `/api/admin/suppliers/pricing/history` | 需要 `supplier:read`，按同样格式查询所有供应商记录。 |
+
+供应商接口使用 `profile:read` 或 `profile:write`。报价沿用市场接口的基准价结构和有效倍率，`user_price` 为 `{base, ratio}`。表达式由实际请求决定命中分支。此报价按未配置用户专属倍率的用户计算，有专属倍率的用户沿用现有市场和计价优先级。若移除独立倍率，则分组倍率重新生效。越界时返回 HTTP 400、`SUPPLIER_INVALID`、对应的 `model`、`reason: "ratio_out_of_bounds"` 和上下限，数据库中的整批价格及历史保持原样。不可编辑模型和同一计费键重复出现分别返回 `model_not_available` 和 `duplicate_billing_model`。
+
+历史包含 `supplier_id`、`group_name`、`model`、`old_ratio`、`new_ratio`、`actor_id`、`actor_type`、`created_at`、`ip`。倍率字段为 `null` 表示没有单独设置。成功的改价和相应历史在同一事务内提交，重复设置相同值不增加记录。
+
+站方仍通过 `PUT /api/option/` 保存 `group_ratio_setting.group_model_ratio`，并提交从 `GET /api/option/` 读到的原始选项字符串 `expected_value`。服务端在事务内合并不同模型的并发修改。若同一模型的修改发生冲突，返回 HTTP 409 和 `SUPPLIER_OPTION_CHANGED`，站方须重新读取并确认。站方停用单独倍率或设置零倍率仍沿用原校验规则。提交后本节点发布完整倍率快照，其他节点通过选项变更通知或周期同步更新。

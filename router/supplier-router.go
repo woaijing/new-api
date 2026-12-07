@@ -18,6 +18,10 @@ func registerSupplierRoutes(api *gin.RouterGroup) {
 	self.GET("/logs", append(middleware.SupplierAuth(false), controller.GetSupplierLogs)...)
 	self.GET("/stats", append(middleware.SupplierAuth(false), controller.GetSupplierStats)...)
 
+	self.GET("/pricing", append(middleware.SupplierAuth(false), controller.GetSupplierPricing)...)
+	self.PUT("/pricing", append(middleware.SupplierAuth(true), controller.PutSupplierPricing)...)
+	self.GET("/pricing/history", append(middleware.SupplierAuth(false), controller.ListSupplierPriceChanges)...)
+
 	admin := api.Group("/admin/suppliers", middleware.DisableCache(), middleware.AdminAuth())
 	handlePermissionRoute(admin, http.MethodGet, "", authz.SupplierRead, controller.ListSuppliers)
 	handlePermissionRoute(admin, http.MethodGet, "/:id", authz.SupplierRead, controller.GetSupplier)
@@ -26,4 +30,5 @@ func registerSupplierRoutes(api *gin.RouterGroup) {
 	handlePermissionRoute(admin, http.MethodPost, "/:id/suspend", authz.SupplierWrite, controller.SuspendSupplier)
 	handlePermissionRoute(admin, http.MethodPost, "/:id/resume", authz.SupplierWrite, controller.ResumeSupplier)
 	handlePermissionRoute(admin, http.MethodPut, "/:id", authz.SupplierWrite, controller.PutSupplier)
+	handlePermissionRoute(admin, http.MethodGet, "/pricing/history", authz.SupplierRead, controller.ListAdminSupplierPriceChanges)
 }

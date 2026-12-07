@@ -189,13 +189,21 @@ func GetUserGroupRatio(userGroup, group string) float64 {
 
 // ResolveGroupRatio selects the effective billing multiplier for a supplier and model.
 func ResolveGroupRatio(userGroup, group, modelName string) types.GroupRatioInfo {
+	return ResolveGroupRatioWithSnapshot(userGroup, group, modelName, ratio_setting.GetGroupRatioSetting().GroupModelRatio.Snapshot())
+}
+
+func ResolveGroupRatioWithSnapshot(userGroup, group, modelName string, snapshot ratio_setting.GroupModelRatioSnapshot) types.GroupRatioInfo {
 	if ratio, ok := ratio_setting.GetGroupGroupRatio(userGroup, group); ok {
 		return types.GroupRatioInfo{
 			GroupRatio: ratio, GroupSpecialRatio: ratio, HasSpecialRatio: true, Source: "user_group",
 		}
 	}
+	return ResolveSupplierGroupRatioWithSnapshot(group, modelName, snapshot)
+}
+
+func ResolveSupplierGroupRatioWithSnapshot(group, modelName string, snapshot ratio_setting.GroupModelRatioSnapshot) types.GroupRatioInfo {
 	if modelName != "" {
-		if ratio, ok := ratio_setting.GetGroupRatioSetting().GroupModelRatio.Get(group, modelName); ok && ratio_setting.ContainsGroupRatio(group) {
+		if ratio, ok := snapshot.Get(group, modelName); ok && ratio_setting.ContainsGroupRatio(group) {
 			return types.GroupRatioInfo{GroupRatio: ratio, GroupSpecialRatio: -1, Source: "group_model"}
 		}
 	}

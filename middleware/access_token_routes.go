@@ -63,12 +63,15 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/verify":                    accessTokenAnyRule,
 
 	// router/supplier-router.go: /api/supplier
-	"POST /api/supplier/apply":      accessTokenScopeRule("profile:write"),
-	"GET /api/supplier/application": accessTokenScopeRule("profile:read"),
-	"GET /api/supplier/self":        accessTokenScopeRule("profile:read"),
-	"PUT /api/supplier/profile":     accessTokenScopeRule("profile:write"),
-	"GET /api/supplier/logs":        accessTokenScopeRule("profile:read"),
-	"GET /api/supplier/stats":       accessTokenScopeRule("profile:read"),
+	"POST /api/supplier/apply":          accessTokenScopeRule("profile:write"),
+	"GET /api/supplier/application":     accessTokenScopeRule("profile:read"),
+	"GET /api/supplier/self":            accessTokenScopeRule("profile:read"),
+	"PUT /api/supplier/profile":         accessTokenScopeRule("profile:write"),
+	"GET /api/supplier/logs":            accessTokenScopeRule("profile:read"),
+	"GET /api/supplier/stats":           accessTokenScopeRule("profile:read"),
+	"GET /api/supplier/pricing":         accessTokenScopeRule("profile:read"),
+	"PUT /api/supplier/pricing":         accessTokenScopeRule("profile:write"),
+	"GET /api/supplier/pricing/history": accessTokenScopeRule("profile:read"),
 
 	// router/api-router.go: /api/user (self)
 	"GET /api/user/sessions":                       accessTokenSessionRule,
@@ -294,6 +297,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/models/sync_upstream":        accessTokenScopeRule("model:write"),
 	"POST /api/models/delete":               accessTokenScopeRule("model:write"),
 	"GET /api/models/missing":               accessTokenScopeRule("model:read"),
+	"GET /api/models/catalog-options":       accessTokenScopeRule("model:read"),
 	"GET /api/models/square_usage":          accessTokenScopeRule("log:read"),
 	"GET /api/models/":                      accessTokenScopeRule("model:read"),
 	"GET /api/models/search":                accessTokenScopeRule("model:read"),
