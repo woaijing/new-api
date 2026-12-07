@@ -42,6 +42,29 @@ docker run -d --name gateway --restart unless-stopped --stop-timeout 130 \
   -p "${PRIVATE_BIND_IP}:3000:3000" "$GATEWAY_IMAGE"
 ```
 
+## 升级顺序
+
+先备份主库和独立日志库。从代理摘除网关并等待存量请求结束，停止旧进程。先用新镜像启动唯一的主节点。Compose 示例执行以下命令，多机部署在各自宿主机按同样顺序操作。
+
+```sh
+dc stop nginx gateway-b gateway-c gateway-a
+dc build gateway-a
+dc up -d --wait gateway-a
+curl -fsS http://127.0.0.1:13001/api/status
+dc logs --tail 100 gateway-a
+psql "$PG_DSN" -X -v ON_ERROR_STOP=1 -c 'SELECT supplier_id, supplier_admin_disabled, supplier_revision FROM channels LIMIT 0'
+psql "$LOG_PG_DSN" -X -v ON_ERROR_STOP=1 -c 'SELECT supplier_settled FROM logs LIMIT 0'
+```
+
+`PG_DSN` 和 `LOG_PG_DSN` 是从执行端可访问的主库与实际日志库地址。同库时用同一个地址。确认状态接口返回目标提交，日志没有迁移失败，且查询能读到新列。主节点健康检查在启动迁移成功后才可通过。从节点跳过迁移，提前接入旧模式的渠道写入会回滚。任一门禁失败时保持从节点和代理停止。门禁通过后，执行：
+
+```sh
+dc up -d --wait gateway-b gateway-c
+dc up -d --wait nginx
+```
+
+确认三个节点的提交一致，再恢复代理流量。完整隔离库复验见 [SV25](server-checklist.md#sv25-升级顺序与迁移门禁)。
+
 ## 节点职责
 
 | 职责 | 节点 | 依据 |

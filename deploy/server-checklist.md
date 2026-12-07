@@ -505,3 +505,417 @@ mock_stats "$MULTI_MOCK"
 ```
 
 **通过** 客户端 HTTP 200，两组假上游各命中一次，两组快照请求数各加 1，首选成功率下降。对照 `avg_latency_ms` 与直接命中备选的基线，备选样本不含首选的约 1 秒等待。另保持首选渠启用、不摘除地重放，按本轮假上游实际尝试数核对指标增量。如果快照尚未更新，完成下一次刷新后再比对。热路径完整回归沿用 SV14 的真实 Redis 和专用空 PostgreSQL 命令。
+
+## SV17 供应商入驻、渠道探测与实际转发
+
+**前置** 用两个健康节点、隔离库和默认行为的假上游。首次执行用尚无供应商申请的空库。以下各节沿用 SV01 前定义的变量和函数，短期 JWT 过期后用 `dashboard_login` 刷新。T23 的 `SUPPLIER` 仍指原站方分组，新的入驻供应商用 `SUPPLIER_GROUP`。
+
+```bash
+GATEWAY="$A" MOCK_BASE=http://mock:9000 SEED_ENV="$SEED_ENV" \
+  CONFIRM_TEST_PAYMENT_TERMS=yes ROOT_PASSWORD="$ROOT_PASSWORD" TEST_PASSWORD="$TEST_PASSWORD" \
+  bash deploy/testkit/seed.sh
+source "$SEED_ENV"
+sup_api() {
+  curl -fsS -H "Authorization: Bearer $SUPPLIER_ACCESS" -H "New-Api-User: $SUPPLIER_USER_ID" "$@"
+}
+sup_status() {
+  curl -sS -w '%{http_code}\n' -o "$1" -H "Authorization: Bearer $SUPPLIER_ACCESS" \
+    -H "New-Api-User: $SUPPLIER_USER_ID" "${@:2}"
+}
+sv_option() {
+  root_api -X PUT --json "$(jq -nc --arg k "$1" --arg v "$2" '{key:$k,value:$v}')" \
+    "$A/api/option/" | jq -e '.success'
+}
+sup_path="/api/supplier/channels/$SUPPLIER_CHANNEL_ID"
+admin_sup="$A/api/admin/suppliers/$SUPPLIER_ID"
+sup_api "$A/api/supplier/self" | jq -e --arg g "$SUPPLIER_GROUP" '.data.status == "active" and .data.group_name == $g'
+root_api "$admin_sup" | jq -e --argjson u "$SUPPLIER_USER_ID" '.data.user_id == $u and .data.status == "active"'
+mock_set "$SUPPLIER_MOCK" '{}'
+mock_reset "$SUPPLIER_MOCK"
+result=$(relay "$A" "$SUPPLIER_KEY" sv17)
+printf '%s\n' "$result"
+[[ $result == "200 "* ]]
+mock_stats "$SUPPLIER_MOCK" | jq -e '.by_path["/v1/chat/completions"] == 1'
+```
+
+再次执行同一段种子命令，对比两次输出的夹具 ID 和同一比对窗口的对象数。用浏览器以 `SUPPLIER_USER` 登录 `/supplier/overview`、`/supplier/channels`，确认本人资料和启用状态。另用一个普通测试账号在申请页提交，管理员在 `/suppliers-admin` 驳回后重提，先用 `GROUP` 复验重名冲突，再用自动分组批准。该账号新建临时渠道时使用 `$MOCK_BASE/s/$SUPPLIER_MOCK` 与 `$SUPPLIER_MOCK_KEY`。确认初始停用，将该假身份设置为持续返回 503，启用探测失败后仍停用，恢复为 `{}` 再启用。测试结束删除临时渠道，避免影响其他项目。用只读与无读权限的管理员分别检查列表、写按钮、侧栏和直达 `/403`。在 `/system-settings/billing/suppliers` 保存两组抽成与倍率设置并刷新，随后恢复。
+
+**通过** 首次种子申请、批准、探测并启用，重复执行复用相同 ID，正常转发返回 200 且计数加一。权限、重提和探测失败符合上述结果。
+
+**失败先查** 申请开关、供应商状态、渠道类型、隔离假上游的精确主机豁免、固定分组权限及探测 HTTP 状态。
+
+## SV18 改价、历史和实扣
+
+**前置** SV17 已通过。只用种子钱包账号串行发请求，固定分组且无用户等级覆盖。节点 A 负责写入，B 负责复验传播。
+
+```bash
+ratio_body() { jq -nc --arg m "$MODEL" --argjson ratio "$1" '{ratios:{($m):$ratio}}'; }
+set_ratio() {
+  sup_api -X PUT --json "$(ratio_body "$1")" "$A/api/supplier/pricing" | jq -e '.success'
+}
+quote_ratio() {
+  sup_api "$1/api/supplier/pricing" |
+    jq -er --arg m "$MODEL" '.data[] | select(.model_name == $m) | .current_ratio'
+}
+wallet_quota() { root_api "$A/api/user/$USER_ID" | jq -er '.data.quota'; }
+relay_log() {
+  local rid
+  rid=$(awk 'tolower($1)=="x-oneapi-request-id:" {gsub(/\r/,"",$2); print $2}' "$1.headers")
+  test -n "$rid" && root_api "$A/api/log/?type=2&request_id=$rid"
+}
+check_charge() {
+  local before after
+  before=$(wallet_quota)
+  local result
+  result=$(relay "$1" "$SUPPLIER_KEY" "$2")
+  printf '%s\n' "$result"
+  [[ $result == "200 "* ]]
+  after=$(wallet_quota)
+  test "$((before-after))" = "$4"
+  # 批写通常很快。日志未可见时重试这条只读查询。
+  sleep 2
+  relay_log "$2" | jq -e --argjson delta "$((before-after))" \
+    --argjson ch "$SUPPLIER_CHANNEL_ID" --argjson r "$3" '
+      .data.items | length == 1 and
+      (.[0] | .channel == $ch and .quota == $delta and (.other | fromjson | .group_ratio) == $r)'
+  printf 'wallet delta=%s\n' "$((before-after))"
+}
+(
+  set -e
+  trap 'set_ratio "$SUPPLIER_RATIO"' EXIT
+  set_ratio 1
+  check_charge "$A" sv18-base 1 1000
+  set_ratio 1.5
+  test "$(quote_ratio "$A")" = 1.5
+  check_charge "$A" sv18-next 1.5 1500
+  for ((i=0; i<=${SYNC_FREQUENCY:-60}+5; i++)); do
+    [[ $(quote_ratio "$B") != 1.5 ]] || break
+    sleep 1
+  done
+  test "$(quote_ratio "$B")" = 1.5
+  printf 'B converged after about %s seconds\n' "$i"
+  check_charge "$B" sv18-follower 1.5 1500
+  test "$(sup_status sv18-invalid.json -X PUT --json "$(ratio_body 4)" "$A/api/supplier/pricing")" = 400
+  jq -e '.code == "SUPPLIER_INVALID"' sv18-invalid.json
+  test "$(quote_ratio "$A")" = 1.5
+  sup_api "$A/api/supplier/pricing/history" | jq -e --arg m "$MODEL" '
+    any(.data.items[]; .model_name == $m and .new_ratio == 1.5)'
+)
+```
+
+固定价夹具预期倍率为 1 时扣 1,000，1.5 时扣 1,500，页面报价按同一单位换算后与实扣一致。用 `/suppliers-admin/$SUPPLIER_ID` 核对该供应商历史，并将抽成保存为 12.34%，刷新核对后恢复。控制台批量提交越界倍率应在相应行显示错误。用活动供应商和有权访问同一组的 PAT 对照目录、自助报价与供应商起步价。使用单独临时分组移除最后一个普通模型的价格和倍率，关闭自用模式，等缓存更新后起步价应省略。
+
+**失败先查** 固定组、等级覆盖、实际请求 ID、日志刷盘、B 的 Options 修订及市场目录缓存年龄。
+
+## SV19 暂停、停渠、拉黑及热路径
+
+**前置** A/B 共享 PostgreSQL 和 Redis。SV17 已通过，B 可正常选到渠道。夹具钱包和另一账号各有一把固定到 `SUPPLIER_GROUP` 的密钥。以下每种变更在恢复后再执行下一种。
+
+```bash
+supplier_state() { root_api -X POST "$admin_sup/$1" | jq -e '.success'; }
+supplier_channel_state() {
+  root_api -X POST --json "{\"status\":$1}" "$A/api/channel/$SUPPLIER_CHANNEL_ID/status" | jq -e '.success'
+}
+block_supplier_user() {
+  sup_api --json "$(jq -nc --argjson id "$USER_ID" '{user_id:$id}')" "$A/api/supplier/user-blocks" | jq -e '.success'
+}
+unblock_supplier_user() {
+  sup_api -X DELETE "$A/api/supplier/user-blocks/$USER_ID" | jq -e '.success'
+}
+check_supplier_route() {
+  mock_reset "$SUPPLIER_MOCK"
+  relay "$A" "$1" sv19-a
+  relay "$B" "$1" sv19-b
+  mock_stats "$SUPPLIER_MOCK"
+}
+check_supplier_route "$SUPPLIER_KEY"
+supplier_state suspend
+check_supplier_route "$SUPPLIER_KEY"
+sup_api "$A/api/supplier/self" | jq -e '.data.status == "suspended"'
+sup_status sv19-suspended.json -X PUT --json '{"display_name":"fixture"}' "$A/api/supplier/profile"
+relay "$A" "$API_KEY" sv19-house
+supplier_state resume
+check_supplier_route "$SUPPLIER_KEY"
+
+supplier_channel_state 2
+sup_status sv19-enable.json -X POST "$A$sup_path/enable"
+check_supplier_route "$SUPPLIER_KEY"
+supplier_channel_state 1
+sup_api -X POST "$A$sup_path/enable" | jq -e '.data.status == 1'
+check_supplier_route "$SUPPLIER_KEY"
+
+block_supplier_user
+check_supplier_route "$SUPPLIER_KEY"
+check_supplier_route "$SUPPLIER_OTHER_KEY"
+unblock_supplier_user
+check_supplier_route "$SUPPLIER_KEY"
+```
+
+每次变更先测 A，再逐秒重做 B 的请求，记录首次达到新状态的时间。暂停和拉黑后，受影响请求应返回 403。停渠后检查错误与假上游零命中，供应商自行启用应返回 409。B 的配置轮询或缓存刷新可晚于 A，依据 README 的同步周期判定并记录首读。管理员列表中的解除记录须消失，暂停账号的写按钮须禁用。观察同一两秒批次连续两次修改渠道优先级后，每节点的 Channels 主题只重载一次，并看到最终值。
+
+```bash
+root_api "$B/api/system-info/sync"
+sup_api -X PUT --json '{"priority":7}' "$A$sup_path" | jq -e '.success'
+sup_api -X PUT --json '{"priority":8}' "$A$sup_path" | jq -e '.success'
+sleep 6
+root_api "$B/api/system-info/sync"
+sup_api "$B$sup_path" | jq -e '.data.priority == 8'
+```
+
+在独立空回归库和专用 Redis 执行下列命令，预期既有 SQL 预算、批写和故障恢复断言通过。另用实际有 `supplier_id` 的 `SUPPLIER_KEY` 夹具复跑 SV03 的预热 SQL 差值和 SV11 的单故障流程，逐请求核对上下游计数、余额、消费日志、恢复后的积压。先确认单请求基线，沿用 SV08 记录写入增量和延迟。用 `ps -o rss= -p "$NODE_PID"` 对照黑名单全量加载前、加载后和一次周期刷新，记录是否在配置周期内完成。同机容量和延迟仅作指示。
+
+```bash
+TEST_POSTGRES_DSN="$TEST_POSTGRES_DSN" TEST_PERF_POSTGRES_DSN="$TEST_PERF_POSTGRES_DSN" \
+TEST_HOTPATH_REDIS_ADDR="$TEST_HOTPATH_REDIS_ADDR" go test -count=1 -v ./e2e/hotpath
+```
+
+**失败先查** 各节点 Channels 和 Options 的修订、黑名单同步时间、是否存在同组其他渠道，以及 Redis 和 PostgreSQL 可用性。异常退出后先恢复供应商、渠道和拉黑状态。
+
+## SV20 日汇总、周账单、冻结与提现
+
+**前置** 两节点共享 PostgreSQL，设置独立 PostgreSQL 日志库 `LOG_SQL_DSN`，宿主的对应地址为 `LOG_PG_DSN`。用专用空回归库运行时间夹具，另在部署夹具查实际账本。无需推进服务器时钟。
+
+```bash
+TEST_POSTGRES_DSN="$TEST_POSTGRES_DSN" go test -count=1 -v ./model \
+  -run '^TestSupplierSettlement(PostgreSQL|PendingIndexPostgreSQL)$'
+for node in "$A" "$B"; do
+  sup_api "$node/api/supplier/balance" | jq -e '.success and .data'
+  sup_api "$node/api/supplier/settlements" | jq -e '.success and .data'
+done
+psql "$PG_DSN" -X -v ON_ERROR_STOP=1 -v sid="$SUPPLIER_ID" <<'SQL'
+SELECT last_run_day, sealed_before FROM supplier_settlement_clocks;
+SELECT supplier_id, week, count(*) FROM supplier_settlements
+GROUP BY supplier_id, week HAVING count(*) > 1;
+SELECT operation, count(*) FROM supplier_ledger GROUP BY operation HAVING count(*) > 1;
+SELECT sum(available_delta), sum(frozen_delta) FROM supplier_ledger WHERE supplier_id = :sid;
+SELECT source_day, week, quota, settlement_id FROM supplier_usage_adjustments
+WHERE supplier_id = :sid ORDER BY id DESC LIMIT 10;
+SQL
+```
+
+测试使用过去日期和显式 `now` 验证两节点抢跑、周账单封账、上一周仍冻结、再过周界后才可提现，以及迟到退款进入后续账单与原账单不变。部署上另从日志库选一个已结束且未封账的日 `RECALC_DAY`。手工重算两次，核对日表金额相同。将 `general_setting.site_timezone` 从当前值改为 `America/New_York`，对照两个节点的同一日志区间及已汇总日。冻结与过渡日的跨界结果由上述显式时间夹具核对，部署实际日切后复检查询。另选一已封账日发相同重算，预期拒绝。
+
+```bash
+root_api --json "$(jq -nc --arg date "$RECALC_DAY" '{date:$date}')" \
+  "$A/api/admin/suppliers/usage/recalculate" | jq -e '.success'
+psql "$PG_DSN" -X -v ON_ERROR_STOP=1 -v sid="$SUPPLIER_ID" <<'SQL'
+SELECT day, model_name, sum(income_quota) FROM supplier_usage_daily
+WHERE supplier_id = :sid GROUP BY day, model_name ORDER BY day, model_name;
+SQL
+
+root_api --json '{"quota":100,"reason":"SV20 test credit"}' "$admin_sup/adjustments" | jq -e '.success'
+sup_api -X PUT --json '{"info":"SV20 fake payout details"}' "$A/api/supplier/payout" | jq -e '.success'
+sv20_withdraw() {
+  sup_api -H "Idempotency-Key: $1" --json '{"quota":10}' "$A/api/supplier/withdrawals" | jq -er '.data.id'
+}
+sv20_key="sv20-$(date +%s)"
+withdrawal_id=$(sv20_withdraw "$sv20_key")
+test "$(sv20_withdraw "$sv20_key")" = "$withdrawal_id"
+root_api --json '{"transfer_number":"SV20-FAKE-TRANSFER"}' \
+  "$A/api/admin/suppliers/withdrawals/$withdrawal_id/paid" | jq -e '.success'
+```
+
+在财务页面打开真实周账单明细。对另一条测试提现复验空流水号拦截、空备注加有效流水号成功，以及取消驳回保持待处理、确认驳回返还提现冻结。用另一笔浏览器测试提现模拟丢失响应，在同一表单重试，观察同一个 `Idempotency-Key`。在测试供应商后台另做 +100/-100 调整并对照原因和账本。两条重复查询应返回零行，钱包账本总额应与两节点接口一致。
+
+**失败先查** 主库结算游标、日界时区、唯一索引、账本操作号、日志库可读性和提现请求幂等键。测试完成恢复原时区。
+
+## SV21 供应商日志、归属和迟到确认
+
+**前置** 使用 SV20 的独立日志库。准备一个同时含目标供应商、站方同组渠道和另一供应商的时间段，另在该区间保留一条随后删除的自管渠道记录。使用 SV17 的创建方式复制临时自管渠并用更高优先级命中后删除，通过请求 ID 标记这些样本。令 `START`、`END` 为该夹具区间的 Unix 秒。
+
+```bash
+for node in "$A" "$B"; do
+  sup_api "$node/api/supplier/logs?start_timestamp=$START&end_timestamp=$END&include_refunds=true&page_size=100" | jq -e '.success and .data'
+  sup_api "$node/api/supplier/stats?start_timestamp=$START&end_timestamp=$END" | jq -e '.success and .data'
+done
+psql "$LOG_PG_DSN" -X -v ON_ERROR_STOP=1 -v start="$START" -v end="$END" <<'SQL'
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT id, created_at, quota FROM logs
+WHERE supplier_settled = false AND type = 2 AND created_at >= :start AND created_at < :end
+ORDER BY created_at, id LIMIT 1000;
+SQL
+```
+
+核对明细仅含本人属主记录及白名单字段，删除后的供应商记录仍可见，站方同组记录不出现。将默认明细翻页汇总，逐日逐模型与统计比对。尚未结算时 `revenue` 可空，有日汇总后应与 SV20 的日表收入一致。一分钟内从同节点再次查询统计，以日志库 `pg_stat_statements` 差值确认聚合 SQL 没有新增调用。过渡日后用原样本验证时区一致性。浏览器调到与站点不同的时区，检查日志筛选和本周统计按站点边界显示。
+
+对 T30b 的旧开关窗口，独立空库先让 B 缓存关闭消费日志，再在 A 开启日志、批准测试供应商，使用固定分组密钥在 B 已有路由且仍读旧开关时提交单笔请求。用 `relay "$B" "$SUPPLIER_KEY" sv21-lag` 保存响应头，以请求 ID 查询：
+
+```bash
+RID=$(awk 'tolower($1)=="x-oneapi-request-id:" {gsub(/\r/,"",$2); print $2}' sv21-lag.headers)
+psql "$LOG_PG_DSN" -X -v ON_ERROR_STOP=1 -v rid="$RID" <<'SQL'
+SELECT id, type, quota, supplier_settled FROM logs WHERE request_id = :'rid' AND type = 2;
+SQL
+```
+
+预期有且只有一条消费日志，日切后游标推进且确认位为真。若路由与配置的同步窗口无法独立观察，使用 SV20 的日志写入快照和跨日志库确认失败回放用例作为替代证据，记录服务器窗口未复现。使用代表性日志保留量检查 `idx_logs_supplier_pending` 的选择及完整汇总是否在 30 分钟以内。用测试夹具复验迟到退款只追加一次差额。
+
+**失败先查** 区间边界、请求 ID、实际日志 DSN、渠道所有权、查询计划和同节点缓存命中。单机扫描时间仅代表当次数据量和主机配置。
+
+## SV22 密钥只能写及供应商传输防御回归
+
+**前置** 隔离环境、种子假密钥和两个 mock 身份。执行只读检查前刷新管理员与供应商 JWT。根管理员的密码验证操作须使用隔离账号。
+
+```bash
+no_mock_key() {
+  jq -e --arg key "$SUPPLIER_MOCK_KEY" '
+    ([.. | objects | has("key")] | any | not) and
+    ([.. | strings | contains($key)] | any | not)'
+}
+sup_api "$A/api/supplier/channels" | no_mock_key
+sup_api "$A$sup_path" | no_mock_key
+root_api "$A/api/channel/$SUPPLIER_CHANNEL_ID" | no_mock_key
+root_api "$A/api/channel/search?keyword=$SUPPLIER_MOCK" | no_mock_key
+proof=$(root_api --json "$(jq -nc --arg p "$ROOT_PASSWORD" --argjson c "$SUPPLIER_CHANNEL_ID" \
+  '{scope:"channel.key.read",method:"password",password:$p,context:{channel_id:$c}}')" \
+  "$A/api/verify" | jq -er '.data.proof_token')
+test "$(curl -sS -o sv22-key.json -w '%{http_code}' -X POST \
+  -H "Authorization: Bearer $ROOT_ACCESS" -H "New-Api-User: $ROOT_ID" \
+  -H "X-Security-Proof: $proof" "$A/api/channel/$SUPPLIER_CHANNEL_ID/key")" = 403
+no_mock_key < sv22-key.json
+dc logs gateway-a gateway-b gateway-c > sv22-gateway.log
+! grep -Fq -- "$SUPPLIER_MOCK_KEY" sv22-gateway.log
+
+(
+  set -e
+  target="${SUPPLIER_MOCK}-redirect-target"
+  trap 'mock_set "$SUPPLIER_MOCK" "{}"' EXIT
+  mock_reset "$SUPPLIER_MOCK"
+  mock_reset "$target"
+  mock_set "$SUPPLIER_MOCK" "$(jq -nc --arg name "$target" '{redirect_to_identity:$name}')"
+  sup_api "$A$sup_path/models" | jq -e '.success'
+  mock_stats "$SUPPLIER_MOCK" | jq -e '.by_path["/v1/models"] == 1'
+  mock_stats "$target" | jq -e '.by_path["/v1/models"] == 1'
+)
+TEST_POSTGRES_DSN="$TEST_POSTGRES_DSN" go test -race -count=1 -v ./router \
+  -run '^TestSupplierChannelsPostgreSQL$'
+rg -n 'LookupNetIP|ExemptHosts|CheckRedirect|transport.Proxy|DialContext' service/supplier_channel_http.go
+rg -n 'supplier|Supplier' middleware/distributor.go relay/channel/api_request.go relay/channel/openai
+```
+
+管理端表格和卡片应标明供应商归属和站方停用状态，编辑、复制、取密钥入口应隐藏。供应商控制台应允许写入新密钥，编辑时密钥输入为空，留空保存既有值，修改后需要重新探测。管理员提交有效操作证明后读取密钥应返回 403。回归同时检查响应与日志遮蔽、非同源跳转策略、探测期间配置变更及并发创建上限。
+
+| R28 动态验证缺口 | 本项可收集的替代证据 |
+|---|---|
+| DNS 重绑定及混合解析 | 审核保存与连接阶段都调用地址策略，拨号使用经过校验的解析地址。真实重绑定与混合 DNS 动态用例仍待验证。 |
+| 302 至受限目的地址 | 用上面的两个假身份验证同源 302 以及独立的目标计数，结合现有跨源拒绝回归。指定内网目的地址的动态证据仍待验证。 |
+| Responses WebSocket、Realtime、Midjourney | 分别记录对应的供应商限制分支和选择条件，并确认站方通道的 SV02 WebSocket 正例成立。三种传输的服务器拒绝结果仍待验证。 |
+| 环境代理 | 核对两套供应商传输的代理设置及豁免传输从已禁用代理的传输克隆。动态代理流量对照仍待验证。 |
+| 精确主机名豁免负例 | 对照现有精确主机正例与源码的全名比较。R28c 的附加用例须在包含其测试的分支上核对。 |
+
+**失败先查** 当前发布提交是否包含对应回归、操作证明的精确用途、响应是否来自目标渠道，以及计数是否在本轮开始时清零。
+
+## SV23 模型广场、供应商目录与可用率
+
+**前置** 用 SV17 的供应商、自营主备及隐藏分组。使用种子 PAT 和浏览器钱包账号。准备有完整、部分、空元数据的种子模型，在管理页给部分模型设置模态、能力、上下文和不同创建时间。市场访问权限先设为公开。当前日期的实况样本与已经结束日期的可用率分开核对。
+
+```bash
+market() { curl -fsS -H "Authorization: Bearer $PAT" "$@"; }
+market "$SITE/api/pricing" > sv23-catalog.json
+market "$SITE/api/pricing/suppliers" > sv23-suppliers.json
+market "$SITE/api/pricing/suppliers/$SUPPLIER_GROUP" > sv23-supplier.json
+sup_api "$A/api/supplier/pricing" > sv23-own-quotes.json
+for supplier in "$THIRD_GROUP" "${SUPPLIER_GROUP}-unknown"; do
+  curl -sS -o "sv23-$supplier.json" -w '%{http_code}\n' "$SITE/api/pricing/suppliers/$supplier"
+done
+diff -u "sv23-$THIRD_GROUP.json" "sv23-${SUPPLIER_GROUP}-unknown.json"
+(
+  set -e
+  trap 'mock_set "$SUPPLIER_MOCK" "{}"' EXIT
+  mock_reset "$SUPPLIER_MOCK"
+  mock_set "$SUPPLIER_MOCK" '{"status":503,"fail_every":2,"prompt_tokens":10,"cached_prompt_tokens":4}'
+  for i in 1 2 3 4; do relay "$A" "$SUPPLIER_KEY" "sv23-$i"; done
+  mock_stats "$SUPPLIER_MOCK"
+)
+redis-cli -u "$REDIS_URL" --scan --pattern "perf:${MODEL}:*" |
+  while IFS= read -r key; do redis-cli -u "$REDIS_URL" HMGET "$key" req ok prompt cached; done
+stats "$A" "$PAT"
+for days in 7 30; do
+  market -G --data-urlencode "model=$MODEL" --data-urlencode "days=$days" \
+    "$SITE/api/pricing/uptime" > "sv23-uptime-$days.json"
+  jq --argjson days "$days" -e '.data.overall | length == $days' "sv23-uptime-$days.json"
+done
+jq '.data | {timezone,groups,group_uptime_7d}' sv23-uptime-30.json
+
+ZONE=$(curl -fsS "$SITE/api/status" | jq -er .data.site_timezone)
+psql "$PG_DSN" -X -v ON_ERROR_STOP=1 -v zone="$ZONE" <<'SQL'
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT model_name, "group", sum(success_count), sum(request_count)
+FROM perf_metrics
+WHERE bucket_ts >= extract(epoch FROM
+  (((now() AT TIME ZONE :'zone')::date - 1)::timestamp AT TIME ZONE :'zone'))::bigint
+  AND bucket_ts < extract(epoch FROM
+  ((now() AT TIME ZONE :'zone')::date::timestamp AT TIME ZONE :'zone'))::bigint
+GROUP BY model_name, "group";
+SQL
+TEST_PERF_POSTGRES_DSN="$TEST_PERF_POSTGRES_DSN" go test -count=1 -v ./pkg/perf_metrics \
+  -run '^TestPostgresDailyUptimeAndCacheHitRate$'
+```
+
+持续故障比例按**上游尝试**计，重试可能令最终 HTTP 仍为 200。将计数、活跃桶和快照按差值核对，缓存样本的 cached/prompt 为 4/10。等节点一次刷新再检查。代表性 35 天小时桶规模下记录 SQL 范围、索引、行数、缓冲页和耗时，单机延迟与吞吐只作指示。历史夹具用上述时间可控测试证明 7/30 天聚合。在独立 UI 测试库也可准备已完成日期的日表数据。以下只写入该种子模型专有组，插入前确认相应三个日期没有该组真实样本。示例以阈值大于 1 且不超过 20 为前提。
+
+```bash
+psql "$PG_DSN" -X -v ON_ERROR_STOP=1 -v zone="$ZONE" -v m="$MODEL" -v g="$SUPPLIER_GROUP" <<'SQL'
+INSERT INTO perf_metric_daily (date, model_name, "group", timezone, success_count, failure_count, sample_count)
+SELECT to_char((now() AT TIME ZONE :'zone')::date - age, 'YYYY-MM-DD'),
+       :'m', :'g', :'zone', ok, total - ok, total
+FROM (VALUES (1, 0, 20), (2, 1, 1), (8, 15, 20)) AS sample(age, ok, total);
+SQL
+```
+
+等待日数据缓存更新后重跑 7/30 天查询。最近一天 0% 应显示数值，次日低样本应显示数据不足，第八天有样本且只进入 30 天视图。日期按站点时区排列，隐藏供应商不在分组结果中。对照供应商列表与详情的最大上下文及近 7 天可用率。用鼠标、键盘和屏幕阅读器核验逐日柱形与 24 小时小图，浏览器冷缓存时检查供应商表和图共用一条 30 天请求。
+
+在浏览器访问 `$SITE/pricing`：
+
+- 桌面和移动端核对供应商筛选、图标、徽标，隐藏分组和 `auto` 不出现。过滤模态、能力和最小上下文时，缺少相关元数据的模型被排除。重置后恢复。按最新、输入价切换排序，切换卡片、表格，用带 `sort`、`view` 或 `group` 的链接复验初始状态。表格复制模型 ID 不打开详情，换语言后检查上下文数字格式。
+- 在详情逐个点击导航并核对能力元数据。关闭最低价供应商，返回目录确认显示与排序使用剩余启用供应商的最低价，价格上限仍按可用组计算。保存开关并刷新，对照 `preferred`，隐藏首选不显示标记。记录两个模型的基准价、倍率、报价和能力，按 SV18 从页面报价核对实扣。合入 T42 后从目录卡片、表格和供应商页加入对比。在 `/pricing/compare` 验证上限四个、刷新保留、分享链接优先、不可见模型移除、只看不同项和缺值显示。核对最低价来源属于仍启用且可见的供应商，查看网络面板确认复用详情查询。当前基线没有该入口，先把两个模型详情并排核对并记录界面验收缺口。
+- 在 `$SITE/suppliers` 核对供应商列表、统计、两类起步价和单供应商报价。打开 `$SITE/suppliers/$SUPPLIER_GROUP`，在桌面和窄屏验证筛选、排序及视图切换，均只显示该组模型且无供应商筛选。隐藏详情使用统一 404。关闭一个模型后刷新，应显示已关闭。将市场依次改为仅登录可见和关闭，匿名访问两个地址分别转登录与首页，关闭时移除导航，再恢复公开。
+
+**失败先查** 当前站点时区、日表日期与快照刷新、样本阈值、真实 Redis 计数、账户权限及价格显示单位。
+
+## SV24 公开配置与控制台行为
+
+**前置** 备份当前三个选项的值。以尚未申请的普通账号、已有申请的账号及已入驻的种子账号在浏览器分别核对。
+
+```bash
+onboarding=$(root_api "$A/api/option/" | jq -r '.data[] | select(.key=="supplier_setting.onboarding") | .value')
+policy=$(root_api "$A/api/option/" | jq -r '.data[] | select(.key=="supplier_setting.channels") | .value')
+saved_zone=$(curl -fsS "$A/api/status" | jq -er .data.site_timezone)
+onboarding=${onboarding:-'{}'}
+policy=${policy:-'{}'}
+(
+  set -e
+  trap 'sv_option supplier_setting.onboarding "$onboarding"; sv_option supplier_setting.channels "$policy"; sv_option general_setting.site_timezone "$saved_zone"' EXIT
+  sv_option supplier_setting.onboarding "$(jq -c '.applications_enabled=false' <<< "$onboarding")"
+  sv_option supplier_setting.channels "$(jq -c '.types=[14]' <<< "$policy")"
+  sv_option general_setting.site_timezone America/New_York
+  curl -fsS "$A/api/status" | jq -e '.data | .supplier_applications_enabled == false and
+    .site_timezone == "America/New_York" and (has("supplier_channel_types") | not)'
+  test "$(curl -sS -o /dev/null -w '%{http_code}' "$A/api/supplier/self")" = 401
+  sup_api "$A/api/supplier/self" | jq -e '.data.supplier_channel_types == [14]'
+  read -r -p '完成浏览器检查后按回车恢复设置。'
+)
+```
+
+匿名打开 `/supplier/overview` 由 SPA 引导登录。关闭申请后，无申请者看不到入口，已有申请者可查状态。渠道选择只列 Anthropic。浏览器时区改为与站点不同，对照 SV21 检查日志筛选、本周统计边界及日期显示。恢复后在 A/B 再读配置。
+
+**失败先查** 实际部署版本、选项 API 返回、A/B 的 Options 修订、浏览器缓存与站点时区。
+
+## SV25 升级顺序与迁移门禁
+
+**前置** 还原上一版本的隔离数据库备份，记录新镜像的发布提交，关闭测试入口。按 [部署说明的升级步骤](README.md#升级顺序) 启动主节点并检查数据库，然后才启动两个从节点。
+
+```bash
+dc stop nginx gateway-b gateway-c gateway-a
+dc up -d --wait --build gateway-a
+A=http://127.0.0.1:13001
+curl -fsS "$A/api/status" | jq -e --arg commit "$(git rev-parse HEAD)" '.success and .data.commit == $commit'
+dc logs --tail 100 gateway-a
+psql "$PG_DSN" -X -v ON_ERROR_STOP=1 -c 'SELECT supplier_id, supplier_admin_disabled, supplier_revision FROM channels LIMIT 0'
+psql "$LOG_PG_DSN" -X -v ON_ERROR_STOP=1 -c 'SELECT supplier_settled FROM logs LIMIT 0'
+psql "$PG_DSN" -X -v ON_ERROR_STOP=1 -Atc "SELECT to_regclass('supplier_settlements') IS NOT NULL AND to_regclass('perf_metric_daily') IS NOT NULL" | grep -qx t
+dc up -d --wait gateway-b gateway-c nginx
+```
+
+主节点须健康且可读取新模式，再放行 B/C。对比升级前后已知数据，重复启动主节点核对迁移幂等。B/C 恢复后用 SV17 夹具在 B 上创建一个不同名的临时供应商渠道，再读取和删除，确认写入不会因缺列回滚。
+
+**失败先查** A 的主节点角色、镜像提交、迁移输出、主库和独立日志库 DSN。任一迁移核对失败时保持从节点和入口停止。

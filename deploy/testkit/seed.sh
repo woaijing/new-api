@@ -29,12 +29,22 @@ ADMIN_USER=t23admin
 ROOT_COOKIE=$SEED_ENV.root.cookies
 USER_COOKIE=$SEED_ENV.user.cookies
 SUB_COOKIE=$SEED_ENV.sub.cookies
+SUPPLIER_USER=t34supplier
+SUPPLIER_COOKIE=$SEED_ENV.supplier.cookies
+SUPPLIER_MOCK=t34-supplier
+SUPPLIER_MOCK_KEY=t34-fixture-only
+SUPPLIER_RATIO=1.25
+[[ $MOCK_BASE =~ ^http://([a-zA-Z0-9.-]+)(:[0-9]+)?$ ]] || {
+  printf "seed: MOCK_BASE must be an isolated HTTP mock origin\n" >&2
+  exit 1
+}
+MOCK_HOST=${BASH_REMATCH[1]}
 
 fail() { printf 'seed: %s\n' "$*" >&2; exit 1; }
 
 # Cookie jars and the env file must live in a private directory. Never source
 # existing file contents inside this script, even when resuming an interrupted run.
-for file in "$SEED_ENV" "$ROOT_COOKIE" "$USER_COOKIE" "$SUB_COOKIE"; do
+for file in "$SEED_ENV" "$ROOT_COOKIE" "$USER_COOKIE" "$SUB_COOKIE" "$SUPPLIER_COOKIE"; do
   [[ ! -L $file ]] || fail "refusing symlink $file"
   if [[ ! -e $file ]]; then
     (set -C; : > "$file")
@@ -53,6 +63,12 @@ request() {
   reply=$(curl "${args[@]}" -w $'\n%{http_code}' <<< "$body") || fail "$method $path failed"
   status=${reply##*$'\n'}
   reply=${reply%$'\n'*}
+  if [[ ${ALLOW_MISSING_APPLICATION:-false} == true && $method == GET &&
+        $path == /api/supplier/application && $status == 404 ]] &&
+      jq -e '.code == "SUPPLIER_NOT_FOUND"' <<< "$reply" >/dev/null; then
+    printf 'null\n'
+    return
+  fi
   if [[ $status != 2* ]] || ! jq -e '.success == true' <<< "$reply" >/dev/null; then
     jq -c '{success,code,message}' <<< "$reply" >&2 || true
     fail "$method $path rejected (HTTP $status)"
@@ -291,13 +307,92 @@ keys=$(token_keys "$SUB_TOKEN_ID")
 SUB_KEY=$(key "$SUB_TOKEN_ID")
 HIDDEN_PAT=$(ensure_pat HIDDEN_PAT t23-hidden-pat)
 
+# Use the ordinary supplier APIs so the same fixture exercises application,
+# approval, probing and price history. Restrict HTTP to the test mock host.
+merge_option supplier_setting.onboarding '{"applications_enabled":true}'
+put_option supplier_setting.channels "$(jq -nc --arg host "$MOCK_HOST" \
+  '{types:[1,14,24],allow_http:true,exempt_hosts:[$host]}')"
+SUPPLIER_USER_ID=$(ensure_user "$SUPPLIER_USER" 1)
+fund "$SUPPLIER_USER_ID"
+SUPPLIER_ACCESS=$(login "$SUPPLIER_USER" "$TEST_PASSWORD" "$SUPPLIER_COOKIE" | jq -er .access_token)
+ACTOR_ID=$SUPPLIER_USER_ID ACTOR_ACCESS=$SUPPLIER_ACCESS
+
+application=$(ALLOW_MISSING_APPLICATION=true user_api GET /api/supplier/application)
+case $(jq -r .status <<< "$application") in
+  null|rejected)
+    application=$(user_api POST /api/supplier/apply \
+      '{"display_name":"T34 Supplier","contact":"t34@example.test"}')
+    ;;
+esac
+SUPPLIER_ID=$(jq -er .id <<< "$application")
+case $(jq -r .status <<< "$application") in
+  pending)
+    # An empty group name lets the gateway allocate its canonical sup-<id> group.
+    application=$(root POST "/api/admin/suppliers/$SUPPLIER_ID/approve" \
+      '{"review_note":"T34 test fixture","ratio_min":0.001,"ratio_max":3}')
+    ;;
+  suspended)
+    application=$(root POST "/api/admin/suppliers/$SUPPLIER_ID/resume")
+    ;;
+esac
+jq -e '.status == "active"' <<< "$application" >/dev/null || fail 'supplier fixture is not active'
+SUPPLIER_GROUP=$(jq -er '.group_name | select(length > 0)' <<< "$application")
+user_api GET /api/supplier/self >/dev/null
+
+supplier_channels=$(user_api GET '/api/supplier/channels?page_size=100')
+SUPPLIER_CHANNEL_ID=$(find_id name "$SUPPLIER_MOCK" <<< "$supplier_channels")
+supplier_channel=$(jq -nc --arg n "$SUPPLIER_MOCK" --arg base "$MOCK_BASE/s/$SUPPLIER_MOCK" \
+  --arg key "$SUPPLIER_MOCK_KEY" --arg model "$MODEL" \
+  '{name:$n,type:1,base_url:$base,key:$key,models:$model}')
+if [[ $SUPPLIER_CHANNEL_ID == 0 ]]; then
+  saved_channel=$(user_api POST /api/supplier/channels "$supplier_channel")
+  SUPPLIER_CHANNEL_ID=$(jq -er .id <<< "$saved_channel")
+  jq -e '.status == 2' <<< "$saved_channel" >/dev/null
+else
+  saved_channel=$(user_api GET "/api/supplier/channels/$SUPPLIER_CHANNEL_ID")
+  if ! jq -e --argjson desired "$supplier_channel" \
+    '. as $actual | all(($desired|keys[]) | select(. != "key"); $actual[.] == $desired[.])' \
+    <<< "$saved_channel" >/dev/null; then
+    saved_channel=$(user_api PUT "/api/supplier/channels/$SUPPLIER_CHANNEL_ID" "$supplier_channel")
+  fi
+fi
+if jq -e '.supplier_admin_disabled' <<< "$saved_channel" >/dev/null; then
+  root POST "/api/channel/$SUPPLIER_CHANNEL_ID/status" '{"status":1}' >/dev/null
+  saved_channel=$(user_api GET "/api/supplier/channels/$SUPPLIER_CHANNEL_ID")
+fi
+if [[ $(jq -r .status <<< "$saved_channel") != 1 ]]; then
+  user_api POST "/api/supplier/channels/$SUPPLIER_CHANNEL_ID/enable" | jq -e '.status == 1' >/dev/null
+fi
+
+supplier_pricing=$(user_api GET /api/supplier/pricing)
+if ! jq -e --arg m "$MODEL" --argjson r "$SUPPLIER_RATIO" \
+  'any(.[]; .model_name == $m and .model_ratio == $r)' <<< "$supplier_pricing" >/dev/null; then
+  user_api PUT /api/supplier/pricing "$(jq -nc --arg m "$MODEL" --argjson r "$SUPPLIER_RATIO" \
+    '{ratios:{($m):$r}}')" >/dev/null
+fi
+user_api GET /api/supplier/pricing | jq -e --arg m "$MODEL" --argjson r "$SUPPLIER_RATIO" \
+  'any(.[]; .model_name == $m and .current_ratio == $r)' >/dev/null
+
+SUPPLIER_OTHER_TOKEN_ID=$(ensure_token t34-other "$SUPPLIER_GROUP" '' false)
+keys=$(token_keys "$SUPPLIER_OTHER_TOKEN_ID")
+SUPPLIER_OTHER_KEY=$(key "$SUPPLIER_OTHER_TOKEN_ID")
+ACTOR_ID=$USER_ID ACTOR_ACCESS=$USER_ACCESS
+SUPPLIER_TOKEN_ID=$(ensure_token t34-supplier "$SUPPLIER_GROUP" '' false)
+keys=$(token_keys "$SUPPLIER_TOKEN_ID")
+SUPPLIER_KEY=$(key "$SUPPLIER_TOKEN_ID")
+printf 'Seeded supplier fixture IDs: supplier=%s channel=%s tokens=%s,%s\n' \
+  "$SUPPLIER_ID" "$SUPPLIER_CHANNEL_ID" "$SUPPLIER_TOKEN_ID" "$SUPPLIER_OTHER_TOKEN_ID"
+
 # Bash %q makes this a sourceable file even when paths contain whitespace.
 for name in MODEL VARIANT RATIO_MODEL EXPR_MODEL GROUP SUPPLIER BACKUP_GROUP THIRD_GROUP \
   TEST_USER SUB_USER ADMIN_USER USER_ID SUB_USER_ID ADMIN_ID TOKEN_ID PRICE_TOKEN_ID BALANCED_TOKEN_ID \
   AUTO_TOKEN_ID SUB_TOKEN_ID CHANNEL_ID BACKUP_CHANNEL_ID THIRD_CHANNEL_ID MULTI_CHANNEL_ID \
   API_KEY PRICE_KEY BALANCED_KEY AUTO_KEY SUB_KEY PAT HIDDEN_PAT PLAN_ID SUBSCRIPTION_ID \
   ROOT_NAME ROOT_COOKIE USER_COOKIE SUB_COOKIE ROOT_ACCESS USER_ACCESS SUB_ACCESS ROOT_ID \
-  PRIMARY_MOCK BACKUP_MOCK THIRD_MOCK MULTI_MOCK; do
+  PRIMARY_MOCK BACKUP_MOCK THIRD_MOCK MULTI_MOCK MOCK_BASE MOCK_HOST \
+  SUPPLIER_USER SUPPLIER_USER_ID SUPPLIER_COOKIE SUPPLIER_ACCESS SUPPLIER_ID SUPPLIER_GROUP \
+  SUPPLIER_MOCK SUPPLIER_MOCK_KEY SUPPLIER_CHANNEL_ID SUPPLIER_RATIO SUPPLIER_TOKEN_ID SUPPLIER_KEY \
+  SUPPLIER_OTHER_TOKEN_ID SUPPLIER_OTHER_KEY; do
   printf '%s=%q\n' "$name" "${!name}"
 done > "$SEED_ENV"
 printf 'Seeded fixture IDs: users=%s,%s,%s channels=%s,%s,%s,%s tokens=%s,%s,%s,%s,%s plan=%s subscription=%s\n' \
