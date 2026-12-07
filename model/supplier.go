@@ -126,6 +126,11 @@ func UpdateSupplier(id int, from, to string, reviewer int, note string, edit fun
 		if (from != "" && supplier.Status != from) || (routingChange && supplier.GroupName == nil) {
 			return ErrSupplierConflict
 		}
+		if to == SupplierActive {
+			if err := requireSupplierConsumeLogs(tx); err != nil {
+				return err
+			}
+		}
 		if to != "" {
 			supplier.Status = to
 		}

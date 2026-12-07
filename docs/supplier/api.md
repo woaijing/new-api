@@ -40,3 +40,31 @@
 ## 路由约定
 
 `service.supplierDisabled(c, modelName, group)` 是按请求排除分组的入口，后续用户拉黑过滤可在这里加入。暂停集合由 `model.SupplierGroupSuspended(group)` 提供原子快照。固定分组、自动分组和亲和选择经过该过滤，显式渠道绑定另外核对渠道分组。暂停后本节点在写接口返回前发布快照，其他节点走现有选项同步通知及周期刷新。刷新失败时继续使用上次成功加载的快照。已有上游任务由后台轮询继续收尾。
+
+## 收入结算与提现
+
+供应商财务读取使用 `profile:read`，写入使用 `profile:write`。供应商 ID 取自登录身份。暂停的供应商仍可查看财务记录、更新收款信息和申请提现。站方路由沿用 `supplier:read`、`supplier:write`。列表沿用第 1 节的分页结构。
+
+| 方法 | 路径 | 请求及返回 |
+| --- | --- | --- |
+| GET | `/api/supplier/balance` | 返回 `available_quota`、`frozen_quota`、`debt_quota`。退款或负调整造成的欠额由未来收入抵扣。 |
+| GET | `/api/supplier/usage/daily` | 可用 `start_date`、`end_date`（含两端，`YYYY-MM-DD`）、`channel_id` 和 `model` 筛选。返回日汇总，`requests` 包含 `own_requests`，`paid_quota` 和 `refund_quota` 排除本人对应额度。 |
+| GET | `/api/supplier/settlements` | 返回本人周账单，按周倒序。 |
+| GET | `/api/supplier/settlements/:id` | 返回 `settlement`、`daily`、`adjustments`。他人账单返回 404。 |
+| GET | `/api/supplier/withdrawals` | 返回本人提现记录，包含申请时的收款信息。 |
+| POST | `/api/supplier/withdrawals` | 请求体包含正整数 `quota`，请求头 `Idempotency-Key` 必填，限 1–64 个 ASCII 字母、数字、下划线或连字符。首次申请冻结额度。相同键和额度返回原申请。 |
+| GET、PUT | `/api/supplier/payout` | 读取或以 `{"info":"…"}` 保存本人明文收款信息。空字符串清除当前信息。成功提交的提现保留申请时的收款信息副本。 |
+| GET | `/api/admin/suppliers/settlements` | 返回所有账单，可按 `supplier_id` 筛选。 |
+| GET | `/api/admin/suppliers/settlements/:id` | 返回账单详情。 |
+| GET | `/api/admin/suppliers/withdrawals` | 返回所有提现，可按 `supplier_id` 筛选。 |
+| GET | `/api/admin/suppliers/:id/payout` | 读取指定供应商的收款信息。 |
+| POST | `/api/admin/suppliers/withdrawals/:id/paid` | 线下打款后提交 `transfer_number` 和 `note`，状态变为 `paid`。 |
+| POST | `/api/admin/suppliers/withdrawals/:id/reject` | 提交 `note`，状态变为 `rejected` 并退还冻结额度。 |
+| POST | `/api/admin/suppliers/:id/adjustments` | 请求体包含非零整数 `quota` 和 `reason`。使用 `Idempotency-Key` 请求头，调整立即进入账本。 |
+| POST | `/api/admin/suppliers/usage/recalculate` | 请求体包含 `date`，格式 `YYYY-MM-DD`。只允许重算已结束且未出账的日期。 |
+
+提现余额不足、未保存收款信息、幂等键对应不同参数、重复处理状态冲突、重算已结算日期返回 HTTP 409 和 `SUPPLIER_CONFLICT`。有已入驻供应商时，停用消费日志返回 HTTP 409 和 `SUPPLIER_CONSUME_LOGS_REQUIRED`。供应商审核通过和恢复前也检查消费日志开关。
+
+所有财务字段都使用整数额度。每个日汇总维度按 `(paid_quota - refund_quota) × (10000 - commission_bps) / 10000` 向零取整，按周合计。显示美元基准值时用额度除以 `QuotaPerUnit`，其他显示单位沿用站点货币配置。后台用 `Asia/Shanghai` 的日历，周一开始，周结束后经过七个完整日历日出账。迟到日志在下个未结算周生成调整项，原账单保持原金额。
+
+汇总从 `LOG_DB` 读取，支持独立 PostgreSQL 日志库。消费和普通任务退款按日志分组归属。没有分组的 Midjourney 退款查渠道当前归属，只有单分组且属于供应商的渠道才归集。SQL 日志清理保留尚未汇总日期的日志，以及尚未出账或尚未入汇总的财务日志。当前结算任务不支持 ClickHouse 日志库。

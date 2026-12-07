@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -40,7 +41,9 @@ func TestSupplierOnboardingPostgreSQL(t *testing.T) {
 	t.Cleanup(func() { assert.NoError(t, sqlDB.Close()) })
 	var schema, version string
 	require.NoError(t, db.Raw("SELECT current_schema()").Scan(&schema).Error)
-	require.Equal(t, "t27", schema)
+	parsed, err := url.Parse(dsn)
+	require.NoError(t, err)
+	require.Equal(t, parsed.Query().Get("search_path"), schema)
 	require.NoError(t, db.Raw("SHOW server_version").Scan(&version).Error)
 	t.Logf("PostgreSQL %s, schema %s", version, schema)
 
@@ -61,7 +64,7 @@ func TestSupplierOnboardingPostgreSQL(t *testing.T) {
 		&model.CasbinRule{}, &model.AuthzRole{}, &model.Channel{}, &model.Ability{}, &model.AuditLog{}, &model.SystemTask{}))
 	require.NoError(t, authz.Init(db))
 
-	keys := []string{"GroupRatio", "UserUsableGroups", "AutoGroups", supplier_setting.ProfilesOption, model.SupplierOnboardingOption}
+	keys := []string{"GroupRatio", "UserUsableGroups", "AutoGroups", supplier_setting.ProfilesOption, model.SupplierOnboardingOption, "LogConsumeEnabled"}
 	var previous []model.Option
 	require.NoError(t, db.Where("key IN ?", keys).Find(&previous).Error)
 	t.Cleanup(func() {
@@ -72,6 +75,7 @@ func TestSupplierOnboardingPostgreSQL(t *testing.T) {
 		model.InitOptionMap()
 	})
 	options := []model.Option{
+		{Key: "LogConsumeEnabled", Value: "true"},
 		{Key: "GroupRatio", Value: `{"default":1,"t27-house":2}`},
 		{Key: "UserUsableGroups", Value: `{"default":"Default","auto":"Auto","t27-house":"House"}`},
 		{Key: "AutoGroups", Value: `["t27-house"]`},
@@ -181,7 +185,7 @@ func TestSupplierOnboardingPostgreSQL(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(&model.Supplier{}))
 	var retainedOption model.Option
 	require.NoError(t, db.Where("key = ?", "GroupRatio").Take(&retainedOption).Error)
-	assert.JSONEq(t, options[0].Value, retainedOption.Value)
+	assert.JSONEq(t, options[1].Value, retainedOption.Value)
 	assert.Equal(t, supplierA.ID, readSupplier(check(http.MethodGet, application, a, "", http.StatusOK)).ID)
 	require.Error(t, db.Create(&model.Supplier{UserID: aUserID, Status: model.SupplierPending, DisplayName: "duplicate"}).Error)
 
@@ -283,7 +287,49 @@ func TestSupplierOnboardingPostgreSQL(t *testing.T) {
 	selectGroup(aGroup, aGroup, false)
 	selectGroup("auto", aGroup, false)
 	selectGroup("auto", aGroup, true)
+	require.NoError(t, db.AutoMigrate(&model.SupplierUsageDaily{}, &model.SupplierSettlement{}, &model.SupplierUsageAdjustment{},
+		&model.SupplierPayout{}, &model.SupplierLedger{}, &model.SupplierWithdrawal{}))
+	t.Cleanup(func() {
+		for _, m := range []any{&model.SupplierUsageDaily{}, &model.SupplierSettlement{}, &model.SupplierPayout{}, &model.SupplierLedger{}, &model.SupplierWithdrawal{}} {
+			assert.NoError(t, db.Where("supplier_id IN ?", []int{supplierA.ID, supplierB.ID}).Delete(m).Error)
+		}
+	})
+	check(http.MethodPut, "/api/option/", root, `{"key":"LogConsumeEnabled","value":false}`, http.StatusConflict)
+	check(http.MethodPut, "/api/supplier/payout", a, `{"info":"private-payout-a"}`, http.StatusOK)
+	check(http.MethodPut, "/api/supplier/payout", b, `{"info":"private-payout-b"}`, http.StatusOK)
+	check(http.MethodPut, "/api/supplier/payout", a, fmt.Sprintf(`{"info":"changed","supplier_id":%d}`, supplierB.ID), http.StatusBadRequest)
+	assert.NotContains(t, check(http.MethodGet, "/api/supplier/payout", a, "", http.StatusOK).Body.String(), "private-payout-b")
+	assert.Contains(t, check(http.MethodGet, bPath+"/payout", root, "", http.StatusOK).Body.String(), "private-payout-b")
+	check(http.MethodGet, bPath+"/payout", admin, "", http.StatusForbidden)
+	foreign := model.SupplierSettlement{SupplierID: supplierB.ID, Week: "2026-10-05", UsageQuota: 125, TotalQuota: 125}
+	require.NoError(t, db.Create(&foreign).Error)
+	require.NoError(t, db.Create(&model.SupplierUsageDaily{SupplierID: supplierB.ID, ChannelID: 937, ModelName: "exclusive-b", Day: "2026-10-05"}).Error)
+	_, err = model.AdjustSupplierBalance(db, supplierB.ID, rootID, 125, "router-fixture", "fixture credit")
+	require.NoError(t, err)
+	_, err = model.CreateSupplierWithdrawal(db, supplierB.ID, 100, "router-withdraw-b")
+	require.NoError(t, err)
+	_, err = model.AdjustSupplierBalance(db, supplierA.ID, rootID, 125, "router-fixture", "fixture credit")
+	require.NoError(t, err)
+	for _, path := range []string{"/usage/daily?channel_id=937", "/settlements", "/withdrawals"} {
+		res := check(http.MethodGet, "/api/supplier"+path, a, "", http.StatusOK)
+		assert.Contains(t, res.Body.String(), `"total":0`)
+		res = check(http.MethodGet, "/api/supplier"+path, b, "", http.StatusOK)
+		assert.Contains(t, res.Body.String(), `"total":1`)
+	}
+	foreignDetail := fmt.Sprintf("/settlements/%d", foreign.ID)
+	check(http.MethodGet, "/api/supplier"+foreignDetail, a, "", http.StatusNotFound)
+	check(http.MethodGet, "/api/supplier"+foreignDetail, b, "", http.StatusOK)
+	check(http.MethodGet, list+foreignDetail, root, "", http.StatusOK)
+	check(http.MethodGet, list+foreignDetail, admin, "", http.StatusForbidden)
+
 	check(http.MethodPost, aPath+"/suspend", root, "", http.StatusOK)
+	withdraw := httptest.NewRequest(http.MethodPost, "/api/supplier/withdrawals", strings.NewReader(`{"quota":100}`))
+	withdraw.Header.Set("Authorization", "Bearer "+a)
+	withdraw.Header.Set("Idempotency-Key", "paused-withdrawal")
+	withdrawResult := httptest.NewRecorder()
+	engine.ServeHTTP(withdrawResult, withdraw)
+	require.Equal(t, http.StatusOK, withdrawResult.Code, withdrawResult.Body.String())
+	assert.Contains(t, check(http.MethodGet, "/api/supplier/balance", a, "", http.StatusOK).Body.String(), `"frozen_quota":100`)
 	selectGroup(aGroup, "", false)
 	selectGroup("auto", "t27-house", false)
 	selectGroup("auto", "", true)

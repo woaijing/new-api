@@ -60,10 +60,18 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/verify":                    accessTokenAnyRule,
 
 	// router/supplier-router.go: /api/supplier
-	"POST /api/supplier/apply":      accessTokenScopeRule("profile:write"),
-	"GET /api/supplier/application": accessTokenScopeRule("profile:read"),
-	"GET /api/supplier/self":        accessTokenScopeRule("profile:read"),
-	"PUT /api/supplier/profile":     accessTokenScopeRule("profile:write"),
+	"POST /api/supplier/apply":          accessTokenScopeRule("profile:write"),
+	"GET /api/supplier/application":     accessTokenScopeRule("profile:read"),
+	"GET /api/supplier/self":            accessTokenScopeRule("profile:read"),
+	"PUT /api/supplier/profile":         accessTokenScopeRule("profile:write"),
+	"GET /api/supplier/balance":         accessTokenScopeRule("profile:read"),
+	"GET /api/supplier/usage/daily":     accessTokenScopeRule("profile:read"),
+	"GET /api/supplier/settlements":     accessTokenScopeRule("profile:read"),
+	"GET /api/supplier/settlements/:id": accessTokenScopeRule("profile:read"),
+	"GET /api/supplier/withdrawals":     accessTokenScopeRule("profile:read"),
+	"POST /api/supplier/withdrawals":    accessTokenScopeRule("profile:write"),
+	"GET /api/supplier/payout":          accessTokenScopeRule("profile:read"),
+	"PUT /api/supplier/payout":          accessTokenScopeRule("profile:write"),
 
 	// router/api-router.go: /api/user (self)
 	"GET /api/user/sessions":                       accessTokenSessionRule,

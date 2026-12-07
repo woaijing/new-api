@@ -796,6 +796,14 @@ func SumUsedToken(logType int, startTimestamp int64, endTimestamp int64, modelNa
 }
 
 func CountOldLog(ctx context.Context, targetTimestamp int64) (int64, error) {
+	protected, err := suppliersNeedUsageLogs(DB.WithContext(ctx))
+	if err != nil {
+		return 0, err
+	}
+	if protected {
+		return supplierLogCleanup(ctx, targetTimestamp, 0)
+	}
+
 	var total int64
 	if err := LOG_DB.WithContext(ctx).Model(&Log{}).Where("created_at < ?", targetTimestamp).Count(&total).Error; err != nil {
 		return 0, err
@@ -809,6 +817,14 @@ func DeleteOldLogBatch(ctx context.Context, targetTimestamp int64, limit int) (i
 	}
 	if nil != ctx.Err() {
 		return 0, ctx.Err()
+	}
+
+	protected, err := suppliersNeedUsageLogs(DB.WithContext(ctx))
+	if err != nil {
+		return 0, err
+	}
+	if protected {
+		return supplierLogCleanup(ctx, targetTimestamp, limit)
 	}
 
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {

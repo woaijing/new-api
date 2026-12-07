@@ -429,6 +429,10 @@ func UpdateOption(c *gin.Context) {
 	} else {
 		err = model.UpdateOption(option.Key, option.Value.(string))
 	}
+	if errors.Is(err, model.ErrSupplierConsumeLogsRequired) {
+		supplierError(c, err)
+		return
+	}
 	if errors.Is(err, model.ErrSupplierOptionChanged) {
 		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("Supplier option changed"), gin.H{"code": "SUPPLIER_OPTION_CHANGED"})
 		return
