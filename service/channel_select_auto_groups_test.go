@@ -18,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/supplier_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -182,6 +183,26 @@ func TestPreferredSupplierGroupsMatchesRelayOrder(t *testing.T) {
 		assert.Equal(t, "pref-medium", preferred[strategy])
 		assert.Equal(t, "single_candidate", basis[strategy])
 	}
+	t.Run("ties keep Auto order", func(t *testing.T) {
+		tiedStats := func(string, string) (supplierstats.Stats, bool) {
+			return supplierstats.Stats{RequestCount: requestRouteOptions.minSamples, SuccessRate: 1, AvgTtftMs: 100}, true
+		}
+		ctx := newRequestAutoGroupsContext()
+		preferred, _ := PreferredSupplierGroups(ctx, modelName, groups, tiedStats)
+		assert.Equal(t, "pref-medium", preferred["speed"])
+	})
+
+	t.Run("hidden winner is omitted", func(t *testing.T) {
+		profiles, err := common.Marshal(supplier_setting.GetProfiles())
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, supplier_setting.LoadProfiles(string(profiles))) })
+		require.NoError(t, supplier_setting.LoadProfiles(`{"pref-slow":{"hidden":true}}`))
+		preferred, basis := PreferredSupplierGroups(newRequestAutoGroupsContext(), modelName, groups, lookup)
+		assert.NotContains(t, preferred, "price")
+		assert.NotContains(t, basis, "price")
+		assert.Equal(t, "pref-fast", preferred["speed"])
+	})
+
 }
 
 func TestOrderSupplierGroups(t *testing.T) {
