@@ -135,6 +135,9 @@ func main() {
 		}
 		return model.LoadOptionsFromDatabase()
 	})
+	service.RegisterSyncTopic(model.SyncTopicSupplierUserBlocks, func(context.Context) error {
+		return model.RefreshSupplierUserBlocks()
+	})
 	if common.MemoryCacheEnabled || common.IsMasterNode {
 		service.RegisterSyncTopic(model.SyncTopicChannels, func(ctx context.Context) error {
 			if common.MemoryCacheEnabled {

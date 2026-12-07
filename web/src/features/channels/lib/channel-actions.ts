@@ -131,7 +131,15 @@ export async function handleEnableChannel(
   try {
     const response = await updateChannelStatus(id, CHANNEL_STATUS.ENABLED)
     if (response.success) {
-      toast.success(i18next.t(SUCCESS_MESSAGES.ENABLED))
+      if (response.supplier_enable_required) {
+        toast.info(
+          i18next.t(
+            'Site restriction removed. The supplier must enable the channel and pass the automatic test.'
+          )
+        )
+      } else {
+        toast.success(i18next.t(SUCCESS_MESSAGES.ENABLED))
+      }
       queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
       onSuccess?.()
     } else {

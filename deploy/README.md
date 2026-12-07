@@ -42,15 +42,19 @@ docker run -d --name gateway --restart unless-stopped --stop-timeout 130 \
   -p "${PRIVATE_BIND_IP}:3000:3000" "$GATEWAY_IMAGE"
 ```
 
+网关容器配置 `HTTP_PROXY` 或 `HTTPS_PROXY` 时，须在容器的 `NO_PROXY` 中加入 `127.0.0.1,localhost`，并保留已有豁免。健康检查访问容器自身的 `127.0.0.1:3000`，缺少豁免会经由代理并可能使节点被判为不健康。
+
 ## 升级顺序
 
-先备份主库和独立日志库。从代理摘除网关并等待存量请求结束，停止旧进程。先用新镜像启动唯一的主节点。Compose 示例执行以下命令，多机部署在各自宿主机按同样顺序操作。
+先备份主库和独立日志库。从代理摘除网关并等待存量请求结束，停止旧进程。先用新镜像启动唯一的主节点。Compose 示例执行以下命令，多机部署在各自宿主机按同样顺序操作。Shell 中已导出的 `BUILD_COMMIT` 优先于 `deploy/.env`。升级时先将文件中的值和当前 Shell 的导出值都更新为目标发布提交，构建后从状态接口核对提交号。
 
 ```sh
+export BUILD_COMMIT="$(git rev-parse HEAD)"
 dc stop nginx gateway-b gateway-c gateway-a
 dc build gateway-a
 dc up -d --wait gateway-a
-curl -fsS http://127.0.0.1:13001/api/status
+curl -fsS http://127.0.0.1:13001/api/status |
+  jq -e --arg commit "$BUILD_COMMIT" '.data.commit == $commit'
 dc logs --tail 100 gateway-a
 psql "$PG_DSN" -X -v ON_ERROR_STOP=1 -c 'SELECT supplier_id, supplier_admin_disabled, supplier_revision FROM channels LIMIT 0'
 psql "$LOG_PG_DSN" -X -v ON_ERROR_STOP=1 -c 'SELECT supplier_settled FROM logs LIMIT 0'

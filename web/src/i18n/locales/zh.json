@@ -6345,6 +6345,7 @@
     "Site & Branding": "站点与品牌",
     "Site currency ({{currency}})": "站点货币（{{currency}}）",
     "Site Key": "站点密钥",
+    "Site restriction removed. The supplier must enable the channel and pass the automatic test.": "已解除站方停用。供应商仍需启用渠道并通过自动测试。",
     "Site URL": "网站地址",
     "Size {{size}}": "大小 {{size}}",
     "Size:": "大小：",

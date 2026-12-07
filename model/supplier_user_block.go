@@ -13,6 +13,8 @@ import (
 	"gorm.io/gorm"
 )
 
+const SyncTopicSupplierUserBlocks = "supplier_user_blocks"
+
 type SupplierUserBlock struct {
 	SupplierID int       `json:"supplier_id" gorm:"primaryKey;autoIncrement:false"`
 	UserID     int       `json:"user_id" gorm:"primaryKey;autoIncrement:false"`
@@ -137,6 +139,7 @@ func SetSupplierUserBlock(supplierID, ownerID, userID int, reason string, blocke
 		next[*supplier.GroupName] = users
 	}
 	supplierUserBlocks.Store(&next)
+	BumpSyncTopic(SyncTopicSupplierUserBlocks)
 	return nil
 }
 

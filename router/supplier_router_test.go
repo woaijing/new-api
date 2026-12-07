@@ -1102,6 +1102,17 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 	request("POST", admin+"/status", root, `{"status":2}`, 200)
 	request("POST", item+"/enable", tokenA, "", 409)
 	assert.Contains(t, request("GET", item, tokenA, "", 200), `"supplier_admin_disabled":true`)
+	enable := request("POST", admin+"/status", root, `{"status":1}`, 200)
+	assert.JSONEq(t, `{"success":true,"message":"","data":true,"supplier_enable_required":true}`, enable)
+	var enabledChannel model.Channel
+	require.NoError(t, db.First(&enabledChannel, id).Error)
+	assert.False(t, enabledChannel.SupplierAdminDisabled)
+	assert.Equal(t, common.ChannelStatusManuallyDisabled, enabledChannel.Status)
+	repeat := request("POST", admin+"/status", root, `{"status":1}`, 200)
+	assert.JSONEq(t, `{"success":true,"message":"","data":false,"supplier_enable_required":true}`, repeat)
+	site := request("POST", fmt.Sprintf("/api/channel/%d/status", house.Id), root, `{"status":1}`, 200)
+	assert.JSONEq(t, `{"success":true,"message":"","data":true}`, site)
+
 	require.NoError(t, db.Model(&a).Update("status", model.SupplierSuspended).Error)
 	request("GET", item, tokenA, "", 200)
 	request("DELETE", item, tokenA, "", 403)
