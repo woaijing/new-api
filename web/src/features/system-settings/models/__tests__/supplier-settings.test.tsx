@@ -277,22 +277,25 @@ describe('supplier settings', () => {
     ).toBe(1.25)
   })
 
-  it('updates an existing multiplier and preserves unrelated concurrent changes', async () => {
-    const { user, options } = setup()
+  it('updates an existing multiplier with the version that includes concurrent changes', async () => {
+    const { user, options, put } = setup()
     fireEvent.change(
       await screen.findByRole('textbox', {
         name: 'Model multiplier for TokenModel',
       }),
       { target: { value: '2.5' } }
     )
-    options.set(
-      MODEL_RATIOS_OPTION,
+    const concurrentValue =
       '{"default":{"TokenModel":2,"FixedModel":4,"ExprModel":1},"other":{"TokenModel":5}}'
-    )
+    options.set(MODEL_RATIOS_OPTION, concurrentValue)
     await user.click(
       ratioRow('TokenModel').getByRole('button', { name: 'Save' })
     )
 
+    expect(put).toHaveBeenCalledWith(
+      '/api/option/',
+      expect.objectContaining({ expected_value: concurrentValue })
+    )
     expect(JSON.parse(options.get(MODEL_RATIOS_OPTION) ?? '{}')).toEqual({
       default: { TokenModel: 2.5, FixedModel: 4, ExprModel: 1 },
       other: { TokenModel: 5 },

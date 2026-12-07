@@ -349,6 +349,7 @@ func migrateDB() error {
 		&PasskeyCredential{},
 		&Option{},
 		&Supplier{},
+		&SupplierPriceChange{},
 		&LoginEncryptionKey{},
 		&Redemption{},
 		&Ability{},

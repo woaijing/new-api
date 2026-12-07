@@ -393,15 +393,23 @@ func UpdateSupplierGroupOption(key, value string, expected *string) error {
 	if !isSupplierGroupOption(key) {
 		return ErrSupplierOptionChanged
 	}
-	return updateOptionsBulk(map[string]string{key: value}, expected)
+	return updateOptionsBulk(map[string]string{key: value}, expected, 0, "")
+}
+
+// UpdateAdminSupplierModelRatios requires the version on which the edit was based.
+func UpdateAdminSupplierModelRatios(value string, expected *string, actorID int, ip string) error {
+	if expected == nil {
+		return ErrSupplierOptionChanged
+	}
+	return updateOptionsBulk(map[string]string{ratio_setting.GroupModelRatioOption: value}, expected, actorID, ip)
 }
 
 // UpdateOptionsBulk commits related options together before publishing them.
 func UpdateOptionsBulk(values map[string]string) error {
-	return updateOptionsBulk(values, nil)
+	return updateOptionsBulk(values, nil, 0, "")
 }
 
-func updateOptionsBulk(values map[string]string, expected *string) error {
+func updateOptionsBulk(values map[string]string, expected *string, actorID int, ip string) error {
 	if len(values) == 0 {
 		return nil
 	}
@@ -418,7 +426,7 @@ func updateOptionsBulk(values map[string]string, expected *string) error {
 	}
 	var supplierKeys []string
 	for key := range values {
-		if isSupplierGroupOption(key) {
+		if isSupplierGroupOption(key) || key == ratio_setting.GroupModelRatioOption {
 			supplierKeys = append(supplierKeys, key)
 		}
 	}
@@ -459,14 +467,31 @@ func updateOptionsBulk(values map[string]string, expected *string) error {
 				return err
 			}
 			if expected != nil && current[supplierKeys[0]] != *expected {
-				return ErrSupplierOptionChanged
+				key := supplierKeys[0]
+				if key != ratio_setting.GroupModelRatioOption {
+					return ErrSupplierOptionChanged
+				}
+				merged, err := mergeAdminSupplierModelRatios(*expected, current[key], values[key])
+				if err != nil {
+					return err
+				}
+				values[key] = merged
 			}
 			if expected == nil {
 				prior := make(map[string]string, len(supplierKeys))
 				for _, key := range supplierKeys {
-					prior[key] = current[key]
+					if isSupplierGroupOption(key) {
+						prior[key] = current[key]
+					}
 				}
-				if err := preserveSupplierOptionEntries(tx, prior, values); err != nil {
+				if len(prior) != 0 {
+					if err := preserveSupplierOptionEntries(tx, prior, values); err != nil {
+						return err
+					}
+				}
+			}
+			if value, changed := values[ratio_setting.GroupModelRatioOption]; changed && actorID != 0 {
+				if err := auditAdminSupplierPriceChanges(tx, current[ratio_setting.GroupModelRatioOption], value, actorID, ip); err != nil {
 					return err
 				}
 			}

@@ -32,6 +32,7 @@ export type SystemOptionsResponse = {
 export type UpdateOptionRequest = {
   key: string
   value: string | boolean | number
+  expected_value?: string
 }
 
 export type UpdateOptionResponse = {

@@ -81,7 +81,16 @@ export function useSaveSupplierOption() {
       else merged.set(edit.group, Object.fromEntries(group))
 
       const value = JSON.stringify(Object.fromEntries(merged))
-      const result = await updateSystemOption({ key: edit.key, value })
+      const expectedValue =
+        edit.key === MODEL_RATIOS_OPTION
+          ? (latest.data.find((option) => option.key === edit.key)?.value ??
+            '{}')
+          : undefined
+      const result = await updateSystemOption({
+        key: edit.key,
+        value,
+        ...(expectedValue !== undefined && { expected_value: expectedValue }),
+      })
       if (!result.success) {
         throw new Error(result.message || t('Failed to update setting'))
       }
@@ -90,13 +99,16 @@ export function useSaveSupplierOption() {
         { key: edit.key, value },
       ]
     },
-    onSuccess: async (data) => {
+    onSuccess: async (data, edit) => {
       await client.cancelQueries({ queryKey: ['system-options'] })
-      client.setQueryData(['system-options'], {
-        success: true,
-        message: '',
-        data,
-      })
+      // The server may have merged a concurrent supplier price change.
+      if (edit.key !== MODEL_RATIOS_OPTION) {
+        client.setQueryData(['system-options'], {
+          success: true,
+          message: '',
+          data,
+        })
+      }
       void client.invalidateQueries({ queryKey: ['system-options'] })
       toast.success(t('Setting updated successfully'))
     },

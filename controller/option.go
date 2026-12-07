@@ -424,7 +424,9 @@ func UpdateOption(c *gin.Context) {
 		common.ApiSuccess(c, change)
 		return
 	}
-	if option.ExpectedValue != nil {
+	if option.Key == ratio_setting.GroupModelRatioOption {
+		err = model.UpdateAdminSupplierModelRatios(option.Value.(string), option.ExpectedValue, c.GetInt("id"), c.ClientIP())
+	} else if option.ExpectedValue != nil {
 		err = model.UpdateSupplierGroupOption(option.Key, option.Value.(string), option.ExpectedValue)
 	} else {
 		err = model.UpdateOption(option.Key, option.Value.(string))

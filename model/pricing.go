@@ -56,6 +56,47 @@ type Pricing struct {
 	OrdinaryPricing bool `json:"ordinary_pricing,omitempty"`
 }
 
+// SetBaseModelPricing applies the configured rates for an ordinary billing model
+// while keeping the catalog entry's public name, channel metadata and variants.
+func (pricing *Pricing) SetBaseModelPricing(billingModel string) {
+	pricing.QuotaType, pricing.ModelPrice, pricing.ModelRatio, pricing.CompletionRatio = 0, 0, 0, 0
+	pricing.CacheRatio, pricing.CreateCacheRatio, pricing.ImageRatio = nil, nil, nil
+	pricing.AudioRatio, pricing.AudioCompletionRatio = nil, nil
+	pricing.BillingMode, pricing.BillingExpr = "", ""
+	modelPrice, findPrice := ratio_setting.GetModelPrice(billingModel, false)
+	if findPrice {
+		pricing.ModelPrice = modelPrice
+		pricing.QuotaType = 1
+	} else {
+		modelRatio, _, _ := ratio_setting.GetModelRatio(billingModel)
+		pricing.ModelRatio = modelRatio
+		pricing.CompletionRatio = ratio_setting.GetCompletionRatio(billingModel)
+	}
+	if cacheRatio, ok := ratio_setting.GetCacheRatio(billingModel); ok {
+		pricing.CacheRatio = &cacheRatio
+	}
+	if createCacheRatio, ok := ratio_setting.GetCreateCacheRatio(billingModel); ok {
+		pricing.CreateCacheRatio = &createCacheRatio
+	}
+	if imageRatio, ok := ratio_setting.GetImageRatio(billingModel); ok {
+		pricing.ImageRatio = &imageRatio
+	}
+	if ratio_setting.ContainsAudioRatio(billingModel) {
+		audioRatio := ratio_setting.GetAudioRatio(billingModel)
+		pricing.AudioRatio = &audioRatio
+	}
+	if ratio_setting.ContainsAudioCompletionRatio(billingModel) {
+		audioCompletionRatio := ratio_setting.GetAudioCompletionRatio(billingModel)
+		pricing.AudioCompletionRatio = &audioCompletionRatio
+	}
+	if billingMode := billing_setting.GetBillingMode(billingModel); billingMode == billing_setting.BillingModeTieredExpr {
+		if expr, ok := billing_setting.GetBillingExpr(billingModel); ok && strings.TrimSpace(expr) != "" {
+			pricing.BillingMode = billingMode
+			pricing.BillingExpr = expr
+		}
+	}
+}
+
 type PricingVendor struct {
 	ID          int    `json:"id"`
 	Name        string `json:"name"`
@@ -388,39 +429,8 @@ func updatePricing() {
 			pricing.Tags = meta.Tags
 			pricing.VendorID = meta.VendorID
 		}
-		modelPrice, findPrice := ratio_setting.GetModelPrice(model, false)
-		if findPrice {
-			pricing.ModelPrice = modelPrice
-			pricing.QuotaType = 1
-		} else {
-			modelRatio, _, _ := ratio_setting.GetModelRatio(model)
-			pricing.ModelRatio = modelRatio
-			pricing.CompletionRatio = ratio_setting.GetCompletionRatio(model)
-			pricing.QuotaType = 0
-		}
-		if cacheRatio, ok := ratio_setting.GetCacheRatio(model); ok {
-			pricing.CacheRatio = &cacheRatio
-		}
-		if createCacheRatio, ok := ratio_setting.GetCreateCacheRatio(model); ok {
-			pricing.CreateCacheRatio = &createCacheRatio
-		}
-		if imageRatio, ok := ratio_setting.GetImageRatio(model); ok {
-			pricing.ImageRatio = &imageRatio
-		}
-		if ratio_setting.ContainsAudioRatio(model) {
-			audioRatio := ratio_setting.GetAudioRatio(model)
-			pricing.AudioRatio = &audioRatio
-		}
-		if ratio_setting.ContainsAudioCompletionRatio(model) {
-			audioCompletionRatio := ratio_setting.GetAudioCompletionRatio(model)
-			pricing.AudioCompletionRatio = &audioCompletionRatio
-		}
-		if billingMode := billing_setting.GetBillingMode(model); billingMode == "tiered_expr" {
-			if expr, ok := billing_setting.GetBillingExpr(model); ok && strings.TrimSpace(expr) != "" {
-				pricing.BillingMode = billingMode
-				pricing.BillingExpr = expr
-			}
-		} else if target, resolved := ResolveTaskModelAlias(pluginGeneration, model); resolved && target.Declared != "" {
+		pricing.SetBaseModelPricing(model)
+		if target, resolved := ResolveTaskModelAlias(pluginGeneration, model); billing_setting.GetBillingMode(model) != billing_setting.BillingModeTieredExpr && resolved && target.Declared != "" {
 			if tailMode := billing_setting.GetBillingMode(target.Declared); tailMode == "tiered_expr" {
 				if expr, ok := billing_setting.GetBillingExpr(target.Declared); ok && strings.TrimSpace(expr) != "" {
 					pricing.BillingMode = tailMode
