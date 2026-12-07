@@ -41,7 +41,7 @@ func TestSupplierProfilesAndSnapshots(t *testing.T) {
 	require.NotEmpty(t, schema)
 	require.NoError(t, db.Raw("SHOW server_version").Scan(&version).Error)
 	t.Logf("PostgreSQL %s, schema %s", version, schema)
-	require.NoError(t, db.AutoMigrate(&model.PerfMetric{}, &model.Option{}, &model.SystemTask{}))
+	require.NoError(t, db.AutoMigrate(&model.PerfMetric{}, &model.Option{}, &model.SystemTask{}, &model.Supplier{}))
 	oldDB, oldOptions := model.DB, common.OptionMap
 	model.DB, common.OptionMap = db, make(map[string]string)
 	t.Cleanup(func() { model.DB, common.OptionMap = oldDB, oldOptions })
