@@ -859,7 +859,8 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 	})
 
 	const statsPath = "/api/pricing/supplier-stats?model="
-	value := supplierstats.Stats{RequestCount: 4, SuccessRate: 0.75, AvgTtftMs: 20, AvgLatencyMs: 400, AvgTps: 12.5, WindowSec: 3600}
+	cacheHitRate := 0.5
+	value := supplierstats.Stats{CacheHitRate: &cacheHitRate, RequestCount: 4, SuccessRate: 0.75, AvgTtftMs: 20, AvgLatencyMs: 400, AvgTps: 12.5, WindowSec: 3600}
 	statsResponse := request(func(c *gin.Context) {
 		getPricingSupplierStats(c, func(name, group string) (supplierstats.Stats, bool) {
 			assert.Equal(t, modelName, name)
@@ -882,6 +883,7 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 				"avg_latency_ms": float64(400),
 				"avg_tps":        12.5,
 				"window_sec":     float64(3600),
+				"cache_hit_rate": 0.5,
 			},
 		},
 	}, body)
@@ -903,6 +905,34 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 		}
 	}
 	assert.Zero(t, sqlCalls)
+
+	t.Run("uptime filters hidden and unavailable groups before totaling", func(t *testing.T) {
+		require.NoError(t, tx.AutoMigrate(&model.PerfMetricDaily{}))
+		shanghai, err := time.LoadLocation("Asia/Shanghai")
+		require.NoError(t, err)
+		date := time.Now().In(shanghai).AddDate(0, 0, -1).Format(time.DateOnly)
+		rows := []model.PerfMetricDaily{
+			{Date: date, Timezone: shanghai.String(), ModelName: modelName, Group: "t10-model", SampleCount: 25, SuccessCount: 20, FailureCount: 5},
+			{Date: date, Timezone: shanghai.String(), ModelName: modelName, Group: "t10-special", SampleCount: 5, SuccessCount: 5},
+			{Date: date, Timezone: shanghai.String(), ModelName: modelName, Group: "t10-private", SampleCount: 100},
+			{Date: date, Timezone: shanghai.String(), ModelName: modelName, Group: "t10-hidden", SampleCount: 100},
+		}
+		require.NoError(t, tx.Create(&rows).Error)
+		response := request(GetPricingUptime, "/api/pricing/uptime?days=1&model="+modelName, "t10-tier")
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		var body struct {
+			Data struct {
+				Overall []map[string]any
+				Groups  map[string][]map[string]any
+			}
+		}
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &body))
+		assert.Equal(t, []map[string]any{{"date": date, "sample_count": float64(30), "uptime_rate": 25.0 / 30}}, body.Data.Overall)
+		assert.Contains(t, body.Data.Groups, "t10-model")
+		assert.NotContains(t, body.Data.Groups, "t10-hidden")
+		assert.NotContains(t, body.Data.Groups, "t10-private")
+		assert.Equal(t, []map[string]any{{"date": date, "sample_count": float64(5), "insufficient": true}}, body.Data.Groups["t10-special"])
+	})
 
 	t.Run("billing model variants", func(t *testing.T) {
 		const base = "t18-billing-model"

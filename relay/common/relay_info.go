@@ -228,6 +228,8 @@ type RelayInfo struct {
 	requestInferredToolKey string
 	// PerformanceOutputTokens is captured by settlement and sampled once at
 	// the request boundary, independently of billing success or failure.
+	PerformancePromptTokens      int64
+	PerformanceCachedTokens      int64
 	PerformanceOutputTokens      int64
 	PerformanceBusinessRejection bool
 
@@ -1330,4 +1332,27 @@ func RemoveGeminiDisabledFields(jsonData []byte) ([]byte, error) {
 		}
 	}
 	return doc.Bytes(), nil
+}
+
+// SetPerformanceInputUsage captures the input denominator and cache reads for
+// the current attempt without changing the usage passed to settlement.
+func (info *RelayInfo) SetPerformanceInputUsage(usage *dto.Usage, claudeExclusiveInput bool) {
+	prompt := int64(max(0, usage.PromptTokens))
+	cached := int64(usage.PromptTokensDetails.CachedTokens)
+	if cached == 0 && usage.InputTokensDetails != nil {
+		cached = int64(usage.InputTokensDetails.CachedTokens)
+	}
+	if cached == 0 {
+		cached = int64(usage.PromptCacheHitTokens)
+	}
+	cached = max(0, cached)
+	if prompt == 0 && !claudeExclusiveInput {
+		prompt = int64(max(0, usage.InputTokens))
+	}
+	if claudeExclusiveInput {
+		// Native Claude input_tokens excludes both cache reads and cache writes.
+		prompt += cached + int64(max(0, usage.PromptTokensDetails.CacheCreationTokensTotal()))
+	}
+	info.PerformancePromptTokens = prompt
+	info.PerformanceCachedTokens = min(prompt, cached)
 }

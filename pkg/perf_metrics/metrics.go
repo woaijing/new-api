@@ -71,6 +71,8 @@ func RecordRelayAttempt(ctx context.Context, info *relaycommon.RelayInfo, apiErr
 		HasTtft:      hasTtft,
 		Success:      outcome == OutcomeSuccess,
 		OutputTokens: info.PerformanceOutputTokens,
+		PromptTokens: info.PerformancePromptTokens,
+		CachedTokens: info.PerformanceCachedTokens,
 		GenerationMs: generationMs,
 	})
 }
@@ -361,6 +363,8 @@ func mergeModelTotals(totals map[string]counters, modelName string, value counte
 	current.totalLatencyMs += value.totalLatencyMs
 	current.ttftSumMs += value.ttftSumMs
 	current.ttftCount += value.ttftCount
+	current.promptTokens += value.promptTokens
+	current.cachedTokens += value.cachedTokens
 	current.outputTokens += value.outputTokens
 	current.generationMs += value.generationMs
 	totals[modelName] = current
@@ -379,6 +383,8 @@ func mergeModelBucket(modelBuckets map[string]map[int64]counters, modelName stri
 	current.totalLatencyMs += value.totalLatencyMs
 	current.ttftSumMs += value.ttftSumMs
 	current.ttftCount += value.ttftCount
+	current.promptTokens += value.promptTokens
+	current.cachedTokens += value.cachedTokens
 	current.outputTokens += value.outputTokens
 	current.generationMs += value.generationMs
 	modelBuckets[modelName][bucketTs] = current
@@ -448,6 +454,8 @@ func mergeCounters(merged map[bucketKey]counters, key bucketKey, value counters)
 	current.totalLatencyMs += value.totalLatencyMs
 	current.ttftSumMs += value.ttftSumMs
 	current.ttftCount += value.ttftCount
+	current.promptTokens += value.promptTokens
+	current.cachedTokens += value.cachedTokens
 	current.outputTokens += value.outputTokens
 	current.generationMs += value.generationMs
 	merged[key] = current
@@ -598,6 +606,10 @@ func recordRedis(key bucketKey, sample Sample) {
 	if sample.OutputTokens > 0 && sample.GenerationMs > 0 {
 		pipe.HIncrBy(ctx, redisKey, "out", sample.OutputTokens)
 		pipe.HIncrBy(ctx, redisKey, "gen_ms", sample.GenerationMs)
+	}
+	if sample.PromptTokens > 0 {
+		pipe.HIncrBy(ctx, redisKey, "prompt", sample.PromptTokens)
+		pipe.HIncrBy(ctx, redisKey, "cached", min(sample.PromptTokens, max(0, sample.CachedTokens)))
 	}
 	pipe.Expire(ctx, redisKey, time.Hour)
 	_, _ = pipe.Exec(ctx)

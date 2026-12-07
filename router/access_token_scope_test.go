@@ -136,6 +136,9 @@ func TestAccessTokenRouteRulesCoverEveryDashboardRoute(t *testing.T) {
 	statsRule, ok := middleware.AccessTokenRouteRule("GET /api/pricing/supplier-stats")
 	require.True(t, ok)
 	assert.Equal(t, pricingRule, statsRule)
+	uptimeRule, ok := middleware.AccessTokenRouteRule("GET /api/pricing/uptime")
+	require.True(t, ok)
+	assert.Equal(t, pricingRule, uptimeRule)
 
 	permissionRoutes := map[string]authz.Permission{}
 	for _, route := range channelPermissionRoutes {

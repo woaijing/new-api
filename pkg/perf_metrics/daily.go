@@ -1,0 +1,211 @@
+package perfmetrics
+
+import (
+	"context"
+	"slices"
+	"sync"
+	"time"
+	_ "time/tzdata"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
+)
+
+const maxUptimeDays = 30
+
+type UptimePoint struct {
+	Date         string   `json:"date"`
+	SampleCount  int64    `json:"sample_count"`
+	UptimeRate   *float64 `json:"uptime_rate,omitempty"`
+	Insufficient bool     `json:"insufficient,omitempty"`
+}
+
+type UptimeResult struct {
+	ModelName string                   `json:"model_name"`
+	Timezone  string                   `json:"timezone"`
+	Overall   []UptimePoint            `json:"overall"`
+	Groups    map[string][]UptimePoint `json:"groups"`
+}
+
+var uptimeCache = struct {
+	sync.Mutex
+	day  time.Time
+	rows map[string][]model.PerfMetricDaily
+}{}
+
+func siteDay(now time.Time) time.Time {
+	common.OptionMapRWMutex.RLock()
+	zone := operation_setting.GetGeneralSetting().SiteTimezone
+	common.OptionMapRWMutex.RUnlock()
+	location, err := time.LoadLocation(zone)
+	if err != nil || zone == "" || zone == "Local" {
+		location, _ = time.LoadLocation("Asia/Shanghai")
+	}
+	local := now.In(location)
+	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, location)
+}
+
+func sampleRatio(numerator, denominator int64) *float64 {
+	if denominator <= 0 {
+		return nil
+	}
+	rate := min(1, max(0, float64(numerator)/float64(denominator)))
+	return &rate
+}
+
+// rollupCompletedDays checks for missing dates at startup and then processes
+// yesterday. Leave time for other nodes to flush their last completed bucket.
+func rollupCompletedDays(ctx context.Context, now, today time.Time, backfill bool, bucketSeconds int64, flushInterval time.Duration) (bool, error) {
+	yesterday := today.AddDate(0, 0, -1)
+	first := yesterday
+	if backfill {
+		first = today.AddDate(0, 0, -maxUptimeDays)
+	}
+	end := today
+	nextBucket := today.Unix() + (bucketSeconds-today.Unix()%bucketSeconds)%bucketSeconds
+	yesterdayReady := !now.Before(time.Unix(nextBucket, 0).Add(2 * flushInterval))
+	if !yesterdayReady {
+		end = yesterday
+	}
+	if !first.Before(end) {
+		return false, nil
+	}
+	dates, err := model.CompletedPerfMetricDates(ctx, today.Location().String(), first.Format(time.DateOnly), end.Format(time.DateOnly))
+	if err != nil {
+		return false, err
+	}
+	complete := yesterdayReady
+	for day := first; day.Before(end); day = day.AddDate(0, 0, 1) {
+		if slices.Contains(dates, day.Format(time.DateOnly)) {
+			continue
+		}
+		done, err := model.RollupPerfMetricDate(ctx, day)
+		if err != nil {
+			return false, err
+		}
+		complete = complete && done
+	}
+	return complete, nil
+}
+
+func queryDailyRows(ctx context.Context, name string, today time.Time) ([]model.PerfMetricDaily, error) {
+	uptimeCache.Lock()
+	if !sameSiteDay(uptimeCache.day, today) {
+		uptimeCache.day = today
+		uptimeCache.rows = make(map[string][]model.PerfMetricDaily)
+	}
+	rows, ok := uptimeCache.rows[name]
+	uptimeCache.Unlock()
+	if ok {
+		return rows, nil
+	}
+
+	first := today.AddDate(0, 0, -maxUptimeDays)
+	err := model.DB.WithContext(ctx).
+		Where("model_name IN ? AND timezone = ? AND date >= ? AND date < ?",
+			[]string{name, ""}, today.Location().String(), first.Format(time.DateOnly), today.Format(time.DateOnly)).
+		Find(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	completed := 0
+	for _, row := range rows {
+		if row.ModelName == "" {
+			completed++
+		}
+	}
+	if completed == maxUptimeDays {
+		uptimeCache.Lock()
+		if sameSiteDay(uptimeCache.day, today) && len(uptimeCache.rows) < 2000 {
+			uptimeCache.rows[name] = rows
+		}
+		uptimeCache.Unlock()
+	}
+	return rows, nil
+}
+
+func sameSiteDay(a, b time.Time) bool {
+	return a.Equal(b) && a.Location().String() == b.Location().String()
+}
+
+// QueryUptime returns the latest complete calendar dates, restricted to
+// currently visible groups supplied by the caller.
+func QueryUptime(ctx context.Context, name string, days int, groups []string) (UptimeResult, error) {
+	today := siteDay(time.Now())
+	days = min(maxUptimeDays, max(1, days))
+	result := UptimeResult{
+		ModelName: name,
+		Timezone:  today.Location().String(),
+		Overall:   make([]UptimePoint, days),
+		Groups:    make(map[string][]UptimePoint, len(groups)),
+	}
+	common.OptionMapRWMutex.RLock()
+	minSamples := max(1, perf_metrics_setting.GetSetting().UptimeMinSamples)
+	common.OptionMapRWMutex.RUnlock()
+	dateIndex := make(map[string]int, days)
+	for i := range days {
+		date := today.AddDate(0, 0, i-days).Format(time.DateOnly)
+		dateIndex[date] = i
+		result.Overall[i] = UptimePoint{Date: date, Insufficient: true}
+	}
+	for _, group := range groups {
+		result.Groups[group] = slices.Clone(result.Overall)
+	}
+	if len(groups) == 0 {
+		return result, nil
+	}
+	rows, err := queryDailyRows(ctx, name, today)
+	if err != nil {
+		return UptimeResult{}, err
+	}
+	successes := make([]int64, days)
+	for _, row := range rows {
+		points, visible := result.Groups[row.Group]
+		i, inWindow := dateIndex[row.Date]
+		if row.ModelName == "" || !visible || !inWindow {
+			continue
+		}
+		points[i].SampleCount = row.SampleCount
+		points[i].Insufficient = row.SampleCount < minSamples
+		if !points[i].Insufficient {
+			points[i].UptimeRate = sampleRatio(row.SuccessCount, row.SampleCount)
+		}
+		result.Overall[i].SampleCount += row.SampleCount
+		successes[i] += row.SuccessCount
+	}
+	for i := range result.Overall {
+		point := &result.Overall[i]
+		point.Insufficient = point.SampleCount < minSamples
+		if !point.Insufficient {
+			point.UptimeRate = sampleRatio(successes[i], point.SampleCount)
+		}
+	}
+	return result, nil
+}
+
+// SupplierUptime7Days returns sample-weighted uptime across the group's models.
+// Callers must enforce supplier visibility before exposing the result.
+func SupplierUptime7Days(ctx context.Context, group string) (*float64, error) {
+	if group == "" {
+		return nil, nil
+	}
+	today := siteDay(time.Now())
+	var totals model.PerfMetricDaily
+	err := model.DB.WithContext(ctx).Model(&model.PerfMetricDaily{}).
+		Select("COALESCE(SUM(success_count), 0) AS success_count, COALESCE(SUM(sample_count), 0) AS sample_count").
+		Where(map[string]any{"group": group, "timezone": today.Location().String()}).
+		Where("date >= ? AND date < ?", today.AddDate(0, 0, -7).Format(time.DateOnly), today.Format(time.DateOnly)).
+		Scan(&totals).Error
+	if err != nil {
+		return nil, err
+	}
+	common.OptionMapRWMutex.RLock()
+	minSamples := max(1, perf_metrics_setting.GetSetting().UptimeMinSamples)
+	common.OptionMapRWMutex.RUnlock()
+	if totals.SampleCount < minSamples {
+		return nil, nil
+	}
+	return sampleRatio(totals.SuccessCount, totals.SampleCount), nil
+}

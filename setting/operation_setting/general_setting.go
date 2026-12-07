@@ -11,6 +11,7 @@ const (
 )
 
 type GeneralSetting struct {
+	SiteTimezone        string `json:"site_timezone"`
 	DocsLink            string `json:"docs_link"`
 	PingIntervalEnabled bool   `json:"ping_interval_enabled"`
 	PingIntervalSeconds int    `json:"ping_interval_seconds"`
@@ -24,6 +25,7 @@ type GeneralSetting struct {
 
 // 默认配置
 var generalSetting = GeneralSetting{
+	SiteTimezone:               "Asia/Shanghai",
 	DocsLink:                   "https://docs.newapi.pro",
 	PingIntervalEnabled:        false,
 	PingIntervalSeconds:        60,

@@ -142,17 +142,21 @@ func TestSupplierProfilesAndSnapshots(t *testing.T) {
 			ModelName: streamModel, Group: "default", BucketTs: bucket - 3600,
 			RequestCount: 1, SuccessCount: 1, TotalLatencyMs: 1000,
 			TtftSumMs: 300, TtftCount: 1, OutputTokens: 20, GenerationMs: 500,
+			PromptTokens: 40, CachedTokens: 10,
 		}).Error)
 		perfmetrics.Record(perfmetrics.Sample{
 			Model: streamModel, Group: "default", LatencyMs: 3000, TtftMs: 100,
 			HasTtft: true, Success: true, OutputTokens: 40, GenerationMs: 1500,
+			PromptTokens: 20, CachedTokens: 5,
 		})
 		redisKey := func(name string) string { return fmt.Sprintf("perf:%s:default:%d", name, bucket) }
 		require.Eventually(t, func() bool {
 			return client.HGet(ctx, redisKey(streamModel), "req").Val() == "1"
 		}, time.Second, time.Millisecond)
+		assert.Equal(t, "20", client.HGet(ctx, redisKey(streamModel), "prompt").Val())
+		assert.Equal(t, "5", client.HGet(ctx, redisKey(streamModel), "cached").Val())
 		// Add a second node's sample to the shared view of the current bucket.
-		require.NoError(t, client.HSet(ctx, redisKey(streamModel), "req", 2, "lat", 4000).Err())
+		require.NoError(t, client.HSet(ctx, redisKey(streamModel), "req", 2, "lat", 4000, "prompt", 60, "cached", 40).Err())
 		require.NoError(t, client.HSet(ctx, redisKey(nonstreamModel), "req", 1, "ok", 1, "lat", 400, "out", 8, "gen_ms", 400).Err())
 		require.NoError(t, db.Create(&model.PerfMetric{
 			ModelName: failedModel, Group: "default", BucketTs: bucket - 3600,
@@ -173,13 +177,14 @@ func TestSupplierProfilesAndSnapshots(t *testing.T) {
 
 		require.NoError(t, refresh(ctx, now, time.Hour))
 		seconds := now.Unix() - bucket + 3600
+		cacheHitRate := 0.5
 		for _, tc := range []struct {
 			model string
 			stats Stats
 		}{
-			{streamModel, Stats{3, 2.0 / 3, 200, 1666, 30, seconds}},
-			{nonstreamModel, Stats{1, 1, 0, 400, 20, seconds}},
-			{failedModel, Stats{2, 0.5, 0, 800, 0, seconds}},
+			{streamModel, Stats{3, 2.0 / 3, 200, 1666, 30, seconds, &cacheHitRate}},
+			{nonstreamModel, Stats{1, 1, 0, 400, 20, seconds, nil}},
+			{failedModel, Stats{2, 0.5, 0, 800, 0, seconds, nil}},
 			{"t05:missing", Stats{}},
 		} {
 			t.Run(tc.model, func(t *testing.T) {
