@@ -124,7 +124,7 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 		order := requestSupplierGroupOrder(param.Ctx, param.ModelName, orderRequestSupplierGroups)
 		autoGroups := order.allowed
 		if len(autoGroups) == 0 && len(order.disabled) > 0 {
-			return nil, param.TokenGroup, errSuppliersDisabled
+			return nil, param.TokenGroup, ErrSuppliersDisabled
 		}
 		if len(autoGroups) == 0 {
 			return nil, param.TokenGroup, errors.New("auto groups is not enabled")
@@ -143,8 +143,13 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 
 		// A later group can still serve the model after an earlier lookup fails.
 		var lookupErr error
+		var blockedOnRetry bool
 		for i := startGroupIndex; i < len(autoGroups); i++ {
 			autoGroup := autoGroups[i]
+			if model.SupplierGroupBlocksUser(autoGroup, param.Ctx.GetInt("id")) {
+				blockedOnRetry = true
+				continue
+			}
 			// Calculate priorityRetry for current group
 			// 计算当前分组的 priorityRetry
 			groupRetry := param.GetRetry()
@@ -206,15 +211,18 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			for _, group := range order.disabled {
 				candidate, _ := model.GetRandomSatisfiedChannel(group, param.ModelName, 0, filters)
 				if candidate != nil {
-					return nil, param.TokenGroup, errSuppliersDisabled
+					return nil, param.TokenGroup, ErrSuppliersDisabled
 				}
 			}
+		}
+		if blockedOnRetry && lookupErr == nil {
+			return nil, param.TokenGroup, ErrSuppliersDisabled
 		}
 		return nil, param.TokenGroup, lookupErr
 	}
 
 	if supplierDisabled(param.Ctx, param.ModelName, param.TokenGroup) {
-		return nil, param.TokenGroup, errSuppliersDisabled
+		return nil, param.TokenGroup, ErrSuppliersDisabled
 	}
 	channel, err := model.GetRandomSatisfiedChannel(
 		param.TokenGroup,
@@ -324,7 +332,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 		if len(order.allowed) == 0 && len(order.disabled) != 0 {
 			return nil, "", suppliersDisabledSelectionError()
 		}
-	} else if selectErr := CheckSupplierAccess(c, modelName, usingGroup, 0); selectErr != nil {
+	} else if selectErr := CheckSupplierAccess(c, modelName, usingGroup, nil); selectErr != nil {
 		return nil, "", selectErr
 	}
 	if pin, found, overridden := constraints.ResolvedPin(); found {
@@ -348,10 +356,8 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 				FilterKind: kind, Channel: channel,
 			}
 		}
-		if usingGroup == "auto" {
-			if selectErr := CheckSupplierAccess(c, modelName, usingGroup, channel.Id); selectErr != nil {
-				return nil, "", selectErr
-			}
+		if selectErr := CheckSupplierAccess(c, modelName, usingGroup, channel); selectErr != nil {
+			return nil, "", selectErr
 		}
 		return channel, "", nil
 	}
@@ -412,7 +418,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			}
 			configured, err = model.IsModelConfiguredForGroups(groups, modelName)
 		}
-		if errors.Is(err, errSuppliersDisabled) {
+		if errors.Is(err, ErrSuppliersDisabled) {
 			return nil, selectGroup, suppliersDisabledSelectionError()
 		}
 		if err != nil {
@@ -448,7 +454,10 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 
 // CheckSupplierAccess applies account preferences to a fixed supplier or an
 // auto-group channel pin.
-func CheckSupplierAccess(c *gin.Context, modelName, group string, pinnedChannelID int) *ChannelSelectError {
+func CheckSupplierAccess(c *gin.Context, modelName, group string, channel *model.Channel) *ChannelSelectError {
+	if channel != nil && model.SupplierChannelBlocksUser(channel, c.GetInt("id")) {
+		return suppliersDisabledSelectionError()
+	}
 	if group != "auto" {
 		if supplierDisabled(c, modelName, group) {
 			return suppliersDisabledSelectionError()
@@ -457,8 +466,8 @@ func CheckSupplierAccess(c *gin.Context, modelName, group string, pinnedChannelI
 	}
 	order := requestSupplierGroupOrder(c, modelName, orderRequestSupplierGroups)
 	if len(order.disabled) != 0 && (len(order.allowed) == 0 ||
-		model.IsChannelEnabledForAnyGroupModel(order.disabled, modelName, pinnedChannelID) &&
-			!model.IsChannelEnabledForAnyGroupModel(order.allowed, modelName, pinnedChannelID)) {
+		channel != nil && model.IsChannelEnabledForAnyGroupModel(order.disabled, modelName, channel.Id) &&
+			!model.IsChannelEnabledForAnyGroupModel(order.allowed, modelName, channel.Id)) {
 		return suppliersDisabledSelectionError()
 	}
 	return nil

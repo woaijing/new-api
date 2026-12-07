@@ -5,6 +5,7 @@ import (
 	"context"
 	"embed"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -387,6 +388,10 @@ func InitResources() error {
 	model.InitOptionMap()
 	if err := model.RefreshSupplierRouting(); err != nil {
 		return err
+	}
+
+	if err := model.RefreshSupplierUserBlocks(); err != nil {
+		return fmt.Errorf("load supplier user blocks: %w", err)
 	}
 
 	// 清理旧的磁盘缓存文件

@@ -65,6 +65,10 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/supplier/self":        accessTokenScopeRule("profile:read"),
 	"PUT /api/supplier/profile":     accessTokenScopeRule("profile:write"),
 
+	"GET /api/supplier/user-blocks":             accessTokenScopeRule("profile:read"),
+	"POST /api/supplier/user-blocks":            accessTokenScopeRule("profile:write"),
+	"DELETE /api/supplier/user-blocks/:user_id": accessTokenScopeRule("profile:write"),
+
 	// router/api-router.go: /api/user (self)
 	"GET /api/user/sessions":                       accessTokenSessionRule,
 	"DELETE /api/user/sessions/:sid":               accessTokenSessionRule,
