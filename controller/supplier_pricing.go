@@ -28,7 +28,6 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 )
@@ -65,18 +64,11 @@ func GetSupplierPricing(c *gin.Context) {
 		supplierError(c, err)
 		return
 	}
-	catalog := make(map[string]model.Pricing)
-	for _, price := range model.GetPricing() {
-		catalog[price.ModelName] = price
-	}
+	catalog := supplierPricingCatalog()
 	snapshot := ratio_setting.GetGroupRatioSetting().GroupModelRatio.Snapshot()
 	prices := make([]supplierModelPrice, 0, len(names))
 	for _, name := range names {
-		price, ok := catalog[name]
-		if !ok {
-			continue
-		}
-		canonical, priced := price.SetBaseModelPricing(service.ResolveBillingModelName(name))
+		price, canonical, priced := supplierBaseQuote(catalog, name)
 		if !priced {
 			continue
 		}
@@ -106,7 +98,11 @@ func PutSupplierPricing(c *gin.Context) {
 		return
 	}
 	identity, _ := middleware.CurrentSupplier(c)
-	err := model.UpdateSupplierModelRatios(identity.ID, c.GetInt("id"), c.ClientIP(), input.Ratios, resolveConfiguredBillingModel)
+	catalog := supplierPricingCatalog()
+	err := model.UpdateSupplierModelRatios(identity.ID, c.GetInt("id"), c.ClientIP(), input.Ratios, func(name string) (string, bool) {
+		_, canonical, priced := supplierBaseQuote(catalog, name)
+		return canonical, priced
+	})
 	var invalid *model.SupplierPricingError
 	switch {
 	case errors.As(err, &invalid):
@@ -121,16 +117,22 @@ func PutSupplierPricing(c *gin.Context) {
 	}
 }
 
-func resolveConfiguredBillingModel(name string) (string, bool) {
-	canonical := service.ResolveBillingModelName(name)
-	if _, ok := ratio_setting.GetModelPrice(canonical, false); ok || ratio_setting.HasConfiguredModelRatio(canonical) {
-		return canonical, true
+func supplierPricingCatalog() map[string]model.Pricing {
+	prices := model.GetPricing()
+	catalog := make(map[string]model.Pricing, len(prices))
+	for _, price := range prices {
+		catalog[price.ModelName] = price
 	}
-	if billing_setting.GetBillingMode(canonical) == billing_setting.BillingModeTieredExpr {
-		expr, ok := billing_setting.GetBillingExpr(canonical)
-		return canonical, ok && expr != ""
+	return catalog
+}
+
+func supplierBaseQuote(catalog map[string]model.Pricing, name string) (model.Pricing, string, bool) {
+	price, ok := catalog[name]
+	if !ok {
+		return model.Pricing{}, "", false
 	}
-	return canonical, false
+	canonical, priced := price.SetBaseModelPricing(service.ResolveBillingModelName(name))
+	return price, canonical, priced
 }
 
 func ListSupplierPriceChanges(c *gin.Context) {

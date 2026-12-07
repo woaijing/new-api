@@ -20,6 +20,7 @@ package controller
 
 import (
 	"cmp"
+	"context"
 	"math"
 	"net/http"
 	"slices"
@@ -29,6 +30,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
@@ -49,7 +51,7 @@ type supplierOverviewNumbers struct {
 	ModelFamilyCount int      `json:"model_family_count"`
 	MinInputPrice    *float64 `json:"min_input_price_per_million,omitempty"`
 	MinRequestPrice  *float64 `json:"min_price_per_request,omitempty"`
-	MaxContextLength *int     `json:"max_context_length,omitempty"`
+	MaxContextLength *int64   `json:"max_context_length,omitempty"`
 	Availability7d   *float64 `json:"availability_7d,omitempty"`
 }
 
@@ -66,7 +68,7 @@ var supplierOverviewCache = struct {
 
 // Only group-level aggregates are cached. Authorization, profile visibility and
 // account preferences are applied to each response.
-func cachedSupplierOverview(userGroup string) map[string]supplierOverviewNumbers {
+func cachedSupplierOverview(ctx context.Context, userGroup string) map[string]supplierOverviewNumbers {
 	supplierOverviewCache.RLock()
 	snapshot := supplierOverviewCache.byGroup[userGroup]
 	supplierOverviewCache.RUnlock()
@@ -80,7 +82,7 @@ func cachedSupplierOverview(userGroup string) map[string]supplierOverviewNumbers
 		if time.Now().Before(snapshot.expires) {
 			return snapshot.numbers, nil
 		}
-		numbers := buildSupplierOverview(userGroup)
+		numbers := buildSupplierOverview(context.WithoutCancel(ctx), userGroup)
 		supplierOverviewCache.Lock()
 		if len(supplierOverviewCache.byGroup) >= 128 {
 			clear(supplierOverviewCache.byGroup)
@@ -94,7 +96,7 @@ func cachedSupplierOverview(userGroup string) map[string]supplierOverviewNumbers
 	return value.(map[string]supplierOverviewNumbers)
 }
 
-func buildSupplierOverview(userGroup string) map[string]supplierOverviewNumbers {
+func buildSupplierOverview(ctx context.Context, userGroup string) map[string]supplierOverviewNumbers {
 	numbers := make(map[string]supplierOverviewNumbers)
 	families := make(map[string]map[int]struct{})
 	for _, item := range model.GetPricing() {
@@ -109,6 +111,9 @@ func buildSupplierOverview(userGroup string) map[string]supplierOverviewNumbers 
 		for _, group := range item.EnableGroup {
 			row := numbers[group]
 			row.ModelCount++
+			if item.ContextLength != nil && (row.MaxContextLength == nil || *item.ContextLength > *row.MaxContextLength) {
+				row.MaxContextLength = item.ContextLength
+			}
 			if item.VendorID > 0 {
 				if families[group] == nil {
 					families[group] = make(map[int]struct{})
@@ -131,6 +136,15 @@ func buildSupplierOverview(userGroup string) map[string]supplierOverviewNumbers 
 			numbers[group] = row
 		}
 	}
+	for group, row := range numbers {
+		uptime, err := perfmetrics.SupplierUptime7Days(ctx, group)
+		if err != nil {
+			common.SysError("supplier overview uptime: " + err.Error())
+			continue
+		}
+		row.Availability7d = uptime
+		numbers[group] = row
+	}
 	return numbers
 }
 
@@ -138,7 +152,7 @@ func pricingSupplierOverviews(c *gin.Context) map[string]supplierOverview {
 	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
 	usable := service.GetUserUsableGroups(userGroup)
 	profiles := supplier_setting.GetProfiles()
-	numbers := cachedSupplierOverview(userGroup)
+	numbers := cachedSupplierOverview(c.Request.Context(), userGroup)
 	settings, _ := common.GetContextKeyType[dto.UserSetting](c, constant.ContextKeyUserSetting)
 	disabled := make(map[string]bool)
 	for name, groups := range settings.DisabledSuppliers {

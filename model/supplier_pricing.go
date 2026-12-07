@@ -102,7 +102,9 @@ func UpdateSupplierModelRatios(id, userID int, ip string, patch map[string]*floa
 		for _, name := range names {
 			if canonical, priced := resolve(name); priced {
 				editable[name] = canonical
-				editable[canonical] = canonical
+				if _, exists := editable[canonical]; !exists {
+					editable[canonical] = canonical
+				}
 			}
 		}
 		ratios, err := supplierOptionMap[map[string]float64](current, key)

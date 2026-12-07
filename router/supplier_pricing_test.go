@@ -29,7 +29,9 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -37,6 +39,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -300,7 +303,7 @@ func TestSupplierPricingPostgreSQL(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(&model.SupplierPriceChange{}))
 	require.JSONEq(t, concurrent, ratios())
 
-	charge := func(name string, tokens, want int) {
+	charge := func(t *testing.T, name string, tokens, want int) {
 		t.Helper()
 		var before, after model.User
 		require.NoError(t, db.First(&before, aUser.Id).Error)
@@ -309,14 +312,19 @@ func TestSupplierPricingPostgreSQL(t *testing.T) {
 		info := &relaycommon.RelayInfo{OriginModelName: name, UsingGroup: groupA, UserGroup: "default",
 			UserId: aUser.Id, StartTime: time.Now(), IsPlayground: true,
 			ChannelMeta: &relaycommon.ChannelMeta{ChannelId: channel.Id}}
-		price, err := helper.ModelPriceHelper(ctx, info, tokens, &relaytypes.TokenCountMeta{})
-		require.NoError(t, err)
-		info.PriceData = price
-		common.LogConsumeEnabled = false
-		service.PostTextConsumeQuota(ctx, info, &dto.Usage{PromptTokens: tokens, TotalTokens: tokens}, nil)
+		if tokens == 0 {
+			price, err := helper.ModelPriceHelperPerCall(ctx, info)
+			require.NoError(t, err)
+			require.NoError(t, service.PostConsumeQuota(info, price.Quota, 0, false))
+		} else {
+			price, err := helper.ModelPriceHelper(ctx, info, tokens, &relaytypes.TokenCountMeta{})
+			require.NoError(t, err)
+			info.PriceData = price
+			service.PostTextConsumeQuota(ctx, info, &dto.Usage{PromptTokens: tokens, TotalTokens: tokens}, nil)
+		}
 		require.NoError(t, db.First(&after, aUser.Id).Error)
 		assert.Equal(t, want, before.Quota-after.Quota, "wallet debit for %s", name)
-		t.Logf("model %s, multiplier %g, tokens %d, settled quota %d", name, price.GroupRatioInfo.GroupRatio, tokens, before.Quota-after.Quota)
+		t.Logf("model %s, tokens %d, settled quota %d", name, tokens, before.Quota-after.Quota)
 	}
 	published := ratio_setting.GetGroupRatioSetting().GroupModelRatio.Snapshot()
 	for _, price := range []struct {
@@ -330,23 +338,23 @@ func TestSupplierPricingPostgreSQL(t *testing.T) {
 		assert.True(t, ok, "%s/%s", price.group, price.model)
 		assert.Equal(t, price.ratio, ratio)
 	}
-	charge(alias, 100, 600)
-	charge(callModel, 100, 100)
-	charge(exprModel, 100, 400)
+	charge(t, alias, 100, 600)
+	charge(t, callModel, 100, 100)
+	charge(t, exprModel, 100, 400)
 	check(http.MethodPut, pricing, aToken, `{"ratios":{"t29-token":0.001,"t29-call":0.001,"t29-expr":0.001}}`, http.StatusOK)
-	charge(tokenModel, 1, 1)
-	charge(callModel, 1, 0)
-	charge(exprModel, 1, 0)
+	charge(t, tokenModel, 1, 1)
+	charge(t, callModel, 1, 0)
+	charge(t, exprModel, 1, 0)
 	check(http.MethodPut, pricing, aToken, `{"ratios":{"t29-token":null}}`, http.StatusOK)
-	charge(tokenModel, 2, 5)
+	charge(t, tokenModel, 2, 5)
 	var groupOption model.Option
 	require.NoError(t, db.Take(&groupOption, &model.Option{Key: "GroupRatio"}).Error)
 	assert.JSONEq(t, `{"default":1,"t29-a":1.25,"t29-b":1}`, groupOption.Value)
 	assert.JSONEq(t, `{"t29-a":{"t29-call":0.001,"t29-expr":0.001},"t29-b":{"t29-other":1.5}}`, ratios())
 	// A large enough request distinguishes a surviving low multiplier
 	// from fallback to the group multiplier despite integer rounding.
-	charge(callModel, 100, 0)
-	charge(exprModel, 100, 0)
+	charge(t, callModel, 100, 0)
+	charge(t, exprModel, 100, 0)
 
 	require.NoError(t, db.Model(&a).Update("status", model.SupplierSuspended).Error)
 	// State can change after middleware authorizes a request.
@@ -417,4 +425,69 @@ func TestSupplierPricingPostgreSQL(t *testing.T) {
 	var count int64
 	require.NoError(t, db.Model(&model.SupplierPriceChange{}).Where("supplier_id IN ?", []int{a.ID, b.ID}).Count(&count).Error)
 	assert.EqualValues(t, 8, count)
+
+	require.NoError(t, db.Model(&a).Update("status", model.SupplierActive).Error)
+	t.Run("display names update the keys used in wallet billing", func(t *testing.T) {
+		const taskAlias = "t44-task@effort:high"
+		const fallbackAlias = "t29-unpriced@effort:high"
+		oldSelfUse := operation_setting.SelfUseModeEnabled
+		operation_setting.SelfUseModeEnabled = true
+		t.Cleanup(func() { operation_setting.SelfUseModeEnabled = oldSelfUse })
+		_, err := jsplugin.DefaultRegistry.Register(`
+export const meta = {
+  apiVersion: 1, key: "t44-pricing", name: "Pricing Test", version: "1.0.0",
+  author: {name: "Test"}, models: ["t44-task@effort:high"], fetchMode: "per_task",
+  usageSchema: { jobs: {type: "number", unit: "count",
+    description: {en: "Task unit price", zh: "任务单价"}} }
+};
+export function buildSubmitRequest() { return {}; }
+export function parseSubmitResponse() { return {}; }
+export function buildQueryRequest() { return {}; }
+export function parseTaskResult() { return {}; }
+`, jsplugin.Options{})
+		require.NoError(t, err)
+		t.Cleanup(func() { jsplugin.DefaultRegistry.Unregister("t44-pricing") })
+		taskChannel := addChannel(groupA, common.ChannelStatusEnabled, taskAlias)
+		taskChannel.SetSetting(dto.ChannelSettings{TaskPluginKey: "t44-pricing"})
+		require.NoError(t, db.Model(&taskChannel).Updates(map[string]any{
+			"type": constant.ChannelTypeTaskPlugin, "setting": taskChannel.Setting,
+		}).Error)
+		addChannel(groupA, common.ChannelStatusEnabled, fallbackAlias)
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"t29-call":0.0001,"t44-task":0.001,"t44-task@effort:high":0.0002}`))
+		model.InvalidatePricingCache()
+
+		for _, tc := range []struct {
+			name, billingName     string
+			tokens, before, after int
+		}{
+			{fallbackAlias, "t29-unpriced", 8, 375, 600},
+			{taskAlias, taskAlias, 0, 125, 200},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var quotes struct {
+					Data []struct {
+						Name        string  `json:"model_name"`
+						BillingName string  `json:"billing_model_name"`
+						Ratio       float64 `json:"current_ratio"`
+					} `json:"data"`
+				}
+				result := check(http.MethodGet, pricing, aToken, "", http.StatusOK)
+				require.NoError(t, common.Unmarshal(result.Body.Bytes(), &quotes))
+				found := false
+				for _, row := range quotes.Data {
+					if row.Name == tc.name {
+						found = true
+						assert.Equal(t, tc.billingName, row.BillingName)
+						assert.Equal(t, 1.25, row.Ratio)
+					}
+				}
+				require.True(t, found, result.Body.String())
+				charge(t, tc.name, tc.tokens, tc.before)
+				check(http.MethodPut, pricing, aToken, `{"ratios":{"`+tc.name+`":2}}`, http.StatusOK)
+				charge(t, tc.name, tc.tokens, tc.after)
+			})
+		}
+		assert.JSONEq(t, `{"t29-a":{"t29-call":0.001,"t29-expr":0.001,"t29-unpriced":2,"t44-task@effort:high":2},"t29-b":{"t29-other":1.5}}`, ratios())
+	})
+
 }
