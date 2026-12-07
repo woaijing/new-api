@@ -82,6 +82,7 @@ import {
 } from '../../lib/model-form'
 import type { Model } from '../../types'
 import { ModelConnections } from '../model-connections'
+import { ModelCatalogFields } from './model-catalog-fields'
 
 export function ModelMutateDrawer(props: {
   open: boolean
@@ -528,6 +529,11 @@ export function ModelMutateDrawer(props: {
                         )}
                       />
                     </SideDrawerSection>
+
+                    <ModelCatalogFields
+                      open={props.open}
+                      control={form.control}
+                    />
 
                     {/* Status & Sync */}
                     <SideDrawerSection>

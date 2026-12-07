@@ -83,6 +83,10 @@ func listModelsMeta(c *gin.Context, keyword, vendor string) {
 	})
 }
 
+func GetModelCatalogOptions(c *gin.Context) {
+	common.ApiSuccess(c, model.GetModelCatalogOptions())
+}
+
 // GetModelMeta 根据 ID 获取单条模型信息
 func GetModelMeta(c *gin.Context) {
 	idStr := c.Param("id")

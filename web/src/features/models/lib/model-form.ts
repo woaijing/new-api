@@ -28,7 +28,19 @@ import { parseModelTags as parseTagsFromUtils } from './model-utils'
 /**
  * Model form validation schema
  */
+const tokenLimit = z
+  .number()
+  .int('Token limits must be positive integers')
+  .positive('Token limits must be positive integers')
+  .nullable()
+
 export const modelFormSchema = z.object({
+  context_length: tokenLimit,
+  max_output_tokens: tokenLimit,
+  input_modalities: z.array(z.string()),
+  output_modalities: z.array(z.string()),
+  capabilities: z.array(z.string()),
+  released_at: z.number().int().nullable(),
   id: z.number().optional(),
   model_name: z.string().min(1, 'Model name is required'),
   description: z.string().default(''),
@@ -43,9 +55,16 @@ export const modelFormSchema = z.object({
   quota_types: z.array(z.number()).default([]),
 })
 
+export type ModelFormInput = z.input<typeof modelFormSchema>
 export type ModelFormValues = z.infer<typeof modelFormSchema>
 
 export const MODEL_FORM_DEFAULT_VALUES: ModelFormValues = {
+  context_length: null,
+  max_output_tokens: null,
+  input_modalities: [],
+  output_modalities: [],
+  capabilities: [],
+  released_at: null,
   model_name: '',
   description: '',
   icon: '',
@@ -86,6 +105,12 @@ export type VendorFormValues = z.infer<typeof vendorFormSchema>
 export function transformModelToFormDefaults(model: Model): ModelFormValues {
   return {
     id: model.id,
+    context_length: model.context_length ?? null,
+    max_output_tokens: model.max_output_tokens ?? null,
+    input_modalities: model.input_modalities ?? [],
+    output_modalities: model.output_modalities ?? [],
+    capabilities: model.capabilities ?? [],
+    released_at: model.released_at ?? null,
     model_name: model.model_name,
     description: model.description || '',
     icon: model.icon || '',
@@ -108,6 +133,12 @@ export function transformFormDataToModelPayload(
 ): Partial<Model> {
   return {
     id: formData.id,
+    context_length: formData.context_length,
+    max_output_tokens: formData.max_output_tokens,
+    input_modalities: formData.input_modalities,
+    output_modalities: formData.output_modalities,
+    capabilities: formData.capabilities,
+    released_at: formData.released_at,
     model_name: formData.model_name,
     description: formData.description || '',
     icon: formData.icon || '',

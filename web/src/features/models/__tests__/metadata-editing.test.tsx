@@ -462,7 +462,28 @@ describe('metadata editing', () => {
     useAuthStore.getState().auth.setUser({ id: 2, username: 'admin', role: 10 })
     const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
       if (url === '/api/models/7') {
-        return { data: { success: true, data: model } }
+        return {
+          data: {
+            success: true,
+            data: {
+              ...model,
+              max_output_tokens: 4096,
+              input_modalities: ['text'],
+            },
+          },
+        }
+      }
+      if (url === '/api/models/catalog-options') {
+        return {
+          data: {
+            success: true,
+            data: {
+              input_modalities: ['text', 'image'],
+              output_modalities: ['text'],
+              capabilities: ['vision'],
+            },
+          },
+        }
       }
       if (url === '/api/vendors/') {
         return {
@@ -519,6 +540,22 @@ describe('metadata editing', () => {
     await user.type(vendorInput, 'Another')
     await user.click(screen.getByRole('option', { name: 'Another vendor' }))
     expect(vendorInput).toHaveValue('Another vendor')
+    const inputModalities = screen.getByRole('combobox', {
+      name: 'Input modalities',
+    })
+    expect(screen.getByText('Text', { exact: true })).toBeVisible()
+    await user.click(inputModalities)
+    await user.type(inputModalities, 'Image')
+    await user.click(await screen.findByRole('option', { name: 'Image' }))
+    await user.click(screen.getByLabelText('Context length'))
+    expect(screen.getByText('Image', { exact: true })).toBeVisible()
+    fireEvent.change(screen.getByLabelText('Context length'), {
+      target: { value: '128000' },
+    })
+    await user.clear(screen.getByLabelText('Max output tokens'))
+    fireEvent.change(screen.getByLabelText('Release date'), {
+      target: { value: '2025-12-01' },
+    })
     await user.clear(description)
     await user.type(description, 'Updated metadata')
     await user.click(
@@ -535,6 +572,12 @@ describe('metadata editing', () => {
       model_name: 'example-model',
       vendor_id: 4,
       endpoints: '',
+      context_length: 128000,
+      max_output_tokens: null,
+      input_modalities: ['text', 'image'],
+      output_modalities: [],
+      capabilities: [],
+      released_at: 1764547200,
     })
   })
   it('keeps metadata drafts while saving pricing independently and preserves the price draft across tabs', async () => {

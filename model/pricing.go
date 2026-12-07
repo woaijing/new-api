@@ -27,6 +27,8 @@ type PricingPluginVariant struct {
 }
 
 type Pricing struct {
+	ModelCatalogMetadata
+	CreatedTime            int64                                `json:"created_time,omitempty"`
 	BillingPluginVariants  []PricingPluginVariant               `json:"billing_plugin_variants,omitempty"`
 	ModelName              string                               `json:"model_name"`
 	Description            string                               `json:"description,omitempty"`
@@ -387,6 +389,8 @@ func updatePricing() {
 			pricing.Icon = meta.Icon
 			pricing.Tags = meta.Tags
 			pricing.VendorID = meta.VendorID
+			pricing.ModelCatalogMetadata = meta.ModelCatalogMetadata
+			pricing.CreatedTime = meta.CreatedTime
 		}
 		modelPrice, findPrice := ratio_setting.GetModelPrice(model, false)
 		if findPrice {

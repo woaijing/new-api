@@ -1696,3 +1696,144 @@ export function parseTaskResult(){return {};}
 		})
 	}
 }
+
+func TestModelCatalogMetadataPostgreSQL(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("set TEST_POSTGRES_DSN to run the catalog PostgreSQL contract")
+	}
+	t.Setenv("SQL_DSN", dsn)
+	t.Setenv("LOG_SQL_DSN", "")
+	previousDB := model.DB
+	previousMain, previousLog := common.MainDatabaseType(), common.LogDatabaseType()
+	previousMaster := common.IsMasterNode
+	common.IsMasterNode = false
+	require.NoError(t, model.InitDB())
+	db := model.DB
+	pool, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		model.DB = previousDB
+		common.SetDatabaseTypes(previousMain, previousLog)
+		common.IsMasterNode = previousMaster
+		model.InvalidatePricingCache()
+		require.NoError(t, pool.Close())
+	})
+	var version string
+	require.NoError(t, db.Raw("SHOW server_version").Scan(&version).Error)
+	t.Logf("PostgreSQL %s", version)
+
+	tx := db.Begin()
+	require.NoError(t, tx.Error)
+	t.Cleanup(func() { require.NoError(t, tx.Rollback().Error) })
+	model.DB = tx
+	const bareName = "t36-catalog-bare"
+	const originalCreatedTime = 1733011200
+	migrator := tx.Migrator()
+	if !migrator.HasTable(&model.Model{}) {
+		// Reconstruct the pre-catalog schema inside the transaction, retaining
+		// the existing model constraints and indexes.
+		require.NoError(t, tx.AutoMigrate(&model.Model{}))
+		for _, field := range []string{"context_length", "max_output_tokens", "input_modalities", "output_modalities", "capabilities", "released_at"} {
+			require.NoError(t, migrator.DropColumn(&model.Model{}, field))
+		}
+	}
+	require.NoError(t, tx.Model(&model.Model{}).Create(map[string]any{
+		"model_name": bareName, "status": 1, "created_time": originalCreatedTime,
+	}).Error)
+	require.NoError(t, tx.AutoMigrate(&model.Model{}, &model.Vendor{}, &model.Ability{}, &model.Channel{}, &model.Option{}, &model.SystemTask{}, &model.QuotaData{}))
+	require.NoError(t, tx.AutoMigrate(&model.Model{}))
+	require.True(t, migrator.HasIndex(&model.Model{}, "uk_model_name_delete_at"))
+	var bare model.Model
+	require.NoError(t, tx.Where("model_name = ?", bareName).First(&bare).Error)
+	assert.EqualValues(t, originalCreatedTime, bare.CreatedTime)
+	assert.Equal(t, model.ModelCatalogMetadata{}, bare.ModelCatalogMetadata)
+
+	catalog := model.ModelCatalogMetadata{
+		ContextLength: new(int64(128000)), MaxOutputTokens: new(int64(8192)),
+		InputModalities: []string{"text", "image"}, OutputModalities: []string{"text"},
+		Capabilities: []string{"tools", "vision"}, ReleasedAt: new(int64(1764547200)),
+	}
+	const channelOnlyName = "t36-catalog-channel-only"
+	modelNames := []string{bareName, channelOnlyName}
+	for _, rule := range []struct {
+		name, concrete string
+		match          int
+	}{
+		{"t36-catalog-exact", "t36-catalog-exact", model.NameRuleExact},
+		{"t36-catalog-prefix-", "t36-catalog-prefix-v1", model.NameRulePrefix},
+		{"-t36-catalog-suffix", "v1-t36-catalog-suffix", model.NameRuleSuffix},
+		{"t36-catalog-contains", "v1-t36-catalog-contains-v1", model.NameRuleContains},
+	} {
+		row := model.Model{ModelCatalogMetadata: catalog, ModelName: rule.name, NameRule: rule.match, Status: 1, SyncOfficial: 1}
+		var created struct {
+			Success bool
+			Data    model.Model
+		}
+		modelManagementRequest(t, CreateModelMeta, http.MethodPost, "/api/models/", row, &created)
+		require.True(t, created.Success)
+		require.Positive(t, created.Data.Id)
+		var persisted model.Model
+		require.NoError(t, tx.First(&persisted, created.Data.Id).Error)
+		assert.Equal(t, catalog, persisted.ModelCatalogMetadata)
+
+		if rule.match == model.NameRuleExact {
+			for key, value := range map[string]string{
+				"input_modalities": "embedding", "output_modalities": "video", "capabilities": "unknown",
+			} {
+				bad := map[string]any{"id": persisted.Id, "model_name": row.ModelName, "status": 1, key: []string{value}}
+				var response struct {
+					Success    bool
+					MessageKey string `json:"message_key"`
+				}
+				modelManagementRequest(t, UpdateModelMeta, http.MethodPut, "/api/models/", bad, &response)
+				assert.False(t, response.Success)
+				assert.Equal(t, "Invalid model catalog option: {{value}}", response.MessageKey)
+			}
+			_, err := model.ApplyMetadataSync([]model.MetadataSyncUpdate{{
+				MetadataSyncSelection: model.MetadataSyncSelection{
+					ModelName: row.ModelName, RecordVersion: model.MetadataRecordVersion(&persisted, nil, nil),
+					Fields: []string{"description"},
+				},
+				Values: model.MetadataValues{Description: "Official description"},
+			}}, nil)
+			require.NoError(t, err)
+			require.NoError(t, tx.First(&persisted, persisted.Id).Error)
+			assert.Equal(t, "Official description", persisted.Description)
+			assert.Equal(t, catalog, persisted.ModelCatalogMetadata)
+		}
+		modelNames = append(modelNames, rule.concrete)
+	}
+	channel := model.Channel{Name: "Catalog fixture", Type: 1, Key: "fixture", Group: "default",
+		Status: common.ChannelStatusEnabled, Models: strings.Join(modelNames, ",")}
+	require.NoError(t, channel.Insert())
+	model.RefreshPricing()
+	var response struct {
+		Success bool
+		Data    []map[string]any
+	}
+	modelManagementRequest(t, GetPricing, http.MethodGet, "/api/pricing", nil, &response)
+	require.True(t, response.Success)
+	byName := make(map[string]map[string]any)
+	for _, item := range response.Data {
+		byName[item["model_name"].(string)] = item
+	}
+	fields, err := common.Marshal(catalog)
+	require.NoError(t, err)
+	var expected map[string]any
+	require.NoError(t, common.Unmarshal(fields, &expected))
+	require.Contains(t, byName, bareName)
+	assert.EqualValues(t, bare.CreatedTime, byName[bareName]["created_time"])
+	for key := range expected {
+		assert.NotContains(t, byName[bareName], key)
+	}
+	require.Contains(t, byName, channelOnlyName)
+	assert.NotContains(t, byName[channelOnlyName], "created_time")
+	for _, name := range modelNames[2:] {
+		require.Contains(t, byName, name)
+		assert.Positive(t, byName[name]["created_time"].(float64))
+		for key, value := range expected {
+			assert.Equal(t, value, byName[name][key], "%s %s", name, key)
+		}
+	}
+}

@@ -2,6 +2,7 @@ package model
 
 import (
 	"errors"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -32,7 +33,56 @@ type BoundChannel struct {
 	Type int    `json:"type"`
 }
 
+// ModelCatalogMetadata contains optional, manually maintained model specifications.
+type ModelCatalogMetadata struct {
+	ContextLength    *int64   `json:"context_length,omitempty"`
+	MaxOutputTokens  *int64   `json:"max_output_tokens,omitempty"`
+	InputModalities  []string `json:"input_modalities,omitempty" gorm:"type:text;serializer:json"`
+	OutputModalities []string `json:"output_modalities,omitempty" gorm:"type:text;serializer:json"`
+	Capabilities     []string `json:"capabilities,omitempty" gorm:"type:text;serializer:json"`
+	ReleasedAt       *int64   `json:"released_at,omitempty"`
+}
+
+type ModelCatalogOptions struct {
+	InputModalities  []string `json:"input_modalities"`
+	OutputModalities []string `json:"output_modalities"`
+	Capabilities     []string `json:"capabilities"`
+}
+
+var modelCatalogOptions = ModelCatalogOptions{
+	InputModalities:  []string{"text", "image", "audio", "video", "file"},
+	OutputModalities: []string{"text", "image", "audio", "embedding"},
+	Capabilities:     []string{"tools", "vision", "reasoning", "structured_output", "prompt_cache", "streaming", "web_search"},
+}
+
+func GetModelCatalogOptions() ModelCatalogOptions {
+	return ModelCatalogOptions{
+		InputModalities:  slices.Clone(modelCatalogOptions.InputModalities),
+		OutputModalities: slices.Clone(modelCatalogOptions.OutputModalities),
+		Capabilities:     slices.Clone(modelCatalogOptions.Capabilities),
+	}
+}
+
+func (m *ModelCatalogMetadata) validate() error {
+	for _, list := range []struct{ values, allowed []string }{
+		{m.InputModalities, modelCatalogOptions.InputModalities},
+		{m.OutputModalities, modelCatalogOptions.OutputModalities},
+		{m.Capabilities, modelCatalogOptions.Capabilities},
+	} {
+		for _, value := range list.values {
+			if !slices.Contains(list.allowed, value) {
+				return common.NewMessage("Invalid model catalog option: {{value}}", map[string]any{"value": value})
+			}
+		}
+	}
+	if (m.ContextLength != nil && *m.ContextLength <= 0) || (m.MaxOutputTokens != nil && *m.MaxOutputTokens <= 0) {
+		return common.NewMessage("Token limits must be positive integers")
+	}
+	return nil
+}
+
 type Model struct {
+	ModelCatalogMetadata
 	Id                 int            `json:"id"`
 	ModelName          string         `json:"model_name" gorm:"size:128;not null;uniqueIndex:uk_model_name_delete_at,priority:1"`
 	Description        string         `json:"description,omitempty" gorm:"type:text"`
@@ -234,6 +284,9 @@ func SearchModelsWithChannels(keyword, vendor, status, syncOfficial string, offs
 }
 
 func (mi *Model) Insert() error {
+	if err := mi.ModelCatalogMetadata.validate(); err != nil {
+		return err
+	}
 	return metadataTransaction(func(tx *gorm.DB) error {
 		if err := validateModelVendor(tx, mi.VendorID); err != nil {
 			return err
@@ -259,13 +312,17 @@ func IsModelNameDuplicated(id int, name string) (bool, error) {
 }
 
 func (mi *Model) Update() error {
+	if err := mi.ModelCatalogMetadata.validate(); err != nil {
+		return err
+	}
 	return metadataTransaction(func(tx *gorm.DB) error {
 		if err := validateModelVendor(tx, mi.VendorID); err != nil {
 			return err
 		}
 		mi.UpdatedTime = common.GetTimestamp()
 		return tx.Model(&Model{}).Where("id = ?", mi.Id).
-			Select("model_name", "description", "icon", "tags", "vendor_id", "endpoints", "status", "sync_official", "name_rule", "updated_time").Updates(mi).Error
+			Select("model_name", "description", "icon", "tags", "vendor_id", "endpoints", "status", "sync_official", "name_rule", "updated_time",
+				"context_length", "max_output_tokens", "input_modalities", "output_modalities", "capabilities", "released_at").Updates(mi).Error
 	})
 }
 

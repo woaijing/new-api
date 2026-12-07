@@ -25,6 +25,7 @@ import type {
   GetVendorsResponse,
   GetVendorResponse,
   Model,
+  ModelCatalogOptions,
   Vendor,
   SearchModelsParams,
   SyncUpstreamResponse,
@@ -60,6 +61,13 @@ export async function searchModels(
   params: SearchModelsParams
 ): Promise<GetModelsResponse> {
   const res = await api.get('/api/models/search', { params })
+  return res.data
+}
+
+export async function getModelCatalogOptions() {
+  const res = await api.get<{ success: boolean; data?: ModelCatalogOptions }>(
+    '/api/models/catalog-options'
+  )
   return res.data
 }
 
