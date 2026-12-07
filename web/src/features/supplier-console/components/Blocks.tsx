@@ -24,9 +24,10 @@ import { z } from 'zod'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Button } from '@/components/ui/button'
-import { formatTimestamp } from '@/lib/format'
 
 import { useSupplierPage, useSupplierWrite } from '../api'
+import { formatSupplierTimestamp } from '../lib/date-range'
+import { useSupplierSettings } from '../navigation'
 import type { Block } from '../types'
 import { ConsoleField } from './ConsoleField'
 import { ConsolePage, ConsoleQuery } from './ConsoleTable'
@@ -41,6 +42,7 @@ const blockSchema = z.object({
 
 export function Blocks(props: { disabled: boolean }) {
   const { t } = useTranslation()
+  const { timeZone } = useSupplierSettings()
   const [page, setPage] = useState(1)
   const [unblock, setUnblock] = useState<number | null>(null)
   const blocks = useSupplierPage<Block>('/user-blocks', page)
@@ -106,7 +108,10 @@ export function Blocks(props: { disabled: boolean }) {
                 id: 'date',
                 header: t('Time'),
                 cell: (row) =>
-                  formatTimestamp(Date.parse(row.created_at) / 1000),
+                  formatSupplierTimestamp(
+                    Date.parse(row.created_at) / 1000,
+                    timeZone
+                  ),
               },
               {
                 id: 'action',

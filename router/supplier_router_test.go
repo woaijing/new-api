@@ -71,7 +71,9 @@ func TestSupplierOnboardingPostgreSQL(t *testing.T) {
 		&model.CasbinRule{}, &model.AuthzRole{}, &model.Channel{}, &model.Ability{}, &model.AuditLog{}, &model.SystemTask{}))
 	require.NoError(t, authz.Init(db))
 
-	keys := []string{"GroupRatio", "UserUsableGroups", "AutoGroups", supplier_setting.ProfilesOption, model.SupplierOnboardingOption, "LogConsumeEnabled"}
+	keys := []string{"GroupRatio", "UserUsableGroups", "AutoGroups", supplier_setting.ProfilesOption, model.SupplierOnboardingOption, model.SupplierChannelPolicyOption, "general_setting.site_timezone", "LogConsumeEnabled"}
+	oldZone := operation_setting.GetGeneralSetting().SiteTimezone
+	t.Cleanup(func() { operation_setting.GetGeneralSetting().SiteTimezone = oldZone })
 	var previous []model.Option
 	require.NoError(t, db.Where("key IN ?", keys).Find(&previous).Error)
 	t.Cleanup(func() {
@@ -147,7 +149,8 @@ func TestSupplierOnboardingPostgreSQL(t *testing.T) {
 	const profile = "/api/supplier/profile"
 	const application = "/api/supplier/application"
 	const applicationA = `{"display_name":"Supplier A","contact":"private-a@example.test"}`
-	check(http.MethodGet, self, "", "", http.StatusUnauthorized)
+	anonymous := check(http.MethodGet, self, "", "", http.StatusUnauthorized)
+	assert.NotContains(t, anonymous.Body.String(), "supplier_channel_types")
 	check(http.MethodGet, self, outsider, "", http.StatusForbidden)
 	check(http.MethodGet, list, outsider, "", http.StatusForbidden)
 	check(http.MethodGet, list, admin, "", http.StatusForbidden)
@@ -234,6 +237,37 @@ func TestSupplierOnboardingPostgreSQL(t *testing.T) {
 	require.Error(t, db.Create(&model.Supplier{UserID: -aUserID, Status: model.SupplierActive, GroupName: supplierA.GroupName}).Error)
 	check(http.MethodPost, apply, a, applicationA, http.StatusConflict)
 	assert.NotContains(t, check(http.MethodGet, self, a, "", http.StatusOK).Body.String(), "private-b@example.test")
+	for _, config := range []struct {
+		enabled string
+		zone    string
+		types   string
+	}{
+		{"true", "Asia/Shanghai", "[1,14,24]"},
+		{"false", "America/New_York", "[14]"},
+		{"true", "UTC", "[]"},
+	} {
+		require.NoError(t, model.UpdateOption(model.SupplierOnboardingOption, `{"applications_enabled":`+config.enabled+`}`))
+		require.NoError(t, model.UpdateOption("general_setting.site_timezone", config.zone))
+		require.NoError(t, model.UpdateOption(model.SupplierChannelPolicyOption, `{"types":`+config.types+`}`))
+
+		var status struct {
+			Data map[string]common.RawMessage
+		}
+		public := check(http.MethodGet, "/api/status", "", "", http.StatusOK)
+		require.NoError(t, common.Unmarshal(public.Body.Bytes(), &status))
+		assert.JSONEq(t, config.enabled, string(status.Data["supplier_applications_enabled"]))
+		assert.JSONEq(t, fmt.Sprintf("%q", config.zone), string(status.Data["site_timezone"]))
+		assert.NotContains(t, status.Data, "supplier_channel_types")
+
+		var own struct {
+			Data struct {
+				Types common.RawMessage `json:"supplier_channel_types"`
+			}
+		}
+		require.NoError(t, common.Unmarshal(check(http.MethodGet, self, a, "", http.StatusOK).Body.Bytes(), &own))
+		assert.JSONEq(t, config.types, string(own.Data.Types))
+	}
+
 	check(http.MethodGet, bPath, a, "", http.StatusForbidden)
 	check(http.MethodPut, profile, a, fmt.Sprintf(`{"id":%d,"group_name":%q,"display_name":"Stolen"}`, supplierB.ID, bGroup), http.StatusBadRequest)
 	check(http.MethodPut, profile, a, `{"sort":999,"hidden":true}`, http.StatusBadRequest)

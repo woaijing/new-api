@@ -96,7 +96,9 @@ export function SupplierApplication() {
   const { application } = useSupplierIdentity()
   const { applicationsEnabled } = useSupplierSettings()
   return (
-    <SupplierPage title={t('Apply as a supplier')}>
+    <SupplierPage
+      title={applicationsEnabled ? t('Apply as a supplier') : t('Supplier')}
+    >
       <ConsoleQuery query={application}>
         {(record) => (
           <>

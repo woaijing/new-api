@@ -29,6 +29,7 @@ export type Application = {
 }
 
 export type Supplier = Application & {
+  supplier_channel_types: number[]
   id: number
   group_name: string
   commission_bps: number
