@@ -499,7 +499,7 @@ func TestSupplierDataPostgreSQL(t *testing.T) {
 	logs := db.Begin()
 	require.NoError(t, logs.Error)
 	t.Cleanup(func() { assert.NoError(t, logs.Rollback().Error) })
-	require.NoError(t, logs.Exec("CREATE TEMP TABLE logs (LIKE t31.logs INCLUDING ALL) ON COMMIT DROP").Error)
+	require.NoError(t, logs.Exec(fmt.Sprintf(`CREATE TEMP TABLE logs (LIKE %q.logs INCLUDING ALL) ON COMMIT DROP`, schema)).Error)
 
 	oldDB, oldLogDB := model.DB, model.LOG_DB
 	oldMemory, oldRedis := common.MemoryCacheEnabled, common.RedisEnabled
@@ -683,4 +683,255 @@ func TestSupplierDataPostgreSQL(t *testing.T) {
 	bStats := readStats(tokenB)
 	require.Len(t, bStats, 1)
 	assert.EqualValues(t, 500, bStats[0].Quota)
+}
+
+func TestSupplierChannelsPostgreSQL(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN is not configured")
+	}
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, sqlDB.Close()) })
+	var schema, version string
+	require.NoError(t, db.Raw("SELECT current_schema()").Scan(&schema).Error)
+	require.NotEmpty(t, schema)
+	require.NoError(t, db.Raw("SHOW server_version").Scan(&version).Error)
+	t.Logf("PostgreSQL %s, schema %s", version, schema)
+
+	oldDB, oldLogDB := model.DB, model.LOG_DB
+	oldMainType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	oldMemory, oldRedis, oldMaster := common.MemoryCacheEnabled, common.RedisEnabled, common.IsMasterNode
+	model.DB = db
+	common.SetMainDatabaseType(common.DatabaseTypePostgreSQL)
+	common.MemoryCacheEnabled, common.RedisEnabled, common.IsMasterNode = true, false, false
+	t.Setenv("LOG_SQL_DSN", "")
+	require.NoError(t, model.InitLogDB())
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = oldDB, oldLogDB
+		common.SetDatabaseTypes(oldMainType, oldLogType)
+		common.MemoryCacheEnabled, common.RedisEnabled, common.IsMasterNode = oldMemory, oldRedis, oldMaster
+	})
+	for range 2 {
+		require.NoError(t, db.AutoMigrate(&model.Option{}, &model.User{}, &model.UserSession{}, &model.UserAccessToken{},
+			&model.CasbinRule{}, &model.AuthzRole{}, &model.Channel{}, &model.Ability{}, &model.AuditLog{},
+			&model.SystemTask{}, &model.Supplier{}))
+	}
+	require.True(t, db.Migrator().HasIndex(&model.Channel{}, "SupplierID"))
+	// Use a separate table in the same assigned schema for an additive upgrade.
+	type oldChannel struct {
+		ID   int
+		Name string
+		Key  string `gorm:"not null"`
+	}
+	legacy := db.Table("t28_legacy_channels")
+	require.NoError(t, legacy.Migrator().CreateTable(&oldChannel{}))
+	t.Cleanup(func() { assert.NoError(t, db.Migrator().DropTable("t28_legacy_channels")) })
+	require.NoError(t, legacy.Create(&oldChannel{ID: 1, Name: "site channel", Key: "legacy-key"}).Error)
+	for range 2 {
+		require.NoError(t, db.Table("t28_legacy_channels").AutoMigrate(&model.Channel{}))
+	}
+	var legacyRow model.Channel
+	require.NoError(t, db.Table("t28_legacy_channels").First(&legacyRow, 1).Error)
+	assert.Nil(t, legacyRow.SupplierID)
+	assert.Equal(t, "site channel", legacyRow.Name)
+	assert.Equal(t, "legacy-key", legacyRow.Key)
+	var channelReloads, queries atomic.Int32
+	require.NoError(t, db.Callback().Query().After("gorm:query").Register("t28:count_queries", func(tx *gorm.DB) {
+		queries.Add(1)
+		if tx.Statement.Table == "channels" && len(tx.Statement.Vars) == 0 && len(tx.Statement.Selects) == 0 {
+			channelReloads.Add(1)
+		}
+	}))
+	require.NoError(t, authz.Init(db))
+	model.InitOptionMap()
+	t.Cleanup(func() {
+		assert.NoError(t, model.UpdateOption(model.SupplierChannelPolicyOption, "{}"))
+		model.InitChannelCache()
+	})
+	require.NoError(t, model.UpdateOption(model.SupplierChannelPolicyOption, "{}"))
+	for _, target := range []string{
+		"https://127.0.0.1", "https://10.0.0.1", "https://[::1]", "https://[::ffff:127.0.0.1]",
+		"https://169.254.169.254", "https://[fd00:ec2::254]", "https://100.64.0.2", "https://[ff02::1]",
+		"https://0.0.0.0", "https://[::]", "https://224.0.0.1", "http://8.8.8.8", "https://localhost",
+	} {
+		assert.Error(t, service.ValidateSupplierUpstream(t.Context(), target), target)
+	}
+	conn, err := service.DialSupplierUpstream(t.Context(), "tcp", "localhost:443")
+	if conn != nil {
+		_ = conn.Close()
+	}
+	require.ErrorContains(t, err, "blocked")
+
+	const secret = "supplier-test-credential"
+	var probes atomic.Int32
+	var mode atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer "+secret) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/v1/models" {
+			fmt.Fprintf(w, `{"data":[{"id":"model-a"},{"id":%q}]}`, secret)
+			return
+		}
+		if r.URL.Path == "/v1/embeddings" {
+			fmt.Fprint(w, `{"data":[{"embedding":[0.5]}]}`)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/v1/chat/completions") {
+			probes.Add(1)
+			switch mode.Load() {
+			case 1:
+				w.WriteHeader(http.StatusUnauthorized)
+				fmt.Fprint(w, secret)
+			case 2:
+				http.Redirect(w, r, "http://localhost:1/private", http.StatusTemporaryRedirect)
+			default:
+				fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"pong"}}]}`)
+			}
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(upstream.Close)
+	require.NoError(t, model.UpdateOption(model.SupplierChannelPolicyOption,
+		`{"max_channels":1,"allow_http":true,"exempt_hosts":["127.0.0.1"]}`))
+	require.NoError(t, service.ValidateSupplierUpstream(t.Context(), upstream.URL))
+
+	stamp := fmt.Sprintf("%x", time.Now().UnixNano())
+	createUser := func(prefix string, role int) (int, string) {
+		user := model.User{Username: prefix + stamp, AffCode: common.GetUUID()[:8], Role: role, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1}
+		require.NoError(t, db.Create(&user).Error)
+		t.Cleanup(func() {
+			assert.NoError(t, db.Where("user_id = ?", user.Id).Delete(&model.UserSession{}).Error)
+			assert.NoError(t, db.Where("user_id = ?", user.Id).Delete(&model.AuditLog{}).Error)
+			assert.NoError(t, db.Unscoped().Delete(&user).Error)
+		})
+		session, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "t28-test")
+		require.NoError(t, err)
+		return user.Id, session.AccessToken
+	}
+	createSupplier := func(prefix string) (model.Supplier, string) {
+		userID, token := createUser(prefix, common.RoleCommonUser)
+		group := prefix + "-" + stamp
+		supplier := model.Supplier{UserID: userID, DisplayName: prefix + " name", GroupName: &group, Status: model.SupplierActive}
+		require.NoError(t, db.Create(&supplier).Error)
+		t.Cleanup(func() {
+			channelIDs := db.Model(&model.Channel{}).Select("id").Where("supplier_id = ?", supplier.ID)
+			assert.NoError(t, db.Where("channel_id IN (?)", channelIDs).Delete(&model.Ability{}).Error)
+			assert.NoError(t, db.Where("supplier_id = ?", supplier.ID).Delete(&model.Channel{}).Error)
+			assert.NoError(t, db.Delete(&supplier).Error)
+		})
+		return supplier, token
+	}
+	a, tokenA := createSupplier("sa")
+	_, tokenB := createSupplier("sb")
+	_, root := createUser("sr", common.RoleRootUser)
+	house := model.Channel{Name: "house-" + stamp, Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusManuallyDisabled, Key: "house-key", Models: "model-a"}
+	require.NoError(t, db.Create(&house).Error)
+	t.Cleanup(func() { assert.NoError(t, db.Delete(&house).Error) })
+
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	SetApiRouter(engine)
+	request := func(method, path, token, body string, code int) string {
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, r)
+		require.Equal(t, code, w.Code, "%s %s %s", method, path, w.Body.String())
+		assert.NotContains(t, w.Body.String(), secret)
+		return w.Body.String()
+	}
+	const path = "/api/supplier/channels"
+	input := fmt.Sprintf(`{"name":"A Channel","type":1,"base_url":%q,"key":%q,"models":"model-a,embedding-model","weight":4}`, upstream.URL, secret)
+	request("POST", path, tokenA, `{"id":123}`, 400)
+	request("POST", path, tokenA, `{"setting":{"proxy":"http://localhost"}}`, 400)
+	var result struct{ Data model.Channel }
+	created := request("POST", path, tokenA, input, 200)
+	assert.NotContains(t, created, `"key"`)
+	require.NoError(t, common.UnmarshalJsonStr(created, &result))
+	id := result.Data.Id
+	require.Positive(t, id)
+	require.Equal(t, common.ChannelStatusManuallyDisabled, result.Data.Status)
+	item := fmt.Sprintf("%s/%d", path, id)
+	admin := fmt.Sprintf("/api/channel/%d", id)
+	request("GET", fmt.Sprintf("%s/%d", path, house.Id), tokenA, "", 404)
+	request("GET", item, tokenB, "", 404)
+	request("PUT", item, tokenB, `{"name":"stolen"}`, 404)
+	request("DELETE", item, tokenB, "", 404)
+	request("POST", item+"/test", tokenB, "", 404)
+	request("POST", item+"/enable", tokenB, "", 404)
+	request("GET", item+"/models", tokenB, "", 404)
+	assert.NotContains(t, request("GET", path, tokenB, "", 200), "A Channel")
+	assert.Contains(t, request("GET", path, tokenA, "", 200), "A Channel")
+	request("POST", path, tokenA, input, 409)
+	request("PUT", item, tokenA, `{"id":123,"name":"forged"}`, 400)
+	request("PUT", item, tokenA, `{"supplier_id":123,"group":"house"}`, 400)
+	assert.Contains(t, request("GET", item+"/models", tokenA, "", 200), "model-a")
+
+	mode.Store(1)
+	assert.Contains(t, request("POST", item+"/enable", tokenA, "", 502), "upstream HTTP 401")
+	mode.Store(2)
+	request("POST", item+"/enable", tokenA, "", 502)
+	mode.Store(0)
+	require.Equal(t, int32(2), probes.Load())
+	request("POST", item+"/test", tokenA, "", 200)
+	assert.Contains(t, request("POST", item+"/enable", tokenA, "", 200), `"status":1`)
+	require.Equal(t, int32(4), probes.Load())
+	request("POST", item+"/test", tokenA, `{"model":"embedding-model"}`, 200)
+	assert.Contains(t, request("PUT", item, tokenA, `{"name":"Changed"}`, 200), `"status":1`)
+	assert.Contains(t, request("PUT", item, tokenA, `{"key":"supplier-test-credential-next"}`, 200), `"status":2`)
+	saved, err := model.GetChannelById(id, true)
+	require.NoError(t, err)
+	assert.Equal(t, "supplier-test-credential-next", saved.Key)
+	assert.Equal(t, *a.GroupName, saved.Group)
+	assert.Equal(t, &a.ID, saved.SupplierID)
+	request("POST", item+"/enable", tokenA, "", 200)
+	assert.Contains(t, request("PUT", item, tokenA, fmt.Sprintf(`{"base_url":%q}`, upstream.URL+"/changed"), 200), `"status":2`)
+	request("PUT", item, tokenA, fmt.Sprintf(`{"base_url":%q}`, upstream.URL), 200)
+	request("POST", item+"/enable", tokenA, "", 200)
+
+	require.Eventually(t, func() bool {
+		cached, err := model.CacheGetChannel(id)
+		return err == nil && cached != nil && cached.Status == common.ChannelStatusEnabled && cached.Name == "Changed"
+	}, 4*time.Second, 20*time.Millisecond)
+	assert.Equal(t, int32(1), channelReloads.Load(), "the burst should cause one channel reload")
+	before := queries.Load()
+	selected, err := model.GetRandomSatisfiedChannel(*a.GroupName, "model-a", 0, nil)
+	require.NoError(t, err)
+	require.NotNil(t, selected)
+	assert.Equal(t, id, selected.Id)
+	assert.Equal(t, before, queries.Load(), "warm channel selection should issue no queries")
+	adminResponse := request("GET", admin, root, "", 200)
+	assert.Contains(t, adminResponse, a.DisplayName)
+	assert.NotContains(t, adminResponse, `"key"`)
+	request("PUT", "/api/channel/", root, fmt.Sprintf(`{"id":%d,"group":"other"}`, id), 400)
+	request("POST", admin+"/status", root, `{"status":2}`, 200)
+	request("POST", item+"/enable", tokenA, "", 409)
+	assert.Contains(t, request("GET", item, tokenA, "", 200), `"supplier_admin_disabled":true`)
+	require.NoError(t, db.Model(&a).Update("status", model.SupplierSuspended).Error)
+	request("GET", item, tokenA, "", 200)
+	request("DELETE", item, tokenA, "", 403)
+	require.NoError(t, db.Model(&a).Update("status", model.SupplierActive).Error)
+	request("POST", item+"/test", "", "", 401)
+	request("DELETE", item, tokenA, "", 200)
+	request("GET", item, tokenA, "", 404)
+	require.Eventually(t, func() bool {
+		_, err := model.CacheGetChannel(id)
+		return err != nil
+	}, 4*time.Second, 20*time.Millisecond)
+
+	require.NoError(t, model.UpdateOption(model.SupplierChannelPolicyOption, `{"writes_per_minute":1}`))
+	// Seed the next window explicitly so assertions are independent of the wall clock.
+	futureMinute := time.Now().Add(time.Minute).Unix() / 60
+	require.NoError(t, db.Model(&model.Supplier{}).Where("user_id IN (?)", db.Model(&model.User{}).
+		Select("id").Where("username IN ?", []string{"sa" + stamp, "sb" + stamp})).
+		UpdateColumns(map[string]any{"channel_write_minute": futureMinute, "channel_write_count": 1}).Error)
+	request("POST", path, tokenA, input, 429)
+	request("POST", path, tokenB, `{}`, 429)
 }

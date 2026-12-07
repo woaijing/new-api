@@ -164,6 +164,10 @@ func InitOptionMap() {
 	common.OptionMap["CreateCacheRatio"] = ratio_setting.CreateCacheRatio2JSONString()
 	supplierDefaults, _ := common.Marshal(supplierOnboardingDefaults())
 	common.OptionMap[SupplierOnboardingOption] = string(supplierDefaults)
+	channelDefaults := defaultSupplierChannelPolicy()
+	channelPolicyJSON, _ := common.Marshal(channelDefaults)
+	common.OptionMap[SupplierChannelPolicyOption] = string(channelPolicyJSON)
+	supplierChannelPolicy.Store(&channelDefaults)
 	common.OptionMap["GroupRatio"] = ratio_setting.GroupRatio2JSONString()
 	common.OptionMap["GroupGroupRatio"] = ratio_setting.GroupGroupRatio2JSONString()
 	common.OptionMap["UserUsableGroups"] = setting.UserUsableGroups2JSONString()
@@ -262,6 +266,10 @@ func SyncOptions(frequency int) {
 }
 
 func validateOptionValue(key string, value string) error {
+	if key == SupplierChannelPolicyOption {
+		_, err := parseSupplierChannelPolicy(value)
+		return err
+	}
 	if key == SupplierOnboardingOption {
 		_, err := parseSupplierOnboarding(value)
 		return err
@@ -557,6 +565,13 @@ func updateOptionMap(key string, value string) (err error) {
 	}
 	common.OptionMapRWMutex.Lock()
 	defer common.OptionMapRWMutex.Unlock()
+	if key == SupplierChannelPolicyOption {
+		policy, err := parseSupplierChannelPolicy(value)
+		if err != nil {
+			return err
+		}
+		supplierChannelPolicy.Store(&policy)
+	}
 	if key == supplier_setting.ProfilesOption {
 		if err := supplier_setting.LoadProfiles(value); err != nil {
 			return err

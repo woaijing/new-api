@@ -131,6 +131,11 @@ func Distribute() func(c *gin.Context) {
 				return
 			}
 		}
+		// Midjourney submissions use a separate legacy HTTP transport.
+		if channel != nil && channel.SupplierID != nil && strings.Contains(c.Request.URL.Path, "/mj/") {
+			abortWithOpenAiMessage(c, http.StatusForbidden, "Midjourney is unavailable for supplier channels")
+			return
+		}
 		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
 		SetupContextForSelectedChannel(c, channel, modelRequest.Model)
 		c.Next()
@@ -677,6 +682,7 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 	common.SetContextKey(c, constant.ContextKeyChannelType, channel.Type)
 	common.SetContextKey(c, constant.ContextKeyChannelCreateTime, channel.CreatedTime)
 	common.SetContextKey(c, constant.ContextKeyChannelSetting, channel.GetSetting())
+	c.Set("supplier_channel", channel.SupplierID != nil)
 	otherSettings := channel.GetOtherSettings()
 	// An ordinary request on a task plugin channel runs on the relay routes of
 	// its plugin, pinned for the request like a task relay pins its plugin.

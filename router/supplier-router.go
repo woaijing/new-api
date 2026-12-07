@@ -26,6 +26,17 @@ func registerSupplierRoutes(api *gin.RouterGroup) {
 	self.POST("/user-blocks", append(middleware.SupplierAuth(true), controller.BlockSupplierUser)...)
 	self.DELETE("/user-blocks/:user_id", append(middleware.SupplierAuth(true), controller.UnblockSupplierUser)...)
 
+	channels := self.Group("/channels")
+	channels.GET("", append(middleware.SupplierAuth(false), controller.ListSupplierChannels)...)
+	channels.GET("/:id", append(middleware.SupplierAuth(false), controller.GetSupplierChannel)...)
+	channels.GET("/:id/models", append(middleware.SupplierAuth(false), controller.FetchSupplierChannelModels)...)
+	channels.POST("", append(middleware.SupplierAuth(true), controller.LimitSupplierChannelWrites, controller.SaveSupplierChannel)...)
+	channels.PUT("/:id", append(middleware.SupplierAuth(true), controller.LimitSupplierChannelWrites, controller.SaveSupplierChannel)...)
+	channels.DELETE("/:id", append(middleware.SupplierAuth(true), controller.LimitSupplierChannelWrites, controller.DeleteSupplierChannel)...)
+	channels.POST("/:id/enable", append(middleware.SupplierAuth(true), controller.LimitSupplierChannelWrites, controller.SetSupplierChannelStatus)...)
+	channels.POST("/:id/disable", append(middleware.SupplierAuth(true), controller.LimitSupplierChannelWrites, controller.SetSupplierChannelStatus)...)
+	channels.POST("/:id/test", append(middleware.SupplierAuth(true), controller.LimitSupplierChannelWrites, controller.TestSupplierChannel)...)
+
 	admin := api.Group("/admin/suppliers", middleware.DisableCache(), middleware.AdminAuth())
 	handlePermissionRoute(admin, http.MethodGet, "", authz.SupplierRead, controller.ListSuppliers)
 	handlePermissionRoute(admin, http.MethodGet, "/:id", authz.SupplierRead, controller.GetSupplier)
