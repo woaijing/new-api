@@ -23,6 +23,8 @@ var supplierGroupPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`
 
 func supplierError(c *gin.Context, err error) {
 	switch {
+	case errors.Is(err, model.ErrSupplierConsumeLogsRequired):
+		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("Supplier operation is forbidden"), gin.H{"code": "SUPPLIER_CONSUME_LOGS_REQUIRED"})
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		common.ApiErrorStatus(c, http.StatusNotFound, common.NewMessage("Supplier record not found"), gin.H{"code": "SUPPLIER_NOT_FOUND"})
 	case errors.Is(err, model.ErrSupplierConflict):

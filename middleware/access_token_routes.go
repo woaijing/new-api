@@ -87,6 +87,15 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/supplier/channels/:id/disable": accessTokenScopeRule("profile:write"),
 	"POST /api/supplier/channels/:id/test":    accessTokenScopeRule("profile:write"),
 
+	"GET /api/supplier/balance":         accessTokenScopeRule("profile:read"),
+	"GET /api/supplier/usage/daily":     accessTokenScopeRule("profile:read"),
+	"GET /api/supplier/settlements":     accessTokenScopeRule("profile:read"),
+	"GET /api/supplier/settlements/:id": accessTokenScopeRule("profile:read"),
+	"GET /api/supplier/withdrawals":     accessTokenScopeRule("profile:read"),
+	"POST /api/supplier/withdrawals":    accessTokenScopeRule("profile:write"),
+	"GET /api/supplier/payout":          accessTokenScopeRule("profile:read"),
+	"PUT /api/supplier/payout":          accessTokenScopeRule("profile:write"),
+
 	// router/api-router.go: /api/user (self)
 	"GET /api/user/sessions":                       accessTokenSessionRule,
 	"DELETE /api/user/sessions/:sid":               accessTokenSessionRule,

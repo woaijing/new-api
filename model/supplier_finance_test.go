@@ -1,0 +1,299 @@
+package model
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+)
+
+func TestSupplierSettlementPostgreSQL(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN is required")
+	}
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	logDB, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	for _, handle := range []*gorm.DB{db, logDB} {
+		pool, err := handle.DB()
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, pool.Close()) })
+	}
+	var schema, version string
+	require.NoError(t, db.Raw("SELECT current_schema()").Scan(&schema).Error)
+	parsed, err := url.Parse(dsn)
+	require.NoError(t, err)
+	require.NotEmpty(t, parsed.Query().Get("search_path"))
+	require.Equal(t, parsed.Query().Get("search_path"), schema)
+	require.NoError(t, db.Raw("SHOW server_version").Scan(&version).Error)
+	t.Logf("PostgreSQL %s, schema %s, separate log connection and table", version, schema)
+
+	oldDB, oldLog := DB, LOG_DB
+	mainType, logType := common.MainDatabaseType(), common.LogDatabaseType()
+	t.Cleanup(func() {
+		DB, LOG_DB = oldDB, oldLog
+		common.SetDatabaseTypes(mainType, logType)
+	})
+	common.SetDatabaseTypes(common.DatabaseTypePostgreSQL, common.DatabaseTypePostgreSQL)
+	require.NoError(t, db.AutoMigrate(&Supplier{}, &Channel{}, &Option{}, &Log{}))
+	run := time.Now().UnixNano()
+	table := fmt.Sprintf("t30_logs_%d", run)
+	require.NoError(t, logDB.Exec("CREATE TABLE "+table+" (LIKE logs INCLUDING DEFAULTS INCLUDING IDENTITY)").Error)
+	t.Cleanup(func() { assert.NoError(t, logDB.Migrator().DropTable(table)) })
+	DB, LOG_DB = db, logDB.Table(table)
+
+	groupA, groupB := fmt.Sprintf("t30-a-%d", run), fmt.Sprintf("t30-b-%d", run)
+	a := Supplier{UserID: -int(run), GroupName: &groupA, Status: SupplierActive, CommissionBPS: 2000}
+	b := Supplier{UserID: -int(run) + 1, GroupName: &groupB, Status: SupplierActive, CommissionBPS: 2500}
+	require.NoError(t, db.Create(&a).Error)
+	require.NoError(t, db.Create(&b).Error)
+	defer func() {
+		assert.NoError(t, db.Delete(&Supplier{}, []int{a.ID, b.ID}).Error)
+	}()
+	models := []any{&SupplierUsageDaily{}, &SupplierSettlement{}, &SupplierWithdrawal{}, &SupplierLedger{},
+		&SupplierPayout{}, &SupplierUsageAdjustment{}, &supplierUsageReceipt{}, &supplierSettlementClock{}}
+	require.NoError(t, db.AutoMigrate(models...))
+	var previousClock supplierSettlementClock
+	db.First(&previousClock, 1)
+	require.NoError(t, db.Where("id = ?", 1).Delete(&supplierSettlementClock{}).Error)
+	t.Cleanup(func() {
+		assert.NoError(t, db.Where("id = ?", 1).Delete(&supplierSettlementClock{}).Error)
+		if previousClock.ID != 0 {
+			assert.NoError(t, db.Create(&previousClock).Error)
+		}
+		for _, m := range models[:6] {
+			assert.NoError(t, db.Where("supplier_id IN ?", []int{a.ID, b.ID}).Delete(m).Error)
+		}
+	})
+	var savedLogs []int
+	t.Cleanup(func() {
+		if len(savedLogs) > 0 {
+			assert.NoError(t, db.Where("log_id IN ?", savedLogs).Delete(&supplierUsageReceipt{}).Error)
+		}
+	})
+
+	channels := []Channel{{Name: groupA, Group: groupA}, {Name: groupA + "-2", Group: groupA},
+		{Name: groupB, Group: groupB}, {Name: "house", Group: groupA + ",default"}}
+	require.NoError(t, db.Create(&channels).Error)
+	t.Cleanup(func() {
+		for _, channel := range channels {
+			assert.NoError(t, db.Delete(&channel).Error)
+		}
+	})
+	loc := SupplierSettlementLocation()
+	sunday := time.Date(2026, 10, 4, 23, 59, 0, 0, loc)
+	monday := time.Date(2026, 10, 5, 0, 0, 0, 0, loc)
+	insert := func(at time.Time, typ, channel, uid, quota int, group string) {
+		t.Helper()
+		row := Log{CreatedAt: at.Unix(), Type: typ, UserId: uid, ChannelId: channel, Group: group,
+			Quota: quota, ModelName: "settlement-test", PromptTokens: 10, CompletionTokens: 3, RequestId: "log-test"}
+		require.NoError(t, LOG_DB.WithContext(t.Context()).Create(&row).Error)
+		savedLogs = append(savedLogs, row.Id)
+	}
+	insert(sunday, LogTypeConsume, channels[0].Id, 11, 1000, groupA)
+	insert(sunday, LogTypeConsume, channels[0].Id, a.UserID, 900, groupA)
+	insert(sunday, LogTypeRefund, channels[0].Id, a.UserID, 200, groupA)
+	insert(sunday, LogTypeRefund, channels[0].Id, 11, 200, groupA)
+	insert(sunday, LogTypeRefund, channels[0].Id, 11, 100, "")
+	insert(sunday, LogTypeConsume, channels[1].Id, 11, 125, groupA)
+	insert(sunday, LogTypeConsume, channels[2].Id, 11, 200, groupB)
+	insert(sunday, LogTypeConsume, channels[3].Id, 11, 900, "default")
+	insert(sunday, LogTypeError, channels[2].Id, 11, 900, groupB)
+	insert(sunday, LogTypeRefund, channels[3].Id, 11, 700, "")
+	insert(monday, LogTypeConsume, channels[0].Id, 11, 1000, groupA)
+
+	remaining, err := CountOldLog(t.Context(), monday.Unix())
+	require.NoError(t, err)
+	assert.Zero(t, remaining)
+	deleted, err := DeleteOldLogBatch(t.Context(), monday.Unix(), 100)
+	require.NoError(t, err)
+	assert.Zero(t, deleted)
+
+	// Two nodes request the same run concurrently. Exactly one commits.
+	var jobs sync.WaitGroup
+	start := make(chan struct{})
+	results := make([]bool, 2)
+	jobErrs := make([]error, 2)
+	for i := range results {
+		jobs.Go(func() {
+			<-start
+			results[i], jobErrs[i] = RunSupplierSettlement(t.Context(), monday)
+		})
+	}
+	close(start)
+	jobs.Wait()
+	require.NoError(t, jobErrs[0])
+	require.NoError(t, jobErrs[1])
+	assert.ElementsMatch(t, []bool{true, false}, results)
+
+	var daily []SupplierUsageDaily
+	require.NoError(t, db.Where("supplier_id IN ?", []int{a.ID, b.ID}).Order("supplier_id, channel_id").Find(&daily).Error)
+	require.Len(t, daily, 3)
+	first := daily[0]
+	assert.Equal(t, "2026-10-04", first.Day)
+	assert.EqualValues(t, 2, first.Requests)
+	assert.EqualValues(t, 20, first.PromptTokens)
+	assert.EqualValues(t, 6, first.CompletionTokens)
+	assert.EqualValues(t, 1000, first.PaidQuota)
+	assert.EqualValues(t, 300, first.RefundQuota)
+	assert.EqualValues(t, 1, first.OwnRequests)
+	assert.EqualValues(t, 900, first.OwnPaidQuota)
+	assert.EqualValues(t, 200, first.OwnRefundQuota)
+	assert.EqualValues(t, 560, first.IncomeQuota)
+	assert.EqualValues(t, 100, daily[1].IncomeQuota)
+	assert.EqualValues(t, 150, daily[2].IncomeQuota)
+	require.ErrorIs(t, UpdateOption(supplierConsumeLogOption, "false"), ErrSupplierConsumeLogsRequired)
+
+	require.NoError(t, db.Model(&a).Update("commission_bps", 5000).Error)
+	require.NoError(t, RecalculateSupplierDay(t.Context(), first.Day, monday))
+	require.NoError(t, db.AutoMigrate(models...))
+	var recalculated SupplierUsageDaily
+	require.NoError(t, db.First(&recalculated, first.ID).Error)
+	assert.Equal(t, first, recalculated)
+	require.Error(t, db.Create(&SupplierUsageDaily{
+		SupplierID: first.SupplierID, Day: first.Day, ChannelID: first.ChannelID, ModelName: first.ModelName,
+	}).Error)
+
+	boundary := monday.AddDate(0, 0, 7)
+	_, err = RunSupplierSettlement(t.Context(), boundary.Add(-time.Second))
+	require.NoError(t, err)
+	before, err := GetSupplierBalance(db, a.ID)
+	require.NoError(t, err)
+	assert.Equal(t, SupplierBalance{}, before)
+	var next SupplierUsageDaily
+	require.NoError(t, db.Where("supplier_id = ? AND day = ?", a.ID, monday.Format(time.DateOnly)).Take(&next).Error)
+	assert.Equal(t, 5000, next.CommissionBPS)
+	assert.EqualValues(t, 500, next.IncomeQuota)
+
+	_, err = RunSupplierSettlement(t.Context(), boundary)
+	require.NoError(t, err)
+	balance, err := GetSupplierBalance(db, a.ID)
+	require.NoError(t, err)
+	assert.Equal(t, SupplierBalance{Available: 660}, balance)
+	require.ErrorIs(t, RecalculateSupplierDay(t.Context(), first.Day, boundary), ErrSupplierConflict)
+
+	// Logs replayed after the bill was issued must survive cleanup and are
+	// recognized as a delta at the original day's commission in the next bill.
+	insert(sunday, LogTypeRefund, channels[0].Id, 11, 50, "")
+	deleted, err = DeleteOldLogBatch(t.Context(), monday.Unix(), 100)
+	require.NoError(t, err)
+	assert.EqualValues(t, 10, deleted)
+	_, err = RunSupplierSettlement(t.Context(), boundary.AddDate(0, 0, 1))
+	require.NoError(t, err)
+	var late SupplierUsageAdjustment
+	require.NoError(t, db.Where("supplier_id = ?", a.ID).Take(&late).Error)
+	assert.EqualValues(t, -40, late.Quota)
+	assert.Equal(t, "2026-10-05", late.Week)
+	assert.Nil(t, late.SettlementID)
+	require.NoError(t, db.First(&recalculated, first.ID).Error)
+	assert.Equal(t, first, recalculated)
+
+	require.NoError(t, db.Model(&a).Update("status", SupplierSuspended).Error)
+	_, err = SaveSupplierPayout(db, a.ID, "account A")
+	require.NoError(t, err)
+	_, err = CreateSupplierWithdrawal(db, a.ID, 661, "too-much")
+	require.ErrorIs(t, err, ErrSupplierConflict)
+	start = make(chan struct{})
+	withdrawals := make([]SupplierWithdrawal, 2)
+	for i := range withdrawals {
+		jobs.Go(func() {
+			<-start
+			withdrawals[i], jobErrs[i] = CreateSupplierWithdrawal(db, a.ID, 600, fmt.Sprintf("request-%d", i))
+		})
+	}
+	close(start)
+	jobs.Wait()
+	var winner SupplierWithdrawal
+	for i, err := range jobErrs {
+		if err == nil {
+			require.Zero(t, winner.ID)
+			winner = withdrawals[i]
+		} else {
+			assert.ErrorIs(t, err, ErrSupplierConflict)
+		}
+	}
+	require.NotZero(t, winner.ID)
+	replay, err := CreateSupplierWithdrawal(db, a.ID, 600, winner.RequestKey)
+	require.NoError(t, err)
+	assert.Equal(t, winner.ID, replay.ID)
+	_, err = CreateSupplierWithdrawal(db, a.ID, 500, winner.RequestKey)
+	require.ErrorIs(t, err, ErrSupplierConflict)
+	balance, err = GetSupplierBalance(db, a.ID)
+	require.NoError(t, err)
+	assert.Equal(t, SupplierBalance{Available: 60, Frozen: 600}, balance)
+
+	_, err = ReviewSupplierWithdrawal(db, winner.ID, 123, false, "", "account mismatch")
+	require.NoError(t, err)
+	balance, err = GetSupplierBalance(db, a.ID)
+	require.NoError(t, err)
+	assert.Equal(t, SupplierBalance{Available: 660}, balance)
+
+	// Close the next statement while another withdrawal holds the supplier row.
+	start = make(chan struct{})
+	jobs.Go(func() {
+		<-start
+		withdrawals[0], jobErrs[0] = CreateSupplierWithdrawal(db, a.ID, 100, "pay-this")
+	})
+	jobs.Go(func() {
+		<-start
+		_, jobErrs[1] = RunSupplierSettlement(t.Context(), boundary.AddDate(0, 0, 7))
+	})
+	close(start)
+	jobs.Wait()
+	require.NoError(t, jobErrs[0])
+	require.NoError(t, jobErrs[1])
+	paid, err := ReviewSupplierWithdrawal(db, withdrawals[0].ID, 123, true, "t30-transfer", "confirmed")
+	require.NoError(t, err)
+	assert.Equal(t, "paid", paid.Status)
+	assert.Equal(t, "account A", paid.PayoutInfo)
+	_, err = ReviewSupplierWithdrawal(db, withdrawals[0].ID, 123, true, "t30-transfer", "confirmed")
+	require.NoError(t, err)
+	_, err = ReviewSupplierWithdrawal(db, withdrawals[0].ID, 123, false, "", "wrong")
+	require.ErrorIs(t, err, ErrSupplierConflict)
+	_, err = AdjustSupplierBalance(db, a.ID, 123, 5, "t30-manual", "reconcile")
+	require.NoError(t, err)
+	_, err = AdjustSupplierBalance(db, a.ID, 123, 5, "t30-manual", "reconcile")
+	require.NoError(t, err)
+
+	var entries []SupplierLedger
+	require.NoError(t, db.Where("supplier_id = ?", a.ID).Find(&entries).Error)
+	require.Len(t, entries, 8)
+	var total SupplierBalance
+	for _, entry := range entries {
+		total.Available += entry.AvailableDelta
+		total.Frozen += entry.FrozenDelta
+	}
+	balance, err = GetSupplierBalance(db, a.ID)
+	require.NoError(t, err)
+	assert.Equal(t, SupplierBalance{Available: 1025}, balance)
+	assert.Equal(t, total, balance)
+
+	// Shared main/log pool must also work if configured for one connection.
+	pool, err := db.DB()
+	require.NoError(t, err)
+	pool.SetMaxOpenConns(1)
+	LOG_DB = db
+	sharedDay := boundary.AddDate(0, 0, 7)
+	sharedLog := Log{CreatedAt: sharedDay.Unix(), Type: LogTypeConsume, UserId: 11, ChannelId: channels[0].Id,
+		Group: groupA, Quota: 100, ModelName: "shared-log-test"}
+	require.NoError(t, db.Create(&sharedLog).Error)
+	savedLogs = append(savedLogs, sharedLog.Id)
+	t.Cleanup(func() { assert.NoError(t, db.Delete(&sharedLog).Error) })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, RecalculateSupplierDay(ctx, sharedDay.Format(time.DateOnly), sharedDay.AddDate(0, 0, 1)))
+	var sharedUsage SupplierUsageDaily
+	require.NoError(t, db.Where("supplier_id = ? AND model_name = ?", a.ID, sharedLog.ModelName).Take(&sharedUsage).Error)
+	assert.EqualValues(t, 50, sharedUsage.IncomeQuota)
+}

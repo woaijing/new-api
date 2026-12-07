@@ -359,6 +359,9 @@ func validateOptionValue(key string, value string) error {
 var supplierProfilesOptionMutex sync.Mutex
 
 func UpdateOption(key string, value string) error {
+	if key == supplierConsumeLogOption {
+		return UpdateOptionsBulk(map[string]string{key: value})
+	}
 	if key == SupplierOnboardingOption {
 		return updateSupplierOnboarding(value)
 	}
@@ -468,6 +471,20 @@ func updateOptionsBulk(values map[string]string, expected *string, actorID int, 
 	}
 
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		if value, exists := values[supplierConsumeLogOption]; exists {
+			if _, err := lockSupplierConsumeLogOption(tx); err != nil {
+				return err
+			}
+			if value != "true" {
+				protected, err := suppliersNeedUsageLogs(tx)
+				if err != nil {
+					return err
+				}
+				if protected {
+					return ErrSupplierConsumeLogsRequired
+				}
+			}
+		}
 		if len(supplierKeys) != 0 {
 			lockKeys := slices.Clone(supplierKeys)
 			if updateProfiles && !slices.Contains(lockKeys, supplierUsableGroups) {

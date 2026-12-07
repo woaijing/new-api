@@ -258,7 +258,7 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 	sqlDB.SetMaxOpenConns(4)
 	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{"perf_metrics_setting.enabled": strconv.FormatBool(metricsTest)}))
 	common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled = false, false, false
-	constant.ErrorLogEnabled, common.LogConsumeEnabled = false, partial
+	constant.ErrorLogEnabled, common.LogConsumeEnabled = false, affordable && !metricsTest
 	common.RetryTimes = 1
 	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"r17-a":"A","r17-b":"B","r17-c":"C"}`))
 	require.NoError(t, setting.UpdateMaxTokenAutoGroups("3"))
@@ -592,6 +592,8 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 		require.NoError(t, db.Where("type = ? AND token_id = ?", model.LogTypeConsume, token.Id).Find(&logs).Error)
 		require.Len(t, logs, 1)
 		assert.Equal(t, charge, logs[0].Quota)
+		assert.Equal(t, channels[0].Id, logs[0].ChannelId)
+		assert.Equal(t, groups[0], logs[0].Group)
 		assert.Equal(t, 10, logs[0].PromptTokens)
 		assert.Equal(t, 20, logs[0].CompletionTokens)
 		var other struct {
@@ -620,6 +622,12 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 		assert.EqualValues(t, finalCharge, sub.AmountUsed)
 		require.NoError(t, db.First(&token, token.Id).Error)
 		assert.Equal(t, balance-finalCharge, token.RemainQuota)
+		var logs []model.Log
+		require.NoError(t, db.Where("type = ? AND token_id = ?", model.LogTypeConsume, token.Id).Find(&logs).Error)
+		require.Len(t, logs, 1)
+		assert.Equal(t, finalCharge, logs[0].Quota)
+		assert.Equal(t, channels[1].Id, logs[0].ChannelId)
+		assert.Equal(t, groups[1], logs[0].Group)
 		return
 	}
 

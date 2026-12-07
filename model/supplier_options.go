@@ -109,6 +109,9 @@ func ApproveSupplier(id, reviewer int, group, note string, edit func(*Supplier))
 		if supplier.Status != SupplierPending {
 			return ErrSupplierConflict
 		}
+		if err := requireSupplierConsumeLogs(tx); err != nil {
+			return err
+		}
 		if group == "" {
 			group = fmt.Sprintf("sup-%d", id)
 		}

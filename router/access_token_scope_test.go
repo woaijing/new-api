@@ -90,6 +90,12 @@ var accessTokenHelperRoutes = map[string]authz.Permission{
 
 	"GET /api/admin/suppliers/:id/user-blocks":             authz.SupplierRead,
 	"DELETE /api/admin/suppliers/:id/user-blocks/:user_id": authz.SupplierWrite,
+	"GET /api/admin/suppliers/settlements":                 authz.SupplierRead,
+	"GET /api/admin/suppliers/settlements/:id":             authz.SupplierRead,
+	"GET /api/admin/suppliers/withdrawals":                 authz.SupplierRead,
+	"POST /api/admin/suppliers/withdrawals/:id/paid":       authz.SupplierWrite,
+	"POST /api/admin/suppliers/withdrawals/:id/reject":     authz.SupplierWrite,
+	"POST /api/admin/suppliers/usage/recalculate":          authz.SupplierWrite,
 }
 
 func newAccessTokenScopeTestEngine(t *testing.T) *gin.Engine {
