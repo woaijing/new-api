@@ -522,7 +522,7 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 		switch scenario {
 		case "single":
 			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-			assert.Equal(t, perfmetrics.SupplierSummary{RequestCount: 1, SuccessRate: 1, AvgLatencyMs: 10_000, AvgTps: 0.1}, primary)
+			assert.Equal(t, perfmetrics.SupplierSummary{RequestCount: 1, SuccessRate: 1, AvgLatencyMs: 10_000, AvgTps: 0.1, CacheHitRate: new(0.0)}, primary)
 			assert.Zero(t, backup)
 		case "canceled":
 			assert.Zero(t, primary)
@@ -553,7 +553,7 @@ func testRelaySupplierRetryBilling(t *testing.T, timeout string, affordable bool
 		default:
 			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
 			assert.EqualValues(t, 1, hits[1].Load())
-			assert.Equal(t, perfmetrics.SupplierSummary{RequestCount: 1, SuccessRate: 1}, backup)
+			assert.Equal(t, perfmetrics.SupplierSummary{RequestCount: 1, SuccessRate: 1, CacheHitRate: new(0.0)}, backup)
 			elapsed := int64(2_000)
 			switch scenario {
 			case "coze-poll":
