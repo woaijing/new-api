@@ -53,6 +53,7 @@ import { getTaskPricingDisplayTiers } from './task-matrix-display'
 export type DynamicPriceOptions = {
   modelName?: string
   cachePricingMode?: CachePricingMode
+  includeSamePriceCacheRead?: boolean
   tokenUnit: TokenUnit
   showCurrencySymbol?: boolean
   showRechargePrice?: boolean
@@ -358,6 +359,7 @@ export function getDynamicPriceEntries(
     // explicit zero prices visible, even when the input itself is free.
     if (
       variable.key === 'cr' &&
+      !options.includeSamePriceCacheRead &&
       value !== 0 &&
       value === (tier as ParsedTier).inputPrice
     ) {

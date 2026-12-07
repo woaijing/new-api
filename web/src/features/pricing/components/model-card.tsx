@@ -45,6 +45,7 @@ import { formatPrice, formatRequestPrice } from '../lib/price'
 import { taskPriceLabel, taskUsageUnitLabel } from '../lib/task-price-display'
 import type { PricingModel, PriceType, TokenUnit } from '../types'
 import { ModelBillingModeBadge } from './model-billing-mode-badge'
+import { ModelCompareToggle } from './model-compare-toggle'
 import { ModelPerfBadge, type ModelPerfBadgeData } from './model-perf-badge'
 import { SupplierPriceSummary } from './supplier-price-summary'
 
@@ -411,6 +412,7 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
             )}
           </dl>
         )}
+        <ModelCompareToggle model={props.model.model_name} />
       </CardContent>
       <CardFooter className='mt-auto border-0 bg-transparent pt-0'>
         <ModelPerfBadge

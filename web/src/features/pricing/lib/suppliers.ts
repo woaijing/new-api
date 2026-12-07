@@ -71,17 +71,24 @@ export type SupplierPriceOptions = Pick<
 export function getSupplierPrice(
   model: PricingModel,
   options: SupplierPriceOptions,
-  kind?: 'input'
+  kind?: 'input' | 'output' | 'cache'
 ) {
   const base = withBasePricing(model)
-  const dynamic = getDynamicPricingSummary(base, options)
+  const dynamic = getDynamicPricingSummary(base, {
+    ...options,
+    includeSamePriceCacheRead: kind === 'cache',
+  })
+  const field = {
+    input: 'inputPrice',
+    output: 'outputPrice',
+    cache: 'cacheReadPrice',
+  }
   if (dynamic) {
-    const entry =
-      kind === 'input'
-        ? dynamic.primaryEntries.find(
-            (price) => price.field === 'inputPrice' && price.unit === 'token'
-          )
-        : dynamic.primaryEntries[0]
+    const entry = kind
+      ? dynamic.entries.find(
+          (price) => price.field === field[kind] && price.unit === 'token'
+        )
+      : dynamic.primaryEntries[0]
     if (!entry) return undefined
     const value = entry.minValue ?? entry.value
     return {
@@ -104,9 +111,9 @@ export function getSupplierPrice(
 
   if (isUnconfiguredTaskUsageModel(base)) return undefined
   const tokenBased = isTokenBasedModel(base)
-  if (kind === 'input' && !tokenBased) return undefined
+  if (kind && !tokenBased) return undefined
   const value = tokenBased
-    ? calculateTokenPrice(base, 'input', 1)
+    ? calculateTokenPrice(base, kind ?? 'input', 1)
     : base.model_price
   if (value === undefined || !Number.isFinite(value)) return undefined
   return {
@@ -121,7 +128,7 @@ export function getSupplierPrice(
         ? formatGroupPrice(
             base,
             supplier.group,
-            'input',
+            kind ?? 'input',
             options.tokenUnit,
             options.showRechargePrice,
             options.priceRate,

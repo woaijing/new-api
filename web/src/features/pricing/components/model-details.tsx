@@ -46,6 +46,7 @@ import { useSystemConfigStore } from '@/stores/system-config-store'
 import { DEFAULT_TOKEN_UNIT } from '../constants'
 import { useBillingTime } from '../hooks/use-billing-time'
 import { usePricingData } from '../hooks/use-pricing-data'
+import { usePruneModelComparison } from '../hooks/use-prune-model-comparison'
 import type { ParsedTaskTier, ParsedTier } from '../lib/billing-expr'
 import { formatBillingCondition } from '../lib/billing-expression/condition-display'
 import { getTierCachePricingMode } from '../lib/cache-pricing'
@@ -66,6 +67,10 @@ import {
   getConfiguredGroupRatio,
   isTokenBasedModel,
 } from '../lib/model-helpers'
+import {
+  CAPABILITY_LABEL_KEYS,
+  MODALITY_LABEL_KEYS,
+} from '../lib/model-metadata-labels'
 import {
   withBasePricing,
   withOrdinaryPricing,
@@ -93,6 +98,7 @@ import type {
 } from '../types'
 import { DynamicPricingBreakdown } from './dynamic-pricing-breakdown'
 import { ModelBillingModeBadge } from './model-billing-mode-badge'
+import { ModelCompareBar } from './model-compare-bar'
 import { ModelDetailsApi } from './model-details-api'
 import { ModelDetailsAvailability } from './model-details-availability'
 import { ModelDetailsPerformance } from './model-details-performance'
@@ -174,29 +180,6 @@ function UnconfiguredTaskPricingNotice(props: { model: PricingModel }) {
       ) : null}
     </div>
   )
-}
-
-const CAPABILITY_LABEL_KEYS: Record<ModelCapability, string> = {
-  function_calling: 'Function calling',
-  streaming: 'Streaming',
-  vision: 'Vision',
-  json_mode: 'JSON mode',
-  structured_output: 'Structured output',
-  reasoning: 'Reasoning',
-  tools: 'Tools',
-  system_prompt: 'System prompt',
-  web_search: 'Web search',
-  code_interpreter: 'Code interpreter',
-  caching: 'Prompt caching',
-  embeddings: 'Embeddings',
-}
-
-const MODALITY_LABEL_KEYS: Record<string, string> = {
-  text: 'Text',
-  image: 'Image',
-  audio: 'Audio',
-  video: 'Video',
-  file: 'File',
 }
 
 const MODEL_DETAILS_SKELETON_KEYS = ['first', 'second', 'third', 'fourth']
@@ -1535,6 +1518,7 @@ export function ModelDetails() {
 
   const {
     models,
+    catalogReady,
     groupRatio,
     usableGroup,
     endpointMap,
@@ -1551,6 +1535,8 @@ export function ModelDetails() {
     if (!models || !modelId) return null
     return models.find((m) => m.model_name === modelId) || null
   }, [models, modelId])
+
+  usePruneModelComparison(models, catalogReady)
 
   const handleBack = () => {
     navigate({ to: '/pricing', search })
@@ -1629,6 +1615,10 @@ export function ModelDetails() {
           }
         />
       </div>
+      <ModelCompareBar
+        tokenUnit={tokenUnit}
+        rechargePrice={search.rechargePrice}
+      />
     </PublicLayout>
   )
 }
