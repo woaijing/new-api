@@ -739,7 +739,7 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 	var version string
 	require.NoError(t, tx.Raw("SHOW server_version").Scan(&version).Error)
 	t.Logf("PostgreSQL %s", version)
-	require.NoError(t, tx.AutoMigrate(&model.Ability{}, &model.Channel{}, &model.Model{}, &model.Vendor{}, &model.Option{}, &model.SystemTask{}, &model.Supplier{}))
+	require.NoError(t, tx.AutoMigrate(&model.Ability{}, &model.Channel{}, &model.Model{}, &model.Vendor{}, &model.Option{}, &model.SystemTask{}, &model.Supplier{}, &model.PerfMetricDaily{}))
 	previousDB, previousExport := model.DB, common.DataExportEnabled
 	previousOptions := common.OptionMap
 	common.OptionMap = make(map[string]string)
@@ -891,9 +891,20 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"t37-fixed":0.125,"t37-expression":0}`))
 		vendor := model.Vendor{Name: "T37 vendor"}
 		require.NoError(t, tx.Create(&vendor).Error)
+		contextLengths := map[string]*int64{fixed: new(int64(32_768)), expression: new(int64(131_072))}
 		for _, name := range []string{modelName, fixed, expression} {
-			require.NoError(t, tx.Create(&model.Model{ModelName: name, VendorID: vendor.Id, Status: 1}).Error)
+			require.NoError(t, tx.Create(&model.Model{ModelName: name, VendorID: vendor.Id, Status: 1,
+				ModelCatalogMetadata: model.ModelCatalogMetadata{ContextLength: contextLengths[name]}}).Error)
 		}
+		shanghai, err := time.LoadLocation("Asia/Shanghai")
+		require.NoError(t, err)
+		now := time.Now().In(shanghai)
+		require.NoError(t, tx.Create(&[]model.PerfMetricDaily{
+			{Date: now.AddDate(0, 0, -2).Format(time.DateOnly), Timezone: shanghai.String(), ModelName: modelName, Group: "t10-model", SampleCount: 30, SuccessCount: 24},
+			{Date: now.AddDate(0, 0, -7).Format(time.DateOnly), Timezone: shanghai.String(), ModelName: fixed, Group: "t10-model", SampleCount: 10, SuccessCount: 6},
+			{Date: now.AddDate(0, 0, -8).Format(time.DateOnly), Timezone: shanghai.String(), ModelName: fixed, Group: "t10-model", SampleCount: 100, SuccessCount: 100},
+			{Date: now.AddDate(0, 0, -2).Format(time.DateOnly), Timezone: shanghai.String(), ModelName: modelName, Group: "t10-base", SampleCount: 5, SuccessCount: 5},
+		}).Error)
 		for _, name := range []string{fixed, expression} {
 			require.NoError(t, tx.Create(&model.Ability{Group: "t10-model", Model: name, ChannelId: 100010, Enabled: true}).Error)
 		}
@@ -922,6 +933,18 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 		require.Equal(t, http.StatusOK, list.Code)
 		t.Logf("cold overview SQL=%d", sqlCalls.Load()-coldSQLStart)
 		sqlCalls.Store(0)
+		var populatedList struct{ Data []map[string]any }
+		require.NoError(t, common.Unmarshal(list.Body.Bytes(), &populatedList))
+		rowsByGroup := make(map[string]map[string]any)
+		for _, row := range populatedList.Data {
+			rowsByGroup[row["name"].(string)] = row
+		}
+		require.Contains(t, rowsByGroup, "t10-model")
+		require.Contains(t, rowsByGroup, "t10-base")
+		assert.EqualValues(t, 131_072, rowsByGroup["t10-model"]["max_context_length"])
+		assert.Equal(t, 0.75, rowsByGroup["t10-model"]["availability_7d"])
+		assert.NotContains(t, rowsByGroup["t10-base"], "max_context_length")
+		assert.NotContains(t, rowsByGroup["t10-base"], "availability_7d")
 		assert.NotContains(t, list.Body.String(), "t10-hidden")
 		assert.NotContains(t, list.Body.String(), "t10-private")
 		var priceRow map[string]any
@@ -938,6 +961,10 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &body))
 			assert.Equal(t, 1, body.Data.ModelFamilyCount)
 			if group == "t10-model" {
+				require.NotNil(t, body.Data.MaxContextLength)
+				require.NotNil(t, body.Data.Availability7d)
+				assert.EqualValues(t, 131_072, *body.Data.MaxContextLength)
+				assert.Equal(t, 0.75, *body.Data.Availability7d)
 				assert.Equal(t, 3, body.Data.ModelCount)
 				require.NotNil(t, body.Data.MinRequestPrice)
 				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -953,11 +980,15 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 			} else {
 				assert.Equal(t, 1, body.Data.ModelCount)
 				assert.Nil(t, body.Data.MinRequestPrice)
+				assert.NotContains(t, response.Body.String(), `"max_context_length"`)
+				assert.NotContains(t, response.Body.String(), `"availability_7d"`)
 			}
 			require.NotNil(t, body.Data.MinInputPrice)
 			assert.Equal(t, priceRow["model_ratio"].(float64)*2*ratio, *body.Data.MinInputPrice, group)
 			assert.Equal(t, group == "t10-model", body.Data.Disabled)
 		}
+		assert.Zero(t, sqlCalls.Load())
+		assert.JSONEq(t, list.Body.String(), fetch("/suppliers", "").Body.String())
 		assert.Contains(t, fetch("/suppliers/t10-model", "").Body.String(), `"disabled":false`)
 		publicList := request(GetPricingSuppliers, "/api/pricing/suppliers", "")
 		require.Equal(t, http.StatusOK, publicList.Code)
@@ -972,6 +1003,8 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 			}
 		}
 		assert.True(t, foundSpecial)
+		// The anonymous request above warmed a different user-group cache.
+		sqlCalls.Store(0)
 		measure404 := func(path string) (*httptest.ResponseRecorder, time.Duration) {
 			start := time.Now()
 			response := fetch(path, "")
@@ -1051,7 +1084,6 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 	assert.Zero(t, sqlCalls.Load())
 
 	t.Run("uptime filters hidden and unavailable groups before totaling", func(t *testing.T) {
-		require.NoError(t, tx.AutoMigrate(&model.PerfMetricDaily{}))
 		shanghai, err := time.LoadLocation("Asia/Shanghai")
 		require.NoError(t, err)
 		date := time.Now().In(shanghai).AddDate(0, 0, -1).Format(time.DateOnly)
