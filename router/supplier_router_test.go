@@ -2,6 +2,7 @@ package router
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -728,6 +729,30 @@ func TestSupplierDataPostgreSQL(t *testing.T) {
 	assert.EqualValues(t, 500, bStats[0].Quota)
 }
 
+type supplierProbeCloseHook struct {
+	io.ReadCloser
+	afterClose func()
+}
+
+func (body supplierProbeCloseHook) Close() error {
+	err := body.ReadCloser.Close()
+	body.afterClose()
+	return err
+}
+
+type supplierProbeTransport struct {
+	http.RoundTripper
+	afterClose func()
+}
+
+func (transport supplierProbeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	response, err := transport.RoundTripper.RoundTrip(req)
+	if err == nil && response.StatusCode == http.StatusOK && req.URL.Path == "/v1/chat/completions" {
+		response.Body = supplierProbeCloseHook{ReadCloser: response.Body, afterClose: transport.afterClose}
+	}
+	return response, err
+}
+
 func TestSupplierChannelsPostgreSQL(t *testing.T) {
 	dsn := os.Getenv("TEST_POSTGRES_DSN")
 	if dsn == "" {
@@ -817,12 +842,20 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 			return
 		}
 		if r.URL.Path == "/v1/models" {
+			if mode.Load() == 3 {
+				http.Redirect(w, r, "/model-catalog", http.StatusFound)
+				return
+			}
 			if mode.Load() == 1 {
 				w.WriteHeader(http.StatusUnauthorized)
 				fmt.Fprint(w, secret)
 				return
 			}
 			fmt.Fprintf(w, `{"data":[{"id":"model-a"},{"id":%q}]}`, secret)
+			return
+		}
+		if r.URL.Path == "/model-catalog" {
+			fmt.Fprint(w, `{"data":[{"id":"redirected-model"}]}`)
 			return
 		}
 		if r.URL.Path == "/v1/embeddings" {
@@ -845,6 +878,19 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 		http.NotFound(w, r)
 	}))
 	t.Cleanup(upstream.Close)
+	serverLog, err := os.CreateTemp(t.TempDir(), "server.log")
+	require.NoError(t, err)
+	common.LogWriterMu.Lock()
+	oldOutput, oldErrorOutput := gin.DefaultWriter, gin.DefaultErrorWriter
+	gin.DefaultWriter, gin.DefaultErrorWriter = serverLog, serverLog
+	common.LogWriterMu.Unlock()
+	t.Cleanup(func() {
+		common.LogWriterMu.Lock()
+		gin.DefaultWriter, gin.DefaultErrorWriter = oldOutput, oldErrorOutput
+		common.LogWriterMu.Unlock()
+		assert.NoError(t, serverLog.Close())
+	})
+	common.SysLog("supplier channel test log capture")
 	require.NoError(t, model.UpdateOption(model.SupplierChannelPolicyOption,
 		`{"max_channels":1,"writes_per_minute":100,"allow_http":true,"exempt_hosts":["127.0.0.1"]}`))
 	require.NoError(t, service.ValidateSupplierUpstream(t.Context(), upstream.URL))
@@ -891,12 +937,16 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
 	SetApiRouter(engine)
-	request := func(method, path, token, body string, code int) string {
+	serve := func(method, path, token, body string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
 		r.Header.Set("Authorization", "Bearer "+token)
 		r.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
 		engine.ServeHTTP(w, r)
+		return w
+	}
+	request := func(method, path, token, body string, code int) string {
+		w := serve(method, path, token, body)
 		require.Equal(t, code, w.Code, "%s %s %s", method, path, w.Body.String())
 		assert.NotContains(t, w.Body.String(), secret)
 		assert.NotContains(t, w.Body.String(), "house-key")
@@ -941,6 +991,12 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 		})
 	}
 	assert.Contains(t, request("GET", item+"/models", tokenA, "", 200), "model-a")
+
+	t.Run("same_origin_redirect", func(t *testing.T) {
+		mode.Store(3)
+		defer mode.Store(0)
+		assert.Contains(t, request("GET", item+"/models", tokenA, "", 200), "redirected-model")
+	})
 
 	mode.Store(1)
 	assert.Contains(t, request("POST", item+"/test", tokenA, "", 502), "upstream HTTP 401")
@@ -995,6 +1051,84 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 		_, err := model.CacheGetChannel(id)
 		return err != nil
 	}, 4*time.Second, 20*time.Millisecond)
+
+	t.Run("configuration_changes_after_probe", func(t *testing.T) {
+		created := request("POST", path, tokenA, input, 200)
+		var channel struct{ Data model.Channel }
+		require.NoError(t, common.UnmarshalJsonStr(created, &channel))
+		item := fmt.Sprintf("%s/%d", path, channel.Data.Id)
+		for _, change := range []struct {
+			name string
+			body string
+		}{
+			{"address", fmt.Sprintf(`{"base_url":%q}`, upstream.URL+"/reconfigured")},
+			{"type", fmt.Sprintf(`{"type":%d}`, constant.ChannelTypeAnthropic)},
+		} {
+			t.Run(change.name, func(t *testing.T) {
+				original := supplierClient.Transport
+				var edit *httptest.ResponseRecorder
+				supplierClient.Transport = supplierProbeTransport{RoundTripper: original, afterClose: func() {
+					// The probe has read and validated the successful response before
+					// closing its body. The enable transaction has yet to start.
+					edit = serve("PUT", item, tokenA, change.body)
+				}}
+				t.Cleanup(func() { supplierClient.Transport = original })
+				probesBefore := probes.Load()
+				enable := serve("POST", item+"/enable", tokenA, "")
+				require.NotNil(t, edit, "the probe response was not closed")
+				require.Equal(t, http.StatusOK, edit.Code, edit.Body.String())
+				assert.Equal(t, probesBefore+1, probes.Load())
+				assert.Equal(t, http.StatusConflict, enable.Code, enable.Body.String())
+				assert.Contains(t, request("GET", item, tokenA, "", 200), `"status":2`)
+			})
+			request("PUT", item, tokenA, fmt.Sprintf(`{"type":%d,"base_url":%q}`,
+				constant.ChannelTypeOpenAI, upstream.URL), 200)
+		}
+		request("DELETE", item, tokenA, "", 200)
+	})
+
+	t.Run("concurrent_create_limit", func(t *testing.T) {
+		require.NoError(t, model.UpdateOption(model.SupplierChannelPolicyOption,
+			`{"max_channels":2,"writes_per_minute":100,"allow_http":true,"exempt_hosts":["127.0.0.1"]}`))
+		const attempts = 10
+		var ready, done sync.WaitGroup
+		ready.Add(attempts)
+		start := make(chan struct{})
+		var responses [attempts]*httptest.ResponseRecorder
+		for i := range responses {
+			done.Go(func() {
+				ready.Done()
+				<-start
+				responses[i] = serve("POST", path, tokenA, input)
+			})
+		}
+		ready.Wait()
+		close(start)
+		done.Wait()
+		var created, conflicts int
+		for _, response := range responses {
+			switch response.Code {
+			case http.StatusOK:
+				created++
+			case http.StatusConflict:
+				conflicts++
+			default:
+				t.Errorf("unexpected HTTP status %d: %s", response.Code, response.Body.String())
+			}
+		}
+		assert.Equal(t, 2, created)
+		assert.Equal(t, 8, conflicts)
+		var count int64
+		require.NoError(t, db.Model(&model.Channel{}).Where("supplier_id = ?", a.ID).Count(&count).Error)
+		assert.EqualValues(t, 2, count)
+	})
+
+	t.Run("server_logs_exclude_channel_keys", func(t *testing.T) {
+		logged, err := os.ReadFile(serverLog.Name())
+		require.NoError(t, err)
+		require.Contains(t, string(logged), "supplier channel test log capture")
+		assert.False(t, strings.Contains(string(logged), secret), "server log contains a channel credential")
+	})
 
 	require.NoError(t, model.UpdateOption(model.SupplierChannelPolicyOption, `{"writes_per_minute":1}`))
 	// Seed the next window explicitly so assertions are independent of the wall clock.
