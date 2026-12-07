@@ -989,6 +989,26 @@ export function useChannelsColumns(
         enableSorting: false,
       },
 
+      {
+        id: 'supplier',
+        header: t('Owning supplier'),
+        cell: ({ row }) => {
+          if (isTagAggregateRow(row.original)) return null
+          const channel = row.original
+          if (!channel.supplier_id) return '—'
+          return (
+            <TruncatedText
+              text={
+                sensitiveVisible
+                  ? channel.supplier_display_name || String(channel.supplier_id)
+                  : SENSITIVE_MASK
+              }
+            />
+          )
+        },
+        enableSorting: false,
+      },
+
       // Status column
       {
         accessorKey: 'status',
@@ -1025,6 +1045,17 @@ export function useChannelsColumns(
                 />
               )
             }
+          }
+
+          if (channel.supplier_admin_disabled) {
+            return (
+              <StatusBadge
+                label={t('Disabled by site admin')}
+                variant='neutral'
+                size='sm'
+                copyable={false}
+              />
+            )
           }
 
           // Regular channel row

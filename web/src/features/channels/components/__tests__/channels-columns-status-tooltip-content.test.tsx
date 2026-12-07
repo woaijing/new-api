@@ -30,7 +30,7 @@ import { channelSchema, type Channel } from '../../types'
 import { useChannelsColumns } from '../channels-columns'
 import { ChannelsProvider } from '../channels-provider'
 
-function ExampleAutoDisabledStatusCell(props: { channel: Channel }) {
+function ExampleChannelCell(props: { channel: Channel; column?: string }) {
   const table = useReactTable({
     data: [props.channel],
     columns: useChannelsColumns({ enableSelection: false }),
@@ -39,7 +39,7 @@ function ExampleAutoDisabledStatusCell(props: { channel: Channel }) {
   const cell = table
     .getRowModel()
     .rows[0]?.getAllCells()
-    .find((item) => item.column.id === 'status')
+    .find((item) => item.column.id === (props.column ?? 'status'))
 
   return cell ? flexRender(cell.column.columnDef.cell, cell.getContext()) : null
 }
@@ -64,7 +64,7 @@ test('keeps the long string inside the status tooltip is wrapped when show', asy
   render(
     <QueryClientProvider client={queryClient}>
       <ChannelsProvider>
-        <ExampleAutoDisabledStatusCell channel={channelItem} />
+        <ExampleChannelCell channel={channelItem} />
       </ChannelsProvider>
     </QueryClientProvider>
   )
@@ -74,4 +74,32 @@ test('keeps the long string inside the status tooltip is wrapped when show', asy
   expect(await screen.findByText(reason, { exact: false })).toHaveClass(
     'wrap-anywhere'
   )
+})
+
+test('shows the owner and site-disabled status for a supplier channel', () => {
+  const channel = channelSchema.parse({
+    id: 1,
+    type: 1,
+    key: '',
+    name: 'Supplier channel',
+    status: 2,
+    created_time: 1,
+    test_time: 0,
+    response_time: 0,
+    balance_updated_time: 0,
+    supplier_id: 42,
+    supplier_display_name: 'Example supplier',
+    supplier_admin_disabled: true,
+  })
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ChannelsProvider>
+        <ExampleChannelCell channel={channel} column='supplier' />
+        <ExampleChannelCell channel={channel} />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+
+  expect(screen.getByText('Example supplier')).toBeVisible()
+  expect(screen.getByText('Disabled by site admin')).toBeVisible()
 })

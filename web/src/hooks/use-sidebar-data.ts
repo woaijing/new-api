@@ -41,7 +41,9 @@ import {
 import { useTranslation } from 'react-i18next'
 
 import type { SidebarBadges, SidebarData } from '@/components/layout/types'
+import { hasPermission } from '@/lib/admin-permissions'
 import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 /**
  * Root navigation groups for the application sidebar.
@@ -51,6 +53,12 @@ import { ROLE } from '@/lib/roles'
  */
 export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
   const { t } = useTranslation()
+  const showSuppliers = useAuthStore(
+    (state) =>
+      !!state.auth.user &&
+      state.auth.user.role >= ROLE.ADMIN &&
+      hasPermission(state.auth.user, 'supplier', 'read')
+  )
 
   return {
     navGroups: [
@@ -133,6 +141,16 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
         id: 'admin',
         title: t('Admin'),
         items: [
+          ...(showSuppliers
+            ? [
+                {
+                  title: t('Supplier management'),
+                  url: '/suppliers-admin',
+                  activeUrls: ['/suppliers-admin'],
+                  icon: Users,
+                },
+              ]
+            : []),
           {
             title: t('Channels'),
             url: '/channels',

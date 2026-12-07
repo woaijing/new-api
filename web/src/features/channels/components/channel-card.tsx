@@ -67,6 +67,7 @@ function ChannelCardComponent({
   const selectCell = renderCell('select')
   const typeCell = renderCell('type')
   const nameCell = renderCell('name')
+  const supplierCell = row.original.supplier_id ? renderCell('supplier') : null
   const statusCell = renderCell('status')
   const actionsCell = renderCell('actions')
   const priorityCell = renderCell('priority')
@@ -82,6 +83,7 @@ function ChannelCardComponent({
   // only the informative states (e.g. auto-disabled, unknown) and tag rows.
   const showStatusBadge =
     isTagRow ||
+    row.original.supplier_admin_disabled ||
     (row.original.status !== CHANNEL_STATUS.ENABLED &&
       row.original.status !== CHANNEL_STATUS.MANUAL_DISABLED)
 
@@ -117,6 +119,12 @@ function ChannelCardComponent({
                 </div>
               )}
               {nameCell}
+              {supplierCell && (
+                <div className='mt-1 min-w-0 text-xs'>
+                  <div className={labelClass}>{t('Owning supplier')}</div>
+                  {supplierCell}
+                </div>
+              )}
             </div>
             <div
               data-column-id='priority'

@@ -28,6 +28,7 @@ import { Route as errors404RouteImport } from './routes/(errors)/404'
 import { Route as errors500RouteImport } from './routes/(errors)/500'
 import { Route as errors503RouteImport } from './routes/(errors)/503'
 import { Route as AuthenticatedChat2linkRouteImport } from './routes/_authenticated/chat2link'
+import { Route as AuthenticatedSuppliersAdminRouteRouteImport } from './routes/_authenticated/suppliers-admin/route'
 import { Route as AuthenticatedSystemSettingsRouteRouteImport } from './routes/_authenticated/system-settings/route'
 import { Route as AboutIndexRouteImport } from './routes/about/index'
 import { Route as OauthProviderRouteImport } from './routes/oauth/$provider'
@@ -49,6 +50,9 @@ import { Route as AuthenticatedRedemptionCodesIndexRouteImport } from './routes/
 import { Route as AuthenticatedRequestProcessingIndexRouteImport } from './routes/_authenticated/request-processing/index'
 import { Route as AuthenticatedSecurityIndexRouteImport } from './routes/_authenticated/security/index'
 import { Route as AuthenticatedSubscriptionsIndexRouteImport } from './routes/_authenticated/subscriptions/index'
+import { Route as AuthenticatedSuppliersAdminIndexRouteImport } from './routes/_authenticated/suppliers-admin/index'
+import { Route as AuthenticatedSuppliersAdminSupplierIdRouteImport } from './routes/_authenticated/suppliers-admin/$supplierId'
+import { Route as AuthenticatedSuppliersAdminFinanceRouteImport } from './routes/_authenticated/suppliers-admin/finance'
 import { Route as AuthenticatedSystemInfoIndexRouteImport } from './routes/_authenticated/system-info/index'
 import { Route as AuthenticatedSystemSettingsIndexRouteImport } from './routes/_authenticated/system-settings/index'
 import { Route as AuthenticatedTaskPluginsIndexRouteImport } from './routes/_authenticated/task-plugins/index'
@@ -169,6 +173,12 @@ const AuthenticatedChat2linkRoute = AuthenticatedChat2linkRouteImport.update({
   path: '/chat2link',
   getParentRoute: () => AuthenticatedRouteRoute,
 } as any)
+const AuthenticatedSuppliersAdminRouteRoute =
+  AuthenticatedSuppliersAdminRouteRouteImport.update({
+    id: '/suppliers-admin',
+    path: '/suppliers-admin',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedSystemSettingsRouteRoute =
   AuthenticatedSystemSettingsRouteRouteImport.update({
     id: '/system-settings',
@@ -286,6 +296,24 @@ const AuthenticatedSubscriptionsIndexRoute =
     id: '/subscriptions/',
     path: '/subscriptions/',
     getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedSuppliersAdminIndexRoute =
+  AuthenticatedSuppliersAdminIndexRouteImport.update({
+    id: '/',
+    path: '/',
+    getParentRoute: () => AuthenticatedSuppliersAdminRouteRoute,
+  } as any)
+const AuthenticatedSuppliersAdminSupplierIdRoute =
+  AuthenticatedSuppliersAdminSupplierIdRouteImport.update({
+    id: '/$supplierId',
+    path: '/$supplierId',
+    getParentRoute: () => AuthenticatedSuppliersAdminRouteRoute,
+  } as any)
+const AuthenticatedSuppliersAdminFinanceRoute =
+  AuthenticatedSuppliersAdminFinanceRouteImport.update({
+    id: '/finance',
+    path: '/finance',
+    getParentRoute: () => AuthenticatedSuppliersAdminRouteRoute,
   } as any)
 const AuthenticatedSystemInfoIndexRoute =
   AuthenticatedSystemInfoIndexRouteImport.update({
@@ -447,6 +475,7 @@ export interface FileRoutesByFullPath {
   '/legal': typeof LegalRoute
   '/privacy-policy': typeof PrivacyPolicyRoute
   '/user-agreement': typeof UserAgreementRoute
+  '/suppliers-admin': typeof AuthenticatedSuppliersAdminRouteRouteWithChildren
   '/system-settings': typeof AuthenticatedSystemSettingsRouteRouteWithChildren
   '/forgot-password': typeof authForgotPasswordRoute
   '/oauth': typeof authOauthRoute
@@ -471,6 +500,8 @@ export interface FileRoutesByFullPath {
   '/dashboard/$section': typeof AuthenticatedDashboardSectionRoute
   '/errors/$error': typeof AuthenticatedErrorsErrorRoute
   '/models/$section': typeof AuthenticatedModelsSectionRoute
+  '/suppliers-admin/$supplierId': typeof AuthenticatedSuppliersAdminSupplierIdRoute
+  '/suppliers-admin/finance': typeof AuthenticatedSuppliersAdminFinanceRoute
   '/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
   '/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
   '/channels/': typeof AuthenticatedChannelsIndexRoute
@@ -483,6 +514,7 @@ export interface FileRoutesByFullPath {
   '/request-processing/': typeof AuthenticatedRequestProcessingIndexRoute
   '/security/': typeof AuthenticatedSecurityIndexRoute
   '/subscriptions/': typeof AuthenticatedSubscriptionsIndexRoute
+  '/suppliers-admin/': typeof AuthenticatedSuppliersAdminIndexRoute
   '/system-info/': typeof AuthenticatedSystemInfoIndexRoute
   '/system-settings/': typeof AuthenticatedSystemSettingsIndexRoute
   '/task-plugins/': typeof AuthenticatedTaskPluginsIndexRoute
@@ -536,6 +568,8 @@ export interface FileRoutesByTo {
   '/dashboard/$section': typeof AuthenticatedDashboardSectionRoute
   '/errors/$error': typeof AuthenticatedErrorsErrorRoute
   '/models/$section': typeof AuthenticatedModelsSectionRoute
+  '/suppliers-admin/$supplierId': typeof AuthenticatedSuppliersAdminSupplierIdRoute
+  '/suppliers-admin/finance': typeof AuthenticatedSuppliersAdminFinanceRoute
   '/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
   '/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
   '/channels': typeof AuthenticatedChannelsIndexRoute
@@ -548,6 +582,7 @@ export interface FileRoutesByTo {
   '/request-processing': typeof AuthenticatedRequestProcessingIndexRoute
   '/security': typeof AuthenticatedSecurityIndexRoute
   '/subscriptions': typeof AuthenticatedSubscriptionsIndexRoute
+  '/suppliers-admin': typeof AuthenticatedSuppliersAdminIndexRoute
   '/system-info': typeof AuthenticatedSystemInfoIndexRoute
   '/system-settings': typeof AuthenticatedSystemSettingsIndexRoute
   '/task-plugins': typeof AuthenticatedTaskPluginsIndexRoute
@@ -581,6 +616,7 @@ export interface FileRoutesById {
   '/legal': typeof LegalRoute
   '/privacy-policy': typeof PrivacyPolicyRoute
   '/user-agreement': typeof UserAgreementRoute
+  '/_authenticated/suppliers-admin': typeof AuthenticatedSuppliersAdminRouteRouteWithChildren
   '/_authenticated/system-settings': typeof AuthenticatedSystemSettingsRouteRouteWithChildren
   '/(auth)/forgot-password': typeof authForgotPasswordRoute
   '/(auth)/oauth': typeof authOauthRoute
@@ -605,6 +641,8 @@ export interface FileRoutesById {
   '/_authenticated/dashboard/$section': typeof AuthenticatedDashboardSectionRoute
   '/_authenticated/errors/$error': typeof AuthenticatedErrorsErrorRoute
   '/_authenticated/models/$section': typeof AuthenticatedModelsSectionRoute
+  '/_authenticated/suppliers-admin/$supplierId': typeof AuthenticatedSuppliersAdminSupplierIdRoute
+  '/_authenticated/suppliers-admin/finance': typeof AuthenticatedSuppliersAdminFinanceRoute
   '/_authenticated/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
   '/_authenticated/usage-logs/audit': typeof AuthenticatedUsageLogsAuditRoute
   '/_authenticated/channels/': typeof AuthenticatedChannelsIndexRoute
@@ -617,6 +655,7 @@ export interface FileRoutesById {
   '/_authenticated/request-processing/': typeof AuthenticatedRequestProcessingIndexRoute
   '/_authenticated/security/': typeof AuthenticatedSecurityIndexRoute
   '/_authenticated/subscriptions/': typeof AuthenticatedSubscriptionsIndexRoute
+  '/_authenticated/suppliers-admin/': typeof AuthenticatedSuppliersAdminIndexRoute
   '/_authenticated/system-info/': typeof AuthenticatedSystemInfoIndexRoute
   '/_authenticated/system-settings/': typeof AuthenticatedSystemSettingsIndexRoute
   '/_authenticated/task-plugins/': typeof AuthenticatedTaskPluginsIndexRoute
@@ -649,6 +688,7 @@ export interface FileRouteTypes {
     | '/legal'
     | '/privacy-policy'
     | '/user-agreement'
+    | '/suppliers-admin'
     | '/system-settings'
     | '/forgot-password'
     | '/oauth'
@@ -673,6 +713,8 @@ export interface FileRouteTypes {
     | '/dashboard/$section'
     | '/errors/$error'
     | '/models/$section'
+    | '/suppliers-admin/$supplierId'
+    | '/suppliers-admin/finance'
     | '/usage-logs/$section'
     | '/usage-logs/audit'
     | '/channels/'
@@ -685,6 +727,7 @@ export interface FileRouteTypes {
     | '/request-processing/'
     | '/security/'
     | '/subscriptions/'
+    | '/suppliers-admin/'
     | '/system-info/'
     | '/system-settings/'
     | '/task-plugins/'
@@ -738,6 +781,8 @@ export interface FileRouteTypes {
     | '/dashboard/$section'
     | '/errors/$error'
     | '/models/$section'
+    | '/suppliers-admin/$supplierId'
+    | '/suppliers-admin/finance'
     | '/usage-logs/$section'
     | '/usage-logs/audit'
     | '/channels'
@@ -750,6 +795,7 @@ export interface FileRouteTypes {
     | '/request-processing'
     | '/security'
     | '/subscriptions'
+    | '/suppliers-admin'
     | '/system-info'
     | '/system-settings'
     | '/task-plugins'
@@ -782,6 +828,7 @@ export interface FileRouteTypes {
     | '/legal'
     | '/privacy-policy'
     | '/user-agreement'
+    | '/_authenticated/suppliers-admin'
     | '/_authenticated/system-settings'
     | '/(auth)/forgot-password'
     | '/(auth)/oauth'
@@ -806,6 +853,8 @@ export interface FileRouteTypes {
     | '/_authenticated/dashboard/$section'
     | '/_authenticated/errors/$error'
     | '/_authenticated/models/$section'
+    | '/_authenticated/suppliers-admin/$supplierId'
+    | '/_authenticated/suppliers-admin/finance'
     | '/_authenticated/usage-logs/$section'
     | '/_authenticated/usage-logs/audit'
     | '/_authenticated/channels/'
@@ -818,6 +867,7 @@ export interface FileRouteTypes {
     | '/_authenticated/request-processing/'
     | '/_authenticated/security/'
     | '/_authenticated/subscriptions/'
+    | '/_authenticated/suppliers-admin/'
     | '/_authenticated/system-info/'
     | '/_authenticated/system-settings/'
     | '/_authenticated/task-plugins/'
@@ -999,6 +1049,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedChat2linkRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/suppliers-admin': {
+      id: '/_authenticated/suppliers-admin'
+      path: '/suppliers-admin'
+      fullPath: '/suppliers-admin'
+      preLoaderRoute: typeof AuthenticatedSuppliersAdminRouteRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/system-settings': {
       id: '/_authenticated/system-settings'
       path: '/system-settings'
@@ -1145,6 +1202,27 @@ declare module '@tanstack/react-router' {
       fullPath: '/subscriptions/'
       preLoaderRoute: typeof AuthenticatedSubscriptionsIndexRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/suppliers-admin/': {
+      id: '/_authenticated/suppliers-admin/'
+      path: '/'
+      fullPath: '/suppliers-admin/'
+      preLoaderRoute: typeof AuthenticatedSuppliersAdminIndexRouteImport
+      parentRoute: typeof AuthenticatedSuppliersAdminRouteRoute
+    }
+    '/_authenticated/suppliers-admin/$supplierId': {
+      id: '/_authenticated/suppliers-admin/$supplierId'
+      path: '/$supplierId'
+      fullPath: '/suppliers-admin/$supplierId'
+      preLoaderRoute: typeof AuthenticatedSuppliersAdminSupplierIdRouteImport
+      parentRoute: typeof AuthenticatedSuppliersAdminRouteRoute
+    }
+    '/_authenticated/suppliers-admin/finance': {
+      id: '/_authenticated/suppliers-admin/finance'
+      path: '/finance'
+      fullPath: '/suppliers-admin/finance'
+      preLoaderRoute: typeof AuthenticatedSuppliersAdminFinanceRouteImport
+      parentRoute: typeof AuthenticatedSuppliersAdminRouteRoute
     }
     '/_authenticated/system-info/': {
       id: '/_authenticated/system-info/'
@@ -1357,6 +1435,27 @@ const authRouteRouteWithChildren = authRouteRoute._addFileChildren(
   authRouteRouteChildren,
 )
 
+interface AuthenticatedSuppliersAdminRouteRouteChildren {
+  AuthenticatedSuppliersAdminSupplierIdRoute: typeof AuthenticatedSuppliersAdminSupplierIdRoute
+  AuthenticatedSuppliersAdminFinanceRoute: typeof AuthenticatedSuppliersAdminFinanceRoute
+  AuthenticatedSuppliersAdminIndexRoute: typeof AuthenticatedSuppliersAdminIndexRoute
+}
+
+const AuthenticatedSuppliersAdminRouteRouteChildren: AuthenticatedSuppliersAdminRouteRouteChildren =
+  {
+    AuthenticatedSuppliersAdminSupplierIdRoute:
+      AuthenticatedSuppliersAdminSupplierIdRoute,
+    AuthenticatedSuppliersAdminFinanceRoute:
+      AuthenticatedSuppliersAdminFinanceRoute,
+    AuthenticatedSuppliersAdminIndexRoute:
+      AuthenticatedSuppliersAdminIndexRoute,
+  }
+
+const AuthenticatedSuppliersAdminRouteRouteWithChildren =
+  AuthenticatedSuppliersAdminRouteRoute._addFileChildren(
+    AuthenticatedSuppliersAdminRouteRouteChildren,
+  )
+
 interface AuthenticatedSystemSettingsRouteRouteChildren {
   AuthenticatedSystemSettingsIndexRoute: typeof AuthenticatedSystemSettingsIndexRoute
   AuthenticatedSystemSettingsAuthSectionRoute: typeof AuthenticatedSystemSettingsAuthSectionRoute
@@ -1421,6 +1520,7 @@ const AuthenticatedSystemSettingsRouteRouteWithChildren =
   )
 
 interface AuthenticatedRouteRouteChildren {
+  AuthenticatedSuppliersAdminRouteRoute: typeof AuthenticatedSuppliersAdminRouteRouteWithChildren
   AuthenticatedSystemSettingsRouteRoute: typeof AuthenticatedSystemSettingsRouteRouteWithChildren
   AuthenticatedChat2linkRoute: typeof AuthenticatedChat2linkRoute
   AuthenticatedChatChatIdRoute: typeof AuthenticatedChatChatIdRoute
@@ -1448,6 +1548,8 @@ interface AuthenticatedRouteRouteChildren {
 }
 
 const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
+  AuthenticatedSuppliersAdminRouteRoute:
+    AuthenticatedSuppliersAdminRouteRouteWithChildren,
   AuthenticatedSystemSettingsRouteRoute:
     AuthenticatedSystemSettingsRouteRouteWithChildren,
   AuthenticatedChat2linkRoute: AuthenticatedChat2linkRoute,
