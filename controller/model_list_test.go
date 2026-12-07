@@ -735,10 +735,16 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 	var version string
 	require.NoError(t, tx.Raw("SHOW server_version").Scan(&version).Error)
 	t.Logf("PostgreSQL %s", version)
-	require.NoError(t, tx.AutoMigrate(&model.Ability{}, &model.Channel{}, &model.Model{}, &model.Vendor{}))
+	require.NoError(t, tx.AutoMigrate(&model.Ability{}, &model.Channel{}, &model.Model{}, &model.Vendor{}, &model.Option{}, &model.SystemTask{}))
 	previousDB, previousExport := model.DB, common.DataExportEnabled
+	previousOptions := common.OptionMap
+	common.OptionMap = make(map[string]string)
+	t.Cleanup(func() { common.OptionMap = previousOptions })
 	model.DB, common.DataExportEnabled = tx, false
 	model.InvalidatePricingCache()
+	supplierOverviewCache.Lock()
+	clear(supplierOverviewCache.byGroup)
+	supplierOverviewCache.Unlock()
 	t.Cleanup(func() {
 		model.DB, common.DataExportEnabled = previousDB, previousExport
 		model.InvalidatePricingCache()
@@ -812,13 +818,28 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 	}
 	assert.True(t, found)
 
-	require.NoError(t, supplier_setting.LoadProfiles(`{"t10-model":{"display_name":"Named","description":"Description","icon":"https://example.com/icon.png","tags":["tag"],"sort":3},"t10-hidden":{"hidden":true},"t10-private":{"display_name":"Private"}}`))
+	for _, invalid := range []string{
+		`{"website":"http://example.com"}`,
+		`{"website":"javascript:alert(1)"}`,
+		`{"website":"https:///missing-host"}`,
+		`{"website":"https://example.org/` + strings.Repeat("a", 513) + `"}`,
+		`{"joined_at":1740000000.5}`,
+		`{"long_description":"` + strings.Repeat("界", 4001) + `"}`,
+	} {
+		assert.Error(t, model.UpdateOption(supplier_setting.ProfilesOption, `{"t10-model":`+invalid+`}`))
+	}
+	profileJSON := `{"t10-model":{"display_name":"Named","description":"Description","long_description":"Line one\nLine two","website":"https://example.com","joined_at":1740000000,"icon":"https://example.com/icon.png","tags":["tag"],"sort":3},"t10-hidden":{"hidden":true,"joined_at":null},"t10-private":{"display_name":"Private"}}`
+	require.NoError(t, model.UpdateOption(supplier_setting.ProfilesOption, profileJSON))
+	var saved model.Option
+	require.NoError(t, tx.First(&saved, "key = ?", supplier_setting.ProfilesOption).Error)
+	assert.JSONEq(t, profileJSON, saved.Value)
+
 	require.NoError(t, ratios.GroupModelRatio.UnmarshalJSON([]byte(`{"t10-special":{"t10-pricing-model":1.5},"t10-model":{"t10-pricing-model":1.25},"t10-private":{"t10-pricing-model":1.75},"t10-hidden":{"t10-pricing-model":1.6}}`)))
 	pricing := readPricing("t10-tier")
 	suppliers := pricing["suppliers"].(map[string]any)
 	assert.NotContains(t, suppliers, "t10-hidden")
 	assert.NotContains(t, suppliers, "t10-private")
-	assert.Equal(t, map[string]any{"display_name": "Named", "description": "Description", "icon": "https://example.com/icon.png", "tags": []any{"tag"}, "sort": float64(3)}, suppliers["t10-model"])
+	assert.Equal(t, map[string]any{"display_name": "Named", "description": "Description", "long_description": "Line one\nLine two", "website": "https://example.com", "joined_at": float64(1740000000), "icon": "https://example.com/icon.png", "tags": []any{"tag"}, "sort": float64(3)}, suppliers["t10-model"])
 	overrides := pricing["group_model_ratio"].(map[string]any)
 	assert.Equal(t, map[string]any{"t10-model": map[string]any{modelName: 1.25}}, overrides)
 
@@ -838,6 +859,79 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 	assert.Contains(t, anonymous["suppliers"], "t10-private")
 	assert.NotContains(t, anonymous["suppliers"], "t10-hidden")
 	assert.Equal(t, map[string]any{modelName: 1.5}, anonymous["group_model_ratio"].(map[string]any)["t10-special"])
+	t.Run("supplier overview", func(t *testing.T) {
+		const fixed = "t37-fixed"
+		const expression = "t37-expression"
+		oldPrices := ratio_setting.ModelPrice2JSONString()
+		defer func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(oldPrices)) }()
+		withTieredBillingConfig(t, map[string]string{expression: "tiered_expr"},
+			map[string]string{expression: `tier("free", p * 0)`})
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"t37-fixed":0.125,"t37-expression":0}`))
+		vendor := model.Vendor{Name: "T37 vendor"}
+		require.NoError(t, tx.Create(&vendor).Error)
+		for _, name := range []string{modelName, fixed, expression} {
+			require.NoError(t, tx.Create(&model.Model{ModelName: name, VendorID: vendor.Id, Status: 1}).Error)
+		}
+		for _, name := range []string{fixed, expression} {
+			require.NoError(t, tx.Create(&model.Ability{Group: "t10-model", Model: name, ChannelId: 100010, Enabled: true}).Error)
+		}
+		model.InvalidatePricingCache()
+
+		router := gin.New()
+		router.Use(func(c *gin.Context) {
+			common.SetContextKey(c, constant.ContextKeyUserGroup, "t10-tier")
+			if c.GetHeader("Test-Preferences") == "disabled" {
+				common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{
+					DisabledSuppliers: map[string][]string{modelName: {"t10-model"}},
+				})
+			}
+		})
+		router.GET("/suppliers", GetPricingSuppliers)
+		router.GET("/suppliers/:name", GetPricingSupplier)
+		fetch := func(path, preferences string) *httptest.ResponseRecorder {
+			recorder := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req.Header.Set("Test-Preferences", preferences)
+			router.ServeHTTP(recorder, req)
+			return recorder
+		}
+		list := fetch("/suppliers", "")
+		require.Equal(t, http.StatusOK, list.Code)
+		assert.NotContains(t, list.Body.String(), "t10-hidden")
+		assert.NotContains(t, list.Body.String(), "t10-private")
+		var priceRow map[string]any
+		for _, row := range pricing["data"].([]any) {
+			if row.(map[string]any)["model_name"] == modelName {
+				priceRow = row.(map[string]any)
+			}
+		}
+		require.NotNil(t, priceRow)
+		for group, ratio := range map[string]float64{"t10-special": 0.5, "t10-model": 1.25, "t10-base": 2} {
+			response := fetch("/suppliers/"+group, "disabled")
+			require.Equal(t, http.StatusOK, response.Code)
+			var body struct{ Data supplierOverview }
+			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &body))
+			assert.Equal(t, 1, body.Data.ModelFamilyCount)
+			if group == "t10-model" {
+				assert.Equal(t, 3, body.Data.ModelCount)
+				require.NotNil(t, body.Data.MinRequestPrice)
+				// The fixed-price model uses the supplier ratio of 2.
+				assert.Equal(t, 0.25, *body.Data.MinRequestPrice)
+			} else {
+				assert.Equal(t, 1, body.Data.ModelCount)
+				assert.Nil(t, body.Data.MinRequestPrice)
+			}
+			require.NotNil(t, body.Data.MinInputPrice)
+			assert.Equal(t, priceRow["model_ratio"].(float64)*2*ratio, *body.Data.MinInputPrice, group)
+			assert.Equal(t, group == "t10-model", body.Data.Disabled)
+		}
+		assert.Contains(t, fetch("/suppliers/t10-model", "").Body.String(), `"disabled":false`)
+		hidden, unknown := fetch("/suppliers/t10-hidden", ""), fetch("/suppliers/does-not-exist", "")
+		assert.Equal(t, http.StatusNotFound, hidden.Code)
+		assert.Equal(t, hidden.Code, unknown.Code)
+		assert.Equal(t, hidden.Body.String(), unknown.Body.String())
+	})
+
 	delete(pricing, "suppliers")
 	delete(pricing, "group_model_ratio")
 	delete(baseline, "suppliers")
@@ -875,6 +969,8 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 	assert.Equal(t, map[string]any{
 		"success":          true,
 		"snapshot_age_sec": float64(-1),
+		"preferred":        map[string]any{},
+		"basis":            map[string]any{},
 		"data": map[string]any{
 			"t10-model": map[string]any{
 				"request_count":  float64(4),
@@ -932,6 +1028,30 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 		assert.NotContains(t, body.Data.Groups, "t10-hidden")
 		assert.NotContains(t, body.Data.Groups, "t10-private")
 		assert.Equal(t, []map[string]any{{"date": date, "sample_count": float64(5), "insufficient": true}}, body.Data.Groups["t10-special"])
+	})
+
+	t.Run("supplier stats preferences", func(t *testing.T) {
+		originalAutoGroups := setting.AutoGroups2JsonString()
+		t.Cleanup(func() { require.NoError(t, setting.UpdateAutoGroupsByJsonString(originalAutoGroups)) })
+		require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["t10-model","t10-base","t10-special"]`))
+		latencies := map[string]int64{"t10-model": 300, "t10-base": 100, "t10-special": 900}
+		response := request(func(c *gin.Context) {
+			getPricingSupplierStats(c, func(_, group string) (supplierstats.Stats, bool) {
+				latency, ok := latencies[group]
+				return supplierstats.Stats{RequestCount: 1000, SuccessRate: 1, AvgTtftMs: latency}, ok
+			})
+		}, statsPath+modelName, "t10-tier")
+		require.Equal(t, http.StatusOK, response.Code)
+		var body struct {
+			Preferred map[string]string `json:"preferred"`
+			Basis     map[string]string `json:"basis"`
+		}
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &body))
+		assert.Equal(t, "t10-special", body.Preferred["price"])
+		assert.Equal(t, "t10-base", body.Preferred["speed"])
+		assert.NotEmpty(t, body.Preferred["balanced"])
+		assert.Empty(t, body.Basis)
+		assert.Zero(t, sqlCalls)
 	})
 
 	t.Run("billing model variants", func(t *testing.T) {

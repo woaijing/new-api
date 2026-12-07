@@ -135,6 +135,55 @@ func TestCacheGetRandomSatisfiedChannelUsesTokenAutoGroupsWhenGlobalAutoIsEmpty(
 	assert.Equal(t, "default", common.GetContextKeyString(ctx, constant.ContextKeyAutoGroup))
 }
 
+func TestPreferredSupplierGroupsMatchesRelayOrder(t *testing.T) {
+	const modelName = "test-preferred-suppliers"
+	previousGroups := setting.UserUsableGroups2JSONString()
+	previousRatio := ratio_setting.GroupRatio2JSONString()
+	previousAuto := setting.AutoGroups2JsonString()
+	t.Cleanup(func() {
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(previousGroups))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(previousRatio))
+		require.NoError(t, setting.UpdateAutoGroupsByJsonString(previousAuto))
+	})
+	require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"pref-slow":"Slow","pref-medium":"Medium","pref-fast":"Fast"}`))
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"pref-slow":1,"pref-medium":2,"pref-fast":3}`))
+	require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["pref-medium","pref-slow","pref-fast"]`))
+
+	groups := []string{"pref-medium", "pref-slow", "pref-fast"}
+	lookup := func(_, group string) (supplierstats.Stats, bool) {
+		latency := map[string]int64{"pref-slow": 900, "pref-medium": 300, "pref-fast": 100}[group]
+		return supplierstats.Stats{RequestCount: requestRouteOptions.minSamples, SuccessRate: 1, AvgTtftMs: latency}, true
+	}
+	preferred, basis := PreferredSupplierGroups(newRequestAutoGroupsContext(), modelName, groups, lookup)
+	assert.Empty(t, basis)
+	for strategy, winner := range map[string]string{"price": "pref-slow", "speed": "pref-fast"} {
+		ctx := newRequestAutoGroupsContext()
+		common.SetContextKey(ctx, constant.ContextKeyTokenRouteStrategy, strategy)
+		order := requestSupplierGroupOrder(ctx, modelName, func(strategy, name, userGroup string, candidates []string) []string {
+			ordered, _ := orderSupplierGroups(strategy, name, userGroup, candidates, supplierRouteRatio, lookup, requestRouteOptions, rand.Shuffle)
+			return ordered
+		})
+		require.NotEmpty(t, order.allowed)
+		assert.Equal(t, winner, preferred[strategy])
+		assert.Equal(t, order.allowed[0], preferred[strategy])
+	}
+	missingStats := func(string, string) (supplierstats.Stats, bool) { return supplierstats.Stats{}, false }
+	preferred, basis = PreferredSupplierGroups(newRequestAutoGroupsContext(), modelName, groups, missingStats)
+	assert.Equal(t, "pref-slow", preferred["speed"])
+	assert.Equal(t, "insufficient_metrics", basis["speed"])
+	assert.Equal(t, "insufficient_metrics", basis["balanced"])
+
+	ctx := newRequestAutoGroupsContext()
+	common.SetContextKey(ctx, constant.ContextKeyUserSetting, dto.UserSetting{
+		DisabledSuppliers: map[string][]string{modelName: {"pref-slow", "pref-fast"}},
+	})
+	preferred, basis = PreferredSupplierGroups(ctx, modelName, groups, lookup)
+	for _, strategy := range []string{"price", "speed", "balanced"} {
+		assert.Equal(t, "pref-medium", preferred[strategy])
+		assert.Equal(t, "single_candidate", basis[strategy])
+	}
+}
+
 func TestOrderSupplierGroups(t *testing.T) {
 	prices := map[string]float64{"a": 3, "b": 1, "c": 1, "d": 2, "e": 2, "f": 1}
 	metrics := map[string]supplierstats.Stats{
@@ -162,7 +211,7 @@ func TestOrderSupplierGroups(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			random := rand.New(rand.NewPCG(1, 2))
 			var tied int
-			got := orderSupplierGroups(tc.strategy, "model", "user", tc.groups,
+			got, _ := orderSupplierGroups(tc.strategy, "model", "user", tc.groups,
 				func(user, group, model string) float64 {
 					assert.Equal(t, "user", user)
 					assert.Equal(t, "model", model)
@@ -195,11 +244,12 @@ func TestSupplierRoutingOrderSurvivesRetries(t *testing.T) {
 	common.SetContextKey(ctx, constant.ContextKeyTokenRouteStrategy, "speed")
 	latencies := map[string]int64{"default": 100, "vip": 300}
 	rank := func(strategy, modelName, userGroup string, groups []string) []string {
-		return orderSupplierGroups(strategy, modelName, userGroup, groups,
+		ordered, _ := orderSupplierGroups(strategy, modelName, userGroup, groups,
 			func(_, _, _ string) float64 { return 1 },
 			func(_, group string) (supplierstats.Stats, bool) {
 				return supplierstats.Stats{RequestCount: 20, SuccessRate: 1, AvgTtftMs: latencies[group]}, true
 			}, routeStrategyOptions{minSamples: 20, minSuccess: 0.9, tieRatio: 0.1}, rand.Shuffle)
+		return ordered
 	}
 	require.Equal(t, []string{"default", "vip"}, requestSupplierGroupOrder(ctx, modelName, rank).allowed)
 

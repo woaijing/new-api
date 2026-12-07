@@ -20,11 +20,28 @@ import (
 )
 
 type pricingSupplier struct {
-	DisplayName string   `json:"display_name"`
-	Description string   `json:"description"`
-	Icon        string   `json:"icon"`
-	Tags        []string `json:"tags"`
-	Sort        int      `json:"sort"`
+	DisplayName     string   `json:"display_name"`
+	Description     string   `json:"description"`
+	LongDescription string   `json:"long_description,omitempty"`
+	Website         string   `json:"website,omitempty"`
+	JoinedAt        *int64   `json:"joined_at,omitempty"`
+	Icon            string   `json:"icon"`
+	Tags            []string `json:"tags"`
+	Sort            int      `json:"sort"`
+}
+
+func publicSupplierProfile(group string, profile supplier_setting.Profile) pricingSupplier {
+	if profile.DisplayName == "" {
+		profile.DisplayName = group
+	}
+	if profile.Tags == nil {
+		profile.Tags = []string{}
+	}
+	return pricingSupplier{
+		DisplayName: profile.DisplayName, Description: profile.Description,
+		LongDescription: profile.LongDescription, Website: profile.Website, JoinedAt: profile.JoinedAt,
+		Icon: profile.Icon, Tags: profile.Tags, Sort: profile.Sort,
+	}
 }
 
 func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string]string) []model.Pricing {
@@ -63,16 +80,7 @@ func GetPricing(c *gin.Context) {
 		if group == "auto" || profile.Hidden {
 			continue
 		}
-		if profile.DisplayName == "" {
-			profile.DisplayName = group
-		}
-		if profile.Tags == nil {
-			profile.Tags = []string{}
-		}
-		suppliers[group] = pricingSupplier{
-			DisplayName: profile.DisplayName, Description: profile.Description,
-			Icon: profile.Icon, Tags: profile.Tags, Sort: profile.Sort,
-		}
+		suppliers[group] = publicSupplierProfile(group, profile)
 	}
 
 	groupRatio := ratio_setting.GetGroupRatioCopy()
@@ -85,8 +93,9 @@ func GetPricing(c *gin.Context) {
 	}
 
 	groupModelRatio := make(map[string]map[string]float64)
-	for _, item := range pricing {
+	for i, item := range pricing {
 		billingModelName := service.ResolveBillingModelName(item.ModelName)
+		pricing[i] = publicPricingModel(item, billingModelName)
 		for _, group := range item.EnableGroup {
 			if _, visible := suppliers[group]; !visible {
 				continue
@@ -118,12 +127,12 @@ func GetPricing(c *gin.Context) {
 }
 
 type pricingSupplierStats struct {
-	RequestCount int64   `json:"request_count"`
-	SuccessRate  float64 `json:"success_rate"`
-	AvgTtftMs    int64   `json:"avg_ttft_ms"`
-	AvgLatencyMs int64   `json:"avg_latency_ms"`
-	AvgTps       float64 `json:"avg_tps"`
-	WindowSec    int64   `json:"window_sec"`
+	RequestCount int64    `json:"request_count"`
+	SuccessRate  float64  `json:"success_rate"`
+	AvgTtftMs    int64    `json:"avg_ttft_ms"`
+	AvgLatencyMs int64    `json:"avg_latency_ms"`
+	AvgTps       float64  `json:"avg_tps"`
+	WindowSec    int64    `json:"window_sec"`
 	CacheHitRate *float64 `json:"cache_hit_rate,omitempty"`
 }
 
@@ -143,7 +152,8 @@ func getPricingSupplierStats(c *gin.Context, lookup func(string, string) (suppli
 	usableGroups := service.GetUserUsableGroups(userGroup)
 	stats := make(map[string]pricingSupplierStats)
 	visible := false
-	for _, group := range model.GetCachedModelEnableGroups(modelName) {
+	enabledGroups := model.GetCachedModelEnableGroups(modelName)
+	for _, group := range enabledGroups {
 		_, usable := usableGroups[group]
 		visible = visible || usable || group == "all"
 		if !usable || group == "auto" || supplier_setting.GetProfile(group).Hidden {
@@ -158,6 +168,7 @@ func getPricingSupplierStats(c *gin.Context, lookup func(string, string) (suppli
 		return
 	}
 
+	preferred, basis := service.PreferredSupplierGroups(c, modelName, enabledGroups, lookup)
 	age := supplierstats.SnapshotAge()
 	ageSeconds := age / time.Second
 	if age == time.Duration(1<<63-1) {
@@ -166,6 +177,8 @@ func getPricingSupplierStats(c *gin.Context, lookup func(string, string) (suppli
 	c.JSON(http.StatusOK, gin.H{
 		"success":          true,
 		"data":             stats,
+		"preferred":        preferred,
+		"basis":            basis,
 		"snapshot_age_sec": ageSeconds,
 	})
 }

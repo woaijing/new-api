@@ -21,6 +21,7 @@ For commercial licensing, please contact support@quantumnous.com
 export const STATIC_I18N_KEYS = [
   'Invalid model catalog option: {{value}}',
   'Token limits must be positive integers',
+  'Supplier not found',
   'Price priority',
   'Try the cheapest supplier first.',
   'Speed priority',

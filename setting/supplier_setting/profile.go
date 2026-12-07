@@ -16,12 +16,15 @@ import (
 const ProfilesOption = "supplier_setting.profiles"
 
 type Profile struct {
-	DisplayName string   `json:"display_name"`
-	Description string   `json:"description"`
-	Icon        string   `json:"icon"`
-	Tags        []string `json:"tags"`
-	Sort        int      `json:"sort"`
-	Hidden      bool     `json:"hidden"`
+	DisplayName     string   `json:"display_name"`
+	Description     string   `json:"description"`
+	LongDescription string   `json:"long_description,omitempty"`
+	Website         string   `json:"website,omitempty"`
+	JoinedAt        *int64   `json:"joined_at,omitempty"`
+	Icon            string   `json:"icon"`
+	Tags            []string `json:"tags"`
+	Sort            int      `json:"sort"`
+	Hidden          bool     `json:"hidden"`
 }
 
 type profiles map[string]Profile
@@ -77,6 +80,9 @@ func GetProfile(group string) Profile {
 		profile.DisplayName = group
 	}
 	profile.Tags = slices.Clone(profile.Tags)
+	if profile.JoinedAt != nil {
+		profile.JoinedAt = new(*profile.JoinedAt)
+	}
 	return profile
 }
 
@@ -91,6 +97,9 @@ func GetProfiles() map[string]Profile {
 			profile.DisplayName = group
 		}
 		profile.Tags = slices.Clone(profile.Tags)
+		if profile.JoinedAt != nil {
+			profile.JoinedAt = new(*profile.JoinedAt)
+		}
 		result[group] = profile
 	}
 	return result
@@ -130,6 +139,16 @@ func parseProfiles(value string, groups map[string]string, skipUnknownGroups boo
 		}
 		if utf8.RuneCountInString(profile.DisplayName) > 128 || utf8.RuneCountInString(profile.Description) > 1024 {
 			return nil, fmt.Errorf("supplier profile text is too long for group %q", group)
+		}
+		if utf8.RuneCountInString(profile.LongDescription) > 4000 {
+			return nil, fmt.Errorf("supplier long description is too long for group %q", group)
+		}
+		if profile.Website != "" {
+			address, err := url.Parse(profile.Website)
+			if err != nil || len(profile.Website) > 512 || !strings.HasPrefix(profile.Website, "https://") ||
+				address.Hostname() == "" || address.User != nil || strings.ContainsAny(profile.Website, "\\ \t\r\n") {
+				return nil, fmt.Errorf("invalid supplier website for group %q", group)
+			}
 		}
 		profile.Icon = strings.TrimSpace(profile.Icon)
 		if profile.Icon != "" && !isLobeIcon(profile.Icon) {
