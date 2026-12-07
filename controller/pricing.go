@@ -72,7 +72,8 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
 func GetPricing(c *gin.Context) {
 	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
 	usableGroup := service.GetUserUsableGroups(userGroup)
-	pricing := filterPricingByUsableGroups(model.GetPricing(), usableGroup)
+	catalog, vendors, endpoints := model.GetPricingCatalog()
+	pricing := filterPricingByUsableGroups(catalog, usableGroup)
 	profiles := supplier_setting.GetProfiles()
 	suppliers := make(map[string]pricingSupplier, len(usableGroup))
 	for group := range usableGroup {
@@ -95,8 +96,7 @@ func GetPricing(c *gin.Context) {
 	groupModelRatio := make(map[string]map[string]float64)
 	snapshot := ratio_setting.GetGroupRatioSetting().GroupModelRatio.Snapshot()
 	for i, item := range pricing {
-		billingModelName := service.ResolveBillingModelName(item.ModelName)
-		pricing[i] = publicPricingModel(item, billingModelName)
+		billingModelName, _ := pricing[i].SetBaseModelPricing(service.ResolveBillingModelName(item.ModelName))
 		for _, group := range item.EnableGroup {
 			if _, visible := suppliers[group]; !visible {
 				continue
@@ -115,12 +115,12 @@ func GetPricing(c *gin.Context) {
 	c.JSON(200, gin.H{
 		"success":            true,
 		"data":               pricing,
-		"vendors":            model.GetVendors(),
+		"vendors":            vendors,
 		"group_ratio":        groupRatio,
 		"group_model_ratio":  groupModelRatio,
 		"suppliers":          suppliers,
 		"usable_group":       usableGroup,
-		"supported_endpoint": model.GetSupportedEndpointMap(),
+		"supported_endpoint": endpoints,
 		"auto_groups":        service.GetUserAutoGroup(userGroup),
 		"model_order":        service.BuildModelSquareOrder(pricing),
 		"pricing_version":    "a42d372ccf0b5dd13ecf71203521f9d2",

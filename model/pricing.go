@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -58,20 +59,25 @@ type Pricing struct {
 	OrdinaryPricing bool `json:"ordinary_pricing,omitempty"`
 }
 
-// SetBaseModelPricing applies the configured rates for an ordinary billing model
-// while keeping the catalog entry's public name, channel metadata and variants.
-func (pricing *Pricing) SetBaseModelPricing(billingModel string) {
+// SetBaseModelPricing applies the base quote and reports whether billing has a
+// price without the caller's AcceptUnsetRatioModel override. It returns the
+// effective model name for the supplier multiplier. Task-only rows
+// retain their task pricing. Mixed rows keep their variants alongside the HTTP quote.
+func (pricing *Pricing) SetBaseModelPricing(billingModel string) (string, bool) {
+	if !pricing.OrdinaryPricing && (pricing.BillingUsageSchema != nil || len(pricing.BillingPluginVariants) > 0) {
+		return pricing.ModelName, pricing.QuotaType == 1 || pricing.BillingMode == billing_setting.BillingModeTieredExpr && pricing.BillingExpr != ""
+	}
 	pricing.QuotaType, pricing.ModelPrice, pricing.ModelRatio, pricing.CompletionRatio = 0, 0, 0, 0
 	pricing.CacheRatio, pricing.CreateCacheRatio, pricing.ImageRatio = nil, nil, nil
 	pricing.AudioRatio, pricing.AudioCompletionRatio = nil, nil
 	pricing.BillingMode, pricing.BillingExpr = "", ""
 	modelPrice, findPrice := ratio_setting.GetModelPrice(billingModel, false)
+	priced := findPrice
 	if findPrice {
 		pricing.ModelPrice = modelPrice
 		pricing.QuotaType = 1
 	} else {
-		modelRatio, _, _ := ratio_setting.GetModelRatio(billingModel)
-		pricing.ModelRatio = modelRatio
+		pricing.ModelRatio, priced, _ = ratio_setting.GetModelRatio(billingModel)
 		pricing.CompletionRatio = ratio_setting.GetCompletionRatio(billingModel)
 	}
 	if cacheRatio, ok := ratio_setting.GetCacheRatio(billingModel); ok {
@@ -92,11 +98,11 @@ func (pricing *Pricing) SetBaseModelPricing(billingModel string) {
 		pricing.AudioCompletionRatio = &audioCompletionRatio
 	}
 	if billingMode := billing_setting.GetBillingMode(billingModel); billingMode == billing_setting.BillingModeTieredExpr {
-		if expr, ok := billing_setting.GetBillingExpr(billingModel); ok && strings.TrimSpace(expr) != "" {
-			pricing.BillingMode = billingMode
-			pricing.BillingExpr = expr
-		}
+		pricing.BillingMode = billingMode
+		pricing.BillingExpr, _ = billing_setting.GetBillingExpr(billingModel)
+		return billingModel, strings.TrimSpace(pricing.BillingExpr) != ""
 	}
+	return billingModel, priced
 }
 
 type PricingVendor struct {
@@ -106,47 +112,59 @@ type PricingVendor struct {
 	Icon        string `json:"icon,omitempty"`
 }
 
+type pricingCatalog struct {
+	pricing        []Pricing
+	vendors        []PricingVendor
+	endpoints      map[string]common.EndpointInfo
+	modelEndpoints map[string][]constant.EndpointType
+	expires        time.Time
+}
+
 var (
-	pricingMap           []Pricing
-	vendorsList          []PricingVendor
-	supportedEndpointMap map[string]common.EndpointInfo
-	lastGetPricingTime   time.Time
-	updatePricingLock    sync.Mutex
+	pricingSnapshot   atomic.Pointer[pricingCatalog]
+	updatePricingLock sync.Mutex
 
 	// 缓存映射：模型名 -> 启用分组 / 计费类型
 	modelEnableGroups     = make(map[string][]string)
 	modelQuotaTypeMap     = make(map[string]int)
-	modelEnableGroupsLock = sync.RWMutex{}
-)
-
-var (
-	modelSupportEndpointTypes = make(map[string][]constant.EndpointType)
-	modelSupportEndpointsLock = sync.RWMutex{}
+	modelEnableGroupsLock sync.RWMutex
 )
 
 func GetPricing() []Pricing {
-	updatePricingLock.Lock()
-	defer updatePricingLock.Unlock()
-	refreshPricingIfStale()
-	return pricingMap
+	return getPricingCatalog().pricing
 }
 
-// Caller holds updatePricingLock.
-func refreshPricingIfStale() {
-	if time.Since(lastGetPricingTime) > time.Minute || len(pricingMap) == 0 {
-		modelSupportEndpointsLock.Lock()
-		defer modelSupportEndpointsLock.Unlock()
-		updatePricing()
+// GetPricingCatalog returns the models, vendors and endpoint descriptions from
+// the same published snapshot. Callers must treat their contents as read-only.
+func GetPricingCatalog() ([]Pricing, []PricingVendor, map[string]common.EndpointInfo) {
+	snapshot := getPricingCatalog()
+	return snapshot.pricing, snapshot.vendors, snapshot.endpoints
+}
+
+func getPricingCatalog() *pricingCatalog {
+	if snapshot := pricingSnapshot.Load(); snapshot != nil && time.Now().Before(snapshot.expires) {
+		return snapshot
 	}
+	updatePricingLock.Lock()
+	defer updatePricingLock.Unlock()
+	snapshot := pricingSnapshot.Load()
+	if snapshot == nil || !time.Now().Before(snapshot.expires) {
+		updatePricing()
+		snapshot = pricingSnapshot.Load()
+	}
+	if snapshot == nil {
+		return &pricingCatalog{}
+	}
+	return snapshot
 }
 
 func InvalidatePricingCache() {
 	updatePricingLock.Lock()
 	defer updatePricingLock.Unlock()
-
-	pricingMap = nil
-	vendorsList = nil
-	lastGetPricingTime = time.Time{}
+	if snapshot := pricingSnapshot.Load(); snapshot != nil {
+		// Keep the last endpoint metadata available until the next successful refresh.
+		pricingSnapshot.Store(&pricingCatalog{endpoints: snapshot.endpoints, modelEndpoints: snapshot.modelEndpoints})
+	}
 }
 
 // GetCachedModelEnableGroups returns the last published groups for a model
@@ -159,22 +177,16 @@ func GetCachedModelEnableGroups(modelName string) []string {
 
 // GetVendors 返回当前定价接口使用到的供应商信息
 func GetVendors() []PricingVendor {
-	updatePricingLock.Lock()
-	defer updatePricingLock.Unlock()
-	refreshPricingIfStale()
-	return vendorsList
+	return getPricingCatalog().vendors
 }
 
 func GetModelSupportEndpointTypes(model string) []constant.EndpointType {
-	if model == "" {
-		return make([]constant.EndpointType, 0)
+	if snapshot := pricingSnapshot.Load(); snapshot != nil {
+		if endpoints, ok := snapshot.modelEndpoints[model]; ok && model != "" {
+			return endpoints
+		}
 	}
-	modelSupportEndpointsLock.RLock()
-	defer modelSupportEndpointsLock.RUnlock()
-	if endpoints, ok := modelSupportEndpointTypes[model]; ok {
-		return endpoints
-	}
-	return make([]constant.EndpointType, 0)
+	return []constant.EndpointType{}
 }
 
 func getPricingEndpointTypesForAbility(ability AbilityWithChannel, advancedCustomConfigs map[int]*dto.AdvancedCustomConfig) []constant.EndpointType {
@@ -294,7 +306,7 @@ func updatePricing() {
 	initDefaultVendorMapping(metaMap, vendorMap, enableAbilities)
 
 	// 构建对前端友好的供应商列表
-	vendorsList = make([]PricingVendor, 0, len(vendorMap))
+	vendorsList := make([]PricingVendor, 0, len(vendorMap))
 	for _, v := range vendorMap {
 		vendorsList = append(vendorsList, PricingVendor{
 			ID:          v.Id,
@@ -364,7 +376,7 @@ func updatePricing() {
 		}
 	}
 
-	modelSupportEndpointTypes = make(map[string][]constant.EndpointType)
+	modelSupportEndpointTypes := make(map[string][]constant.EndpointType)
 	for model, endpoints := range modelSupportEndpointsStr {
 		supportedEndpoints := make([]constant.EndpointType, 0)
 		for _, endpointStr := range endpoints {
@@ -375,7 +387,7 @@ func updatePricing() {
 	}
 
 	// 构建全局 supportedEndpointMap（默认 + 自定义覆盖）
-	supportedEndpointMap = make(map[string]common.EndpointInfo)
+	supportedEndpointMap := make(map[string]common.EndpointInfo)
 	// 1. 默认端点
 	for _, endpoints := range modelSupportEndpointTypes {
 		for _, et := range endpoints {
@@ -413,7 +425,7 @@ func updatePricing() {
 		}
 	}
 
-	pricingMap = make([]Pricing, 0)
+	pricingMap := make([]Pricing, 0)
 	for model, groups := range modelGroupsMap {
 		pricing := Pricing{
 			ModelName:              model,
@@ -516,12 +528,16 @@ func updatePricing() {
 	}
 	modelEnableGroupsLock.Unlock()
 
-	lastGetPricingTime = time.Now()
+	pricingSnapshot.Store(&pricingCatalog{
+		pricing: pricingMap, vendors: vendorsList, endpoints: supportedEndpointMap,
+		modelEndpoints: modelSupportEndpointTypes, expires: time.Now().Add(time.Minute),
+	})
 }
 
 // GetSupportedEndpointMap 返回全局端点到路径的映射
 func GetSupportedEndpointMap() map[string]common.EndpointInfo {
-	updatePricingLock.Lock()
-	defer updatePricingLock.Unlock()
-	return supportedEndpointMap
+	if snapshot := pricingSnapshot.Load(); snapshot != nil {
+		return snapshot.endpoints
+	}
+	return nil
 }

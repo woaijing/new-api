@@ -76,12 +76,9 @@ func GetSupplierPricing(c *gin.Context) {
 		if !ok {
 			continue
 		}
-		canonical, priced := resolveConfiguredBillingModel(name)
+		canonical, priced := price.SetBaseModelPricing(service.ResolveBillingModelName(name))
 		if !priced {
 			continue
-		}
-		if canonical != name {
-			price.SetBaseModelPricing(canonical)
 		}
 		price.EnableGroup = []string{group}
 		ratio := service.ResolveSupplierGroupRatioWithSnapshot(group, canonical, snapshot)
