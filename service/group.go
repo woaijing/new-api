@@ -117,7 +117,7 @@ func GetRequestAutoGroups(c *gin.Context, userGroup string) []string {
 
 const suppliersDisabledMessage = "Your settings disable all candidate suppliers for this model. Re-enable a supplier in the Model Marketplace."
 
-var errSuppliersDisabled = errors.New(suppliersDisabledMessage)
+var ErrSuppliersDisabled = errors.New(suppliersDisabledMessage)
 
 type supplierGroupOrder struct {
 	model    string
@@ -128,7 +128,7 @@ type supplierGroupOrder struct {
 // supplierDisabled also checks the routing alias so suffixes cannot bypass a
 // preference saved for the model advertised in the marketplace.
 func supplierDisabled(c *gin.Context, modelName, group string) bool {
-	if model.SupplierGroupSuspended(group) {
+	if model.SupplierGroupSuspended(group) || model.SupplierGroupBlocksUser(group, c.GetInt("id")) {
 		return true
 	}
 	settings, _ := common.GetContextKeyType[dto.UserSetting](c, constant.ContextKeyUserSetting)

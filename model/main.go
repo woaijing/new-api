@@ -350,6 +350,7 @@ func migrateDB() error {
 		&Option{},
 		&Supplier{},
 		&SupplierPriceChange{},
+		&SupplierUserBlock{},
 		&LoginEncryptionKey{},
 		&Redemption{},
 		&Ability{},

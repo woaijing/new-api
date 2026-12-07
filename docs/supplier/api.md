@@ -70,3 +70,19 @@
 历史包含 `supplier_id`、`group_name`、`model`、`old_ratio`、`new_ratio`、`actor_id`、`actor_type`、`created_at`、`ip`。倍率字段为 `null` 表示没有单独设置。成功的改价和相应历史在同一事务内提交，重复设置相同值不增加记录。
 
 站方仍通过 `PUT /api/option/` 保存 `group_ratio_setting.group_model_ratio`，并提交从 `GET /api/option/` 读到的原始选项字符串 `expected_value`。服务端在事务内合并不同模型的并发修改。若同一模型的修改发生冲突，返回 HTTP 409 和 `SUPPLIER_OPTION_CHANGED`，站方须重新读取并确认。站方停用单独倍率或设置零倍率仍沿用原校验规则。提交后本节点发布完整倍率快照，其他节点通过选项变更通知或周期同步更新。
+
+## 供应商用户拉黑
+
+| 方法 | 路径 | 请求及返回 |
+| --- | --- | --- |
+| GET | `/api/supplier/user-blocks` | 查看本供应商的拉黑名单。暂停时可读取，个人令牌需要 `profile:read`。 |
+| POST | `/api/supplier/user-blocks` | 接受正整数 `user_id` 和可选 `reason`（最多 4096 字节）。仅 active 状态可写，个人令牌需要 `profile:write`。 |
+| DELETE | `/api/supplier/user-blocks/:user_id` | 解除本供应商的拉黑。仅 active 状态可写，个人令牌需要 `profile:write`。 |
+| GET | `/api/admin/suppliers/:id/user-blocks` | 站方查看指定供应商的拉黑名单，需要 `supplier:read`。 |
+| DELETE | `/api/admin/suppliers/:id/user-blocks/:user_id` | 站方代为解除，需要 `supplier:write`。 |
+
+列表与供应商列表使用相同分页格式，按 `user_id` 降序，条目包含 `supplier_id`、`user_id`、`reason`、`created_at`。新增时不查询目标用户。任意正整数 ID 都按相同规则保存，若该 ID 之后分配给新账号，规则也会生效。重复拉黑保留初次填写的原因和创建时间。解除不存在的记录也成功。
+
+全局选项 `supplier_setting.onboarding` 的 `max_blocked_users` 默认值为 `10000`，可设置为正整数。达到额度后新增返回 HTTP 409 和 `SUPPLIER_USER_BLOCK_LIMIT`。降低额度会保留已有条目。
+
+本节点在管理写入返回前更新路由缓存，其他节点随 `SYNC_FREQUENCY`（默认 60 秒）的选项同步周期重载。被排除的候选使用与账号关闭供应商相同的选路语义和错误。

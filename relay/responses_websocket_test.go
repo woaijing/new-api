@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -28,6 +29,8 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
 )
 
 // normalizeResponsesWSTestMessage runs the read-loop envelope parse followed by
@@ -370,6 +373,73 @@ func TestResponsesWSChannelRoutingRequiresExplicitOptIn(t *testing.T) {
 // Session affinity follows the HTTP distributor: a strict binding to an
 // unusable channel fails the request, a prefer binding falls back, and an
 // unusable binding is dropped from the cache either way.
+func TestResponsesWSRechecksSupplierUserBlockPostgreSQL(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN is not configured")
+	}
+	require.NoError(t, i18n.Init())
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	previousDB, previousType, previousCache := model.DB, common.MainDatabaseType(), common.MemoryCacheEnabled
+	model.DB = db
+	common.SetMainDatabaseType(common.DatabaseTypePostgreSQL)
+	common.MemoryCacheEnabled = true
+	t.Cleanup(func() {
+		model.DB = previousDB
+		common.SetMainDatabaseType(previousType)
+		common.MemoryCacheEnabled = previousCache
+		assert.NoError(t, sqlDB.Close())
+	})
+	require.NoError(t, db.AutoMigrate(&model.Supplier{}, &model.SupplierUserBlock{}, &model.Option{}, &model.Channel{}, &model.Ability{}))
+	group := fmt.Sprintf("t35-ws-%d", time.Now().UnixNano())
+	supplier := model.Supplier{UserID: 1 << 29, GroupName: &group, Status: model.SupplierActive}
+	require.NoError(t, db.Create(&supplier).Error)
+	t.Cleanup(func() {
+		assert.NoError(t, db.Where("supplier_id = ?", supplier.ID).Delete(&model.SupplierUserBlock{}).Error)
+		assert.NoError(t, db.Delete(&supplier).Error)
+		assert.NoError(t, model.RefreshSupplierUserBlocks())
+	})
+	channel := model.Channel{Name: group, Key: "sk-test", Type: constant.ChannelTypeCodex, Status: common.ChannelStatusEnabled, Group: group, Models: group}
+	channel.SetSetting(dto.ChannelSettings{ResponsesWebSocketEnabled: true})
+	require.NoError(t, db.Create(&channel).Error)
+	require.NoError(t, db.Create(&model.Ability{Group: group, Model: group, ChannelId: channel.Id, Enabled: true}).Error)
+	t.Cleanup(func() {
+		assert.NoError(t, db.Where("channel_id = ?", channel.Id).Delete(&model.Ability{}).Error)
+		assert.NoError(t, db.Delete(&channel).Error)
+		model.InitChannelCache()
+	})
+	model.InitChannelCache()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	const userID = 1 << 28
+	c.Set("id", userID)
+	common.SetContextKey(c, constant.ContextKeyUsingGroup, group)
+	session := &responsesWSSession{
+		lockedChannelID: channel.Id, lockedModel: group, lockedGroup: group, lockedKey: channel.Key,
+		lockedContext: map[constant.ContextKey]any{
+			constant.ContextKeyChannelBaseUrl:        channel.GetBaseURL(),
+			constant.ContextKeyChannelHeaderOverride: channel.GetHeaderOverride(),
+		},
+	}
+	require.Nil(t, session.restoreConnectionContext(c, group))
+	require.NoError(t, model.SetSupplierUserBlock(supplier.ID, supplier.UserID, userID, "", true))
+	var queries atomic.Int64
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("t35:ws:queries", func(*gorm.DB) { queries.Add(1) }))
+	lockedErr := session.restoreConnectionContext(c, group)
+	require.NotNil(t, lockedErr)
+	_, initialErr := selectResponsesWSChannel(c, group, &service.RetryParam{Ctx: c, ModelName: group, TokenGroup: group})
+	require.NotNil(t, initialErr)
+	assert.Equal(t, http.StatusForbidden, lockedErr.StatusCode)
+	assert.Equal(t, types.ErrorCodeAccessDenied, lockedErr.GetErrorCode())
+	assert.Equal(t, initialErr.Error(), lockedErr.Error())
+	assert.Zero(t, queries.Load())
+	require.NoError(t, model.SetSupplierUserBlock(supplier.ID, supplier.UserID, userID, "", false))
+	require.Nil(t, session.restoreConnectionContext(c, group))
+}
+
 func TestSelectResponsesWSChannelHonorsStrictSessionBinding(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	database := setupRelayChannelDB(t)

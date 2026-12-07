@@ -206,6 +206,7 @@ func SupplierChannelSuspended(channel *Channel) bool {
 }
 
 type SupplierOnboarding struct {
+	MaxBlockedUsers      int     `json:"max_blocked_users"`
 	ApplicationsEnabled  bool    `json:"applications_enabled"`
 	DefaultCommissionBPS int     `json:"default_commission_bps"`
 	RatioMin             float64 `json:"ratio_min"`
@@ -223,7 +224,7 @@ func GetSupplierOnboarding() SupplierOnboarding {
 }
 
 func supplierOnboardingDefaults() SupplierOnboarding {
-	return SupplierOnboarding{ApplicationsEnabled: true, DefaultCommissionBPS: 2000, RatioMin: 0.001, RatioMax: 3}
+	return SupplierOnboarding{MaxBlockedUsers: 10000, ApplicationsEnabled: true, DefaultCommissionBPS: 2000, RatioMin: 0.001, RatioMax: 3}
 }
 
 func parseSupplierOnboarding(value string) (SupplierOnboarding, error) {
@@ -237,6 +238,9 @@ func parseSupplierOnboarding(value string) (SupplierOnboarding, error) {
 	settings := defaults
 	if err := common.UnmarshalJsonStr(value, &settings); err != nil {
 		return defaults, err
+	}
+	if settings.MaxBlockedUsers <= 0 {
+		return defaults, ErrSupplierTerms
 	}
 	if err := (Supplier{CommissionBPS: settings.DefaultCommissionBPS}).validateTerms(settings); err != nil {
 		return defaults, err

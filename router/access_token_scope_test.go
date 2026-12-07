@@ -87,6 +87,9 @@ var accessTokenHelperRoutes = map[string]authz.Permission{
 	"POST /api/admin/suppliers/:id/suspend": authz.SupplierWrite,
 	"POST /api/admin/suppliers/:id/resume":  authz.SupplierWrite,
 	"PUT /api/admin/suppliers/:id":          authz.SupplierWrite,
+
+	"GET /api/admin/suppliers/:id/user-blocks":             authz.SupplierRead,
+	"DELETE /api/admin/suppliers/:id/user-blocks/:user_id": authz.SupplierWrite,
 }
 
 func newAccessTokenScopeTestEngine(t *testing.T) *gin.Engine {

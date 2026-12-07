@@ -656,10 +656,10 @@ func (s *responsesWSSession) restoreConnectionContext(c *gin.Context, model stri
 	if group == "" {
 		group = common.GetContextKeyString(c, appconstant.ContextKeyUsingGroup)
 	}
-	if selectErr := service.CheckSupplierAccess(c, model, group, s.lockedChannelID); selectErr != nil {
+	channel, err := appmodel.CacheGetChannel(s.lockedChannelID)
+	if selectErr := service.CheckSupplierAccess(c, model, group, channel); selectErr != nil {
 		return responsesWSChannelSelectError(c, selectErr)
 	}
-	channel, err := appmodel.CacheGetChannel(s.lockedChannelID)
 	if err != nil || channel == nil || channel.Status != common.ChannelStatusEnabled || appmodel.SupplierChannelSuspended(channel) || !channel.GetSetting().ResponsesWebSocketEnabled {
 		return types.NewErrorWithStatusCode(errors.New("Responses WebSocket is disabled for this channel"), types.ErrorCode(appdto.FilterResponsesWebSocket), http.StatusForbidden, types.ErrOptionWithSkipRetry())
 	}

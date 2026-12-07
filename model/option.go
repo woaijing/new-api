@@ -255,6 +255,9 @@ func SyncOptions(frequency int) {
 		if err := RefreshSupplierRouting(); err != nil {
 			common.SysError(err.Error())
 		}
+		if err := RefreshSupplierUserBlocks(); err != nil {
+			common.SysError("Failed to refresh supplier user blocks: " + err.Error())
+		}
 	}
 }
 
