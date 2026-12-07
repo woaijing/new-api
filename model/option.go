@@ -253,11 +253,10 @@ func SyncOptions(frequency int) {
 	for {
 		time.Sleep(time.Duration(frequency) * time.Second)
 		common.SysLog(common.LogText("syncing options from database"))
-		if err := LoadOptionsFromDatabase(); err != nil {
-			common.SysError(common.LogText("failed to load options from database: %s", err.Error()))
-		}
 		if err := RefreshSupplierRouting(); err != nil {
 			common.SysError(err.Error())
+		} else if err := LoadOptionsFromDatabase(); err != nil {
+			common.SysError(common.LogText("failed to load options from database: %s", err.Error()))
 		}
 		if err := RefreshSupplierUserBlocks(); err != nil {
 			common.SysError("Failed to refresh supplier user blocks: " + err.Error())

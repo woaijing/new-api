@@ -100,6 +100,8 @@ func publishSupplierOptions(options map[string]string) error {
 func ApproveSupplier(id, reviewer int, group, note string, edit func(*Supplier)) (*Supplier, error) {
 	supplierProfilesOptionMutex.Lock()
 	defer supplierProfilesOptionMutex.Unlock()
+	supplierRoutingMu.Lock()
+	defer supplierRoutingMu.Unlock()
 	var supplier Supplier
 	var options map[string]string
 	err := DB.Transaction(func(tx *gorm.DB) error {
@@ -188,6 +190,7 @@ func ApproveSupplier(id, reviewer int, group, note string, edit func(*Supplier))
 		return saveSupplierOptions(tx, options)
 	})
 	if err == nil {
+		publishSupplierRouting(*supplier.GroupName, SupplierActive)
 		err = publishSupplierOptions(options)
 	}
 	return &supplier, err

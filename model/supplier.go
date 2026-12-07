@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"strings"
 	"sync"
@@ -154,59 +155,64 @@ func UpdateSupplier(id int, from, to string, reviewer int, note string, edit fun
 		return tx.Save(&supplier).Error
 	})
 	if err == nil && routingChange {
-		next := make(map[string]struct{})
-		if previous := suspendedSupplierGroups.Load(); previous != nil {
-			for group := range *previous {
-				next[group] = struct{}{}
-			}
-		}
-		if to == SupplierSuspended {
-			next[*supplier.GroupName] = struct{}{}
-		} else {
-			delete(next, *supplier.GroupName)
-		}
-		suspendedSupplierGroups.Store(&next)
+		publishSupplierRouting(*supplier.GroupName, to)
 		BumpSyncTopic(SyncTopicOptions)
 	}
 	return &supplier, err
 }
 
 var supplierRoutingMu sync.Mutex
-var suspendedSupplierGroups atomic.Pointer[map[string]struct{}]
+
+// The snapshot contains both active and suspended suppliers. In-flight
+// requests can still finish after a supplier is suspended.
+var supplierRoutingGroups atomic.Pointer[map[string]string]
+
+// Caller holds supplierRoutingMu.
+func publishSupplierRouting(group, status string) {
+	next := make(map[string]string)
+	if previous := supplierRoutingGroups.Load(); previous != nil {
+		maps.Copy(next, *previous)
+	}
+	next[group] = status
+	supplierRoutingGroups.Store(&next)
+}
 
 func RefreshSupplierRouting() error {
 	supplierRoutingMu.Lock()
 	defer supplierRoutingMu.Unlock()
-	var groups []string
-	if err := DB.Model(&Supplier{}).Where("status = ? AND group_name IS NOT NULL", SupplierSuspended).
-		Pluck("group_name", &groups).Error; err != nil {
-		return fmt.Errorf("load suspended suppliers: %w", err)
+	var suppliers []Supplier
+	if err := DB.Select("group_name", "status").
+		Where("group_name IS NOT NULL AND status IN ?", []string{SupplierActive, SupplierSuspended}).
+		Find(&suppliers).Error; err != nil {
+		return fmt.Errorf("load supplier routing groups: %w", err)
 	}
-	next := make(map[string]struct{}, len(groups))
-	for _, group := range groups {
-		next[group] = struct{}{}
+	next := make(map[string]string, len(suppliers))
+	for _, supplier := range suppliers {
+		next[*supplier.GroupName] = supplier.Status
 	}
-	suspendedSupplierGroups.Store(&next)
+	supplierRoutingGroups.Store(&next)
 	return nil
 }
 
-func SupplierGroupSuspended(group string) bool {
-	groups := suspendedSupplierGroups.Load()
-	if groups == nil {
-		return false
+func supplierGroupStatus(group string) string {
+	if groups := supplierRoutingGroups.Load(); groups != nil {
+		return (*groups)[group]
 	}
-	_, found := (*groups)[group]
-	return found
+	return ""
+}
+
+func SupplierGroupSuspended(group string) bool {
+	return supplierGroupStatus(group) == SupplierSuspended
 }
 
 // SupplierChannelSuspended also covers explicit pins, which can bypass group selection.
 func SupplierChannelSuspended(channel *Channel) bool {
-	groups := suspendedSupplierGroups.Load()
+	groups := supplierRoutingGroups.Load()
 	if groups == nil || len(*groups) == 0 {
 		return false
 	}
 	for group := range strings.SplitSeq(channel.Group, ",") {
-		if _, found := (*groups)[strings.TrimSpace(group)]; found {
+		if (*groups)[strings.TrimSpace(group)] == SupplierSuspended {
 			return true
 		}
 	}

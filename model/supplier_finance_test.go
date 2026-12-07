@@ -5,12 +5,16 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/gin-gonic/gin"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -69,7 +73,7 @@ func TestSupplierSettlementPostgreSQL(t *testing.T) {
 	require.NoError(t, db.AutoMigrate(&Supplier{}, &Channel{}, &Option{}, &Log{}))
 	run := time.Now().UnixNano()
 	table := fmt.Sprintf("t30_logs_%d", run)
-	require.NoError(t, logDB.Exec("CREATE TABLE "+table+" (LIKE logs INCLUDING DEFAULTS INCLUDING IDENTITY)").Error)
+	require.NoError(t, logDB.Exec("CREATE TABLE "+table+" (LIKE logs INCLUDING DEFAULTS INCLUDING IDENTITY INCLUDING INDEXES)").Error)
 	t.Cleanup(func() { assert.NoError(t, logDB.Migrator().DropTable(table)) })
 	DB, LOG_DB = db, logDB.Table(table)
 
@@ -81,6 +85,40 @@ func TestSupplierSettlementPostgreSQL(t *testing.T) {
 	defer func() {
 		assert.NoError(t, db.Delete(&Supplier{}, []int{a.ID, b.ID}).Error)
 	}()
+	t.Run("consume log uses routing snapshot", func(t *testing.T) {
+		oldSnapshot, oldEnabled, oldExport := supplierRoutingGroups.Load(), common.LogConsumeEnabled, common.DataExportEnabled
+		t.Cleanup(func() {
+			supplierRoutingGroups.Store(oldSnapshot)
+			common.LogConsumeEnabled, common.DataExportEnabled = oldEnabled, oldExport
+			assert.NoError(t, LOG_DB.Session(&gorm.Session{}).Where("model_name = ?", "snapshot-test").Delete(&Log{}).Error)
+		})
+		common.LogConsumeEnabled, common.DataExportEnabled = false, false
+		require.NoError(t, RefreshSupplierRouting())
+		writer := newLogWriter(common.LogWriterConfig{
+			Enabled: true, Capacity: 8, BatchSize: 8, Interval: time.Minute, Workers: 1, SpoolDir: t.TempDir(),
+		}, LOG_DB, DB)
+		previousWriter := activeLogWriter.Swap(writer)
+		t.Cleanup(func() {
+			activeLogWriter.Store(previousWriter)
+			stopTestLogWriter(t, writer, 10*time.Second)
+		})
+		ctx, _ := gin.CreateTestContext(nil)
+		common.SetContextKey(ctx, constant.ContextKeyUserSetting, dto.UserSetting{})
+		for _, group := range []string{groupA, "house"} {
+			RecordConsumeLog(ctx, 11, RecordConsumeLogParams{Group: group, ModelName: "snapshot-test", Quota: 42})
+		}
+		common.LogConsumeEnabled = true
+		RecordConsumeLog(ctx, 11, RecordConsumeLogParams{Group: "house", ModelName: "snapshot-test", Quota: 7})
+		stopTestLogWriter(t, writer, 10*time.Second)
+		var written []Log
+		require.NoError(t, LOG_DB.Session(&gorm.Session{}).Where("model_name = ?", "snapshot-test").Order("id").Find(&written).Error)
+		require.Len(t, written, 2)
+		assert.Equal(t, groupA, written[0].Group)
+		assert.Equal(t, 42, written[0].Quota)
+		assert.Equal(t, "house", written[1].Group)
+		assert.Equal(t, 7, written[1].Quota)
+	})
+
 	models := []any{&SupplierUsageDaily{}, &SupplierSettlement{}, &SupplierWithdrawal{}, &SupplierLedger{},
 		&SupplierPayout{}, &SupplierUsageAdjustment{}, &supplierUsageReceipt{}, &supplierSettlementClock{}}
 	require.NoError(t, db.AutoMigrate(models...))
@@ -472,4 +510,116 @@ func TestSupplierSettlementPostgreSQL(t *testing.T) {
 	require.NoError(t, db.First(&recalculated, first.ID).Error)
 	assert.Equal(t, first, recalculated)
 
+	t.Run("task supplements and failed log acknowledgement", func(t *testing.T) {
+		submitted := now.In(SupplierSettlementLocation()).AddDate(0, 0, 1)
+		next := submitted.AddDate(0, 0, 1)
+		taskOther := NewLogOther()
+		taskOther.SetPublic("task_id", "settlement-task")
+		taskOther.SetPublic("pre_consumed_quota", 100)
+		taskOther.SetPublic("actual_quota", 130)
+		rows := []Log{
+			{CreatedAt: submitted.Unix(), ModelName: "task", UserId: 11, Quota: 100},
+			{CreatedAt: submitted.Unix(), ModelName: "task", UserId: 11, Quota: 30, Other: taskOther.JSONString()},
+			{CreatedAt: next.Unix(), ModelName: "task", UserId: 11, Quota: 30, Other: taskOther.JSONString()},
+			{CreatedAt: next.Unix(), ModelName: "task", UserId: a.UserID, Quota: 30, Other: taskOther.JSONString()},
+		}
+		for i := range rows {
+			rows[i].Type, rows[i].Group, rows[i].ChannelId = LogTypeConsume, groupA, channels[0].Id
+		}
+		require.NoError(t, LOG_DB.Session(&gorm.Session{}).Create(&rows).Error)
+		for _, row := range rows {
+			savedLogs = append(savedLogs, row.Id)
+		}
+
+		const ackProbe = "t30b:fail_acknowledgement"
+		require.NoError(t, logDB.Callback().Update().Before("gorm:update").Register(ackProbe, func(tx *gorm.DB) {
+			_ = tx.AddError(assert.AnError)
+		}))
+		t.Cleanup(func() { _ = logDB.Callback().Update().Remove(ackProbe) })
+		through := next.AddDate(0, 0, 1)
+		ran, err := RunSupplierSettlement(t.Context(), through)
+		require.ErrorIs(t, err, assert.AnError)
+		assert.True(t, ran)
+		require.NoError(t, logDB.Callback().Update().Remove(ackProbe))
+
+		var clock supplierSettlementClock
+		require.NoError(t, db.First(&clock, 1).Error)
+		assert.Equal(t, through.Format(time.DateOnly), clock.LastRunDay)
+		var pending int64
+		require.NoError(t, LOG_DB.Session(&gorm.Session{}).Model(&Log{}).Where("id IN ? AND NOT supplier_settled", savedLogs[len(savedLogs)-4:]).Count(&pending).Error)
+		assert.EqualValues(t, 4, pending)
+
+		var before []SupplierUsageDaily
+		query := db.Where("supplier_id = ? AND model_name = ?", a.ID, "task").Order("day")
+		require.NoError(t, query.Find(&before).Error)
+		require.Len(t, before, 2)
+		assert.Equal(t, submitted.Format(time.DateOnly), before[0].Day)
+		assert.EqualValues(t, 1, before[0].Requests)
+		assert.EqualValues(t, 130, before[0].PaidQuota)
+		assert.EqualValues(t, 65, before[0].IncomeQuota)
+		assert.Equal(t, next.Format(time.DateOnly), before[1].Day)
+		assert.Zero(t, before[1].Requests)
+		assert.Zero(t, before[1].OwnRequests)
+		assert.EqualValues(t, 30, before[1].PaidQuota)
+		assert.EqualValues(t, 30, before[1].OwnPaidQuota)
+		assert.EqualValues(t, 15, before[1].IncomeQuota)
+
+		ran, err = RunSupplierSettlement(t.Context(), through.AddDate(0, 0, 1))
+		require.NoError(t, err)
+		assert.True(t, ran)
+		var after []SupplierUsageDaily
+		require.NoError(t, query.Find(&after).Error)
+		assert.Equal(t, before, after)
+		require.NoError(t, LOG_DB.Session(&gorm.Session{}).Model(&Log{}).Where("id IN ? AND NOT supplier_settled", savedLogs[len(savedLogs)-4:]).Count(&pending).Error)
+		assert.Zero(t, pending)
+	})
+
+}
+
+func TestSupplierSettlementPendingIndexPostgreSQL(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN is required")
+	}
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, pool.Close()) })
+	tx := db.Begin()
+	require.NoError(t, tx.Error)
+	t.Cleanup(func() { assert.NoError(t, tx.Rollback().Error) })
+	require.NoError(t, tx.Exec(`CREATE TEMP TABLE supplier_pending_test (
+		id bigint PRIMARY KEY, supplier_settled boolean NOT NULL DEFAULT false,
+		created_at bigint NOT NULL, type integer NOT NULL, quota integer NOT NULL)`).Error)
+	require.NoError(t, tx.Exec(`INSERT INTO supplier_pending_test
+		SELECT i, i <= 299900, i, 2, 100 FROM generate_series(1, 300000) i`).Error)
+	require.NoError(t, tx.Exec(`CREATE INDEX supplier_pending_test_idx
+		ON supplier_pending_test (supplier_settled, type, created_at, id)`).Error)
+	require.NoError(t, tx.Exec("ANALYZE supplier_pending_test").Error)
+	table := tx.Table("supplier_pending_test")
+	for _, tc := range []struct {
+		name       string
+		start, end int64
+		columns    string
+		order      string
+		limit      int
+		want       string
+	}{
+		{"late probe", 0, 299951, "created_at", "created_at", 1, `rows=1(\.00)? loops=1`},
+		{"daily batch", 299951, 300001, "id, created_at, quota", "created_at, id", 1000, `rows=50(\.00)? loops=1`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := supplierBillingLogs(table, LogTypeConsume, tc.start, tc.end, true).
+				Select(tc.columns).Order(tc.order).Limit(tc.limit).
+				Session(&gorm.Session{DryRun: true}).Find(&[]Log{})
+			var lines []string
+			require.NoError(t, tx.Raw("EXPLAIN (ANALYZE, BUFFERS) "+query.Statement.SQL.String(),
+				query.Statement.Vars...).Scan(&lines).Error)
+			plan := strings.Join(lines, "\n")
+			t.Log(plan)
+			assert.Regexp(t, "Index (Only )?Scan using supplier_pending_test_idx", plan)
+			assert.Regexp(t, tc.want, plan)
+		})
+	}
 }
