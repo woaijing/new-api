@@ -817,6 +817,11 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 			return
 		}
 		if r.URL.Path == "/v1/models" {
+			if mode.Load() == 1 {
+				w.WriteHeader(http.StatusUnauthorized)
+				fmt.Fprint(w, secret)
+				return
+			}
 			fmt.Fprintf(w, `{"data":[{"id":"model-a"},{"id":%q}]}`, secret)
 			return
 		}
@@ -841,8 +846,14 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 	require.NoError(t, model.UpdateOption(model.SupplierChannelPolicyOption,
-		`{"max_channels":1,"allow_http":true,"exempt_hosts":["127.0.0.1"]}`))
+		`{"max_channels":1,"writes_per_minute":100,"allow_http":true,"exempt_hosts":["127.0.0.1"]}`))
 	require.NoError(t, service.ValidateSupplierUpstream(t.Context(), upstream.URL))
+	supplierClient, err := service.GetChannelHTTPClient(true, relaydto.ChannelSettings{})
+	require.NoError(t, err)
+	require.NotNil(t, supplierClient)
+	reusedClient, err := service.GetChannelHTTPClient(true, relaydto.ChannelSettings{})
+	require.NoError(t, err)
+	assert.Same(t, supplierClient, reusedClient, "supplier requests must share the connection pools")
 
 	stamp := fmt.Sprintf("%x", time.Now().UnixNano())
 	createUser := func(prefix string, role int) (int, string) {
@@ -888,15 +899,21 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 		engine.ServeHTTP(w, r)
 		require.Equal(t, code, w.Code, "%s %s %s", method, path, w.Body.String())
 		assert.NotContains(t, w.Body.String(), secret)
+		assert.NotContains(t, w.Body.String(), "house-key")
+		assert.NotContains(t, w.Body.String(), `"key"`)
 		return w.Body.String()
 	}
 	const path = "/api/supplier/channels"
 	input := fmt.Sprintf(`{"name":"A Channel","type":1,"base_url":%q,"key":%q,"models":"model-a,embedding-model","weight":4}`, upstream.URL, secret)
 	request("POST", path, tokenA, `{"id":123}`, 400)
-	request("POST", path, tokenA, `{"setting":{"proxy":"http://localhost"}}`, 400)
+	for _, field := range []string{"supplier_id", "group", "setting", "param_override", "header_override", "status"} {
+		t.Run("reject_create_"+field, func(t *testing.T) {
+			body := strings.TrimSuffix(input, "}") + fmt.Sprintf(`,%q:null}`, field)
+			request("POST", path, tokenA, body, 400)
+		})
+	}
 	var result struct{ Data model.Channel }
 	created := request("POST", path, tokenA, input, 200)
-	assert.NotContains(t, created, `"key"`)
 	require.NoError(t, common.UnmarshalJsonStr(created, &result))
 	id := result.Data.Id
 	require.Positive(t, id)
@@ -909,23 +926,33 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 	request("DELETE", item, tokenB, "", 404)
 	request("POST", item+"/test", tokenB, "", 404)
 	request("POST", item+"/enable", tokenB, "", 404)
+	request("POST", item+"/disable", tokenB, "", 404)
 	request("GET", item+"/models", tokenB, "", 404)
-	assert.NotContains(t, request("GET", path, tokenB, "", 200), "A Channel")
+	otherList := request("GET", path, tokenB, "", 200)
+	assert.NotContains(t, otherList, "A Channel")
+	assert.NotContains(t, otherList, house.Name)
+	request("GET", item, tokenA, "", 200)
 	assert.Contains(t, request("GET", path, tokenA, "", 200), "A Channel")
 	request("POST", path, tokenA, input, 409)
 	request("PUT", item, tokenA, `{"id":123,"name":"forged"}`, 400)
-	request("PUT", item, tokenA, `{"supplier_id":123,"group":"house"}`, 400)
+	for _, field := range []string{"supplier_id", "group", "setting", "param_override", "header_override", "status"} {
+		t.Run("reject_update_"+field, func(t *testing.T) {
+			request("PUT", item, tokenA, fmt.Sprintf(`{"name":"Changed",%q:null}`, field), 400)
+		})
+	}
 	assert.Contains(t, request("GET", item+"/models", tokenA, "", 200), "model-a")
 
 	mode.Store(1)
+	assert.Contains(t, request("POST", item+"/test", tokenA, "", 502), "upstream HTTP 401")
 	assert.Contains(t, request("POST", item+"/enable", tokenA, "", 502), "upstream HTTP 401")
+	request("GET", item+"/models", tokenA, "", 502)
 	mode.Store(2)
 	request("POST", item+"/enable", tokenA, "", 502)
 	mode.Store(0)
-	require.Equal(t, int32(2), probes.Load())
+	require.Equal(t, int32(3), probes.Load())
 	request("POST", item+"/test", tokenA, "", 200)
 	assert.Contains(t, request("POST", item+"/enable", tokenA, "", 200), `"status":1`)
-	require.Equal(t, int32(4), probes.Load())
+	require.Equal(t, int32(5), probes.Load())
 	request("POST", item+"/test", tokenA, `{"model":"embedding-model"}`, 200)
 	assert.Contains(t, request("PUT", item, tokenA, `{"name":"Changed"}`, 200), `"status":1`)
 	assert.Contains(t, request("PUT", item, tokenA, `{"key":"supplier-test-credential-next"}`, 200), `"status":2`)
