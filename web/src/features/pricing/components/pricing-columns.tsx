@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import type { ColumnDef } from '@tanstack/react-table'
 import { useTranslation } from 'react-i18next'
 
+import { CopyButton } from '@/components/copy-button'
 import {
   BadgeCell,
   BadgeListCell,
@@ -26,6 +27,8 @@ import {
 } from '@/components/data-table'
 import { GroupBadge } from '@/components/group-badge'
 import { StatusBadge } from '@/components/status-badge'
+import { toIntlLocale } from '@/i18n/languages'
+import { formatNumber } from '@/lib/format'
 import { getLobeIcon } from '@/lib/lobe-icon'
 
 import { parseTags } from '../lib/filters'
@@ -44,7 +47,8 @@ export type PricingColumnsOptions = ModelPriceCellOptions
 export function usePricingColumns(
   options: PricingColumnsOptions = {}
 ): ColumnDef<PricingModel>[] {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
 
   return [
     // Model column
@@ -65,10 +69,29 @@ export function usePricingColumns(
             <span className='truncate font-mono text-sm font-medium'>
               {model.model_name}
             </span>
+            <CopyButton
+              value={model.model_name}
+              aria-label={t('Copy model name')}
+              className='size-7'
+              iconClassName='size-3.5'
+            />
           </div>
         )
       },
       minSize: 200,
+    },
+
+    {
+      accessorKey: 'context_length',
+      header: t('Context length'),
+      cell: ({ row }) => {
+        const context = row.original.context_length
+        return context == null
+          ? '—'
+          : t('{{unit}} tokens', { unit: formatNumber(context, locale) })
+      },
+      size: 130,
+      enableSorting: false,
     },
 
     // Type column

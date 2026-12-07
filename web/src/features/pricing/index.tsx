@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { useCallback, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { ErrorState } from '@/components/error-state'
 import { PublicLayout } from '@/components/layout'
 import { PageTransition } from '@/components/page-transition'
 
@@ -32,9 +33,11 @@ import {
   ModelCardGrid,
   ModelDetailsDrawer,
 } from './components'
-import { EXCLUDED_GROUPS, VIEW_MODES } from './constants'
+import { VIEW_MODES } from './constants'
 import { useFilters } from './hooks/use-filters'
 import { usePricingData } from './hooks/use-pricing-data'
+import { useSupplierPreference } from './hooks/use-supplier-preference'
+import type { PricingModel } from './types'
 
 export function Pricing() {
   const { t } = useTranslation()
@@ -45,16 +48,24 @@ export function Pricing() {
   const {
     models,
     vendors,
+    suppliers,
     groupRatio,
     usableGroup,
     endpointMap,
     autoGroups,
     modelOrder,
     isLoading,
+    error,
+    refetch,
     priceRate,
     usdExchangeRate,
   } = usePricingData()
 
+  const preference = useSupplierPreference(undefined, true)
+  const disabledSuppliers =
+    preference.signedIn && !preference.ready
+      ? null
+      : preference.disabledSuppliers
   const {
     searchInput,
     sortBy,
@@ -77,12 +88,15 @@ export function Pricing() {
     setViewMode,
     setShowRechargePrice,
     filteredModels,
+    catalogFilters,
+    setCatalogFilters,
+    supplierPrices,
     hasActiveFilters,
     activeFilterCount,
     availableTags,
     clearFilters,
     clearSearch,
-  } = useFilters(models || [], modelOrder)
+  } = useFilters(models, modelOrder, disabledSuppliers)
 
   const handleModelClick = useCallback((modelName: string) => {
     setSelectedModelName(modelName)
@@ -98,12 +112,24 @@ export function Pricing() {
     [models, selectedModelName]
   )
 
-  const availableGroups = useMemo(
+  const catalog = useMemo(
+    () => ({
+      filters: catalogFilters,
+      onChange: setCatalogFilters,
+      inputPrice: (model: PricingModel) =>
+        supplierPrices.get(model)?.availableInput,
+    }),
+    [catalogFilters, setCatalogFilters, supplierPrices]
+  )
+  const displayModels = useMemo(
     () =>
-      Object.keys(usableGroup || {}).filter(
-        (g) => !EXCLUDED_GROUPS.includes(g)
-      ),
-    [usableGroup]
+      filteredModels.map((model) => {
+        const enabled = supplierPrices.get(model)?.enabled
+        return model.suppliers === enabled
+          ? model
+          : { ...model, suppliers: enabled }
+      }),
+    [filteredModels, supplierPrices]
   )
 
   const handleClearAll = useCallback(() => {
@@ -112,6 +138,9 @@ export function Pricing() {
   }, [clearFilters, clearSearch])
 
   const renderPricingContent = () => {
+    if (error && models.length === 0) {
+      return <ErrorState onRetry={() => void refetch()} />
+    }
     if (filteredModels.length === 0) {
       return (
         <EmptyState
@@ -125,7 +154,7 @@ export function Pricing() {
     if (viewMode === VIEW_MODES.CARD) {
       return (
         <ModelCardGrid
-          models={filteredModels}
+          models={displayModels}
           onModelClick={handleModelClick}
           priceRate={priceRate}
           usdExchangeRate={usdExchangeRate}
@@ -138,7 +167,7 @@ export function Pricing() {
 
     return (
       <PricingTable
-        models={filteredModels}
+        models={displayModels}
         priceRate={priceRate}
         usdExchangeRate={usdExchangeRate}
         tokenUnit={tokenUnit}
@@ -216,8 +245,8 @@ export function Pricing() {
               onGroupChange={setGroupFilter}
               onTagChange={setTagFilter}
               vendors={vendors || []}
-              groups={availableGroups}
-              groupRatios={groupRatio}
+              suppliers={suppliers}
+              catalog={catalog}
               tags={availableTags}
               models={models || []}
               hasActiveFilters={hasActiveFilters}
@@ -248,8 +277,8 @@ export function Pricing() {
                 onGroupChange={setGroupFilter}
                 onTagChange={setTagFilter}
                 vendors={vendors || []}
-                groups={availableGroups}
-                groupRatios={groupRatio}
+                suppliers={suppliers}
+                catalog={catalog}
                 tags={availableTags}
                 models={models || []}
                 hasActiveFilters={hasActiveFilters}

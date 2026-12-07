@@ -27,24 +27,34 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
+import { Input } from '@/components/ui/input'
+import { toIntlLocale } from '@/i18n/languages'
+import { formatNumber } from '@/lib/format'
 import { getLobeIcon } from '@/lib/lobe-icon'
 import { cn } from '@/lib/utils'
 
 import {
   ENDPOINT_TYPES,
+  EXCLUDED_GROUPS,
   FILTER_ALL,
   QUOTA_TYPES,
   getEndpointTypeLabels,
   getQuotaTypeLabels,
 } from '../constants'
-import { getModelQuotaType, parseTags } from '../lib/filters'
-import type { PricingModel, PricingVendor } from '../types'
+import {
+  CATALOG_METADATA_FIELDS,
+  getModelQuotaType,
+  matchesMaximumInputPrice,
+  matchesMinimumContext,
+  parseTags,
+  type CatalogFilters,
+} from '../lib/filters'
+import type { PricingModel, PricingVendor, SupplierProfile } from '../types'
 
 type FilterOption = {
   value: string
   label: string
-  count?: number
-  suffix?: string
+  count: number
   icon?: ReactNode
 }
 
@@ -53,6 +63,7 @@ type FilterSectionProps = {
   value: string
   options: FilterOption[]
   onChange: (value: string) => void
+  locale: string | undefined
 }
 
 export interface PricingSidebarProps {
@@ -67,8 +78,12 @@ export interface PricingSidebarProps {
   onGroupChange: (value: string) => void
   onTagChange: (value: string) => void
   vendors: PricingVendor[]
-  groups: string[]
-  groupRatios?: Record<string, number>
+  suppliers?: Record<string, SupplierProfile>
+  catalog?: {
+    filters?: CatalogFilters
+    onChange: (filters: CatalogFilters) => void
+    inputPrice: (model: PricingModel) => number | undefined
+  }
   tags: string[]
   models: PricingModel[]
   hasActiveFilters: boolean
@@ -76,18 +91,11 @@ export interface PricingSidebarProps {
   className?: string
 }
 
-function formatGroupRatio(ratio: number | undefined): string | undefined {
-  if (ratio == null) return undefined
-  const formatted = Number.isInteger(ratio)
-    ? ratio.toString()
-    : ratio.toFixed(3).replace(/0+$/, '').replace(/\.$/, '')
-  return `x${formatted}`
-}
-
 function FilterChip(props: {
   option: FilterOption
   active: boolean
   onClick: () => void
+  locale: string | undefined
 }) {
   return (
     <Button
@@ -100,21 +108,21 @@ function FilterChip(props: {
       title={props.option.label}
     >
       {props.option.icon && (
-        <span className='shrink-0'>{props.option.icon}</span>
-      )}
-      <span className='truncate'>{props.option.label}</span>
-      {(props.option.suffix || props.option.count != null) && (
-        <span
-          className={cn(
-            'rounded-md px-1.5 py-0.5 text-[12px]',
-            props.active
-              ? 'bg-background text-foreground'
-              : 'bg-muted text-muted-foreground'
-          )}
-        >
-          {props.option.suffix ?? props.option.count}
+        <span aria-hidden className='shrink-0'>
+          {props.option.icon}
         </span>
       )}
+      <span className='truncate'>{props.option.label}</span>
+      <span
+        className={cn(
+          'rounded-md px-1.5 py-0.5 text-[12px]',
+          props.active
+            ? 'bg-background text-foreground'
+            : 'bg-muted text-muted-foreground'
+        )}
+      >
+        {formatNumber(props.option.count, props.locale)}
+      </span>
     </Button>
   )
 }
@@ -137,6 +145,7 @@ function FilterSection(props: FilterSectionProps) {
             <FilterChip
               key={option.value}
               option={option}
+              locale={props.locale}
               active={props.value === option.value}
               onClick={() => props.onChange(option.value)}
             />
@@ -150,13 +159,29 @@ function FilterSection(props: FilterSectionProps) {
 export const PricingSidebar = memo(function PricingSidebar(
   props: PricingSidebarProps
 ) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const counts = useMemo(() => {
     const vendors = new Map<string, number>()
     const tags = new Map<string, number>()
     const endpoints = new Map<string, number>()
+    const suppliers = new Map<string, number>()
+    const metadata = {
+      input_modalities: new Map<string, number>(),
+      output_modalities: new Map<string, number>(),
+      capabilities: new Map<string, number>(),
+    }
     const quotas = { token: 0, request: 0, task: 0 }
     for (const model of props.models) {
+      for (const { group } of model.suppliers ?? []) {
+        suppliers.set(group, (suppliers.get(group) ?? 0) + 1)
+      }
+      for (const field of CATALOG_METADATA_FIELDS) {
+        const counts = metadata[field]
+        for (const value of new Set(model[field])) {
+          counts.set(value, (counts.get(value) ?? 0) + 1)
+        }
+      }
       if (model.vendor_name) {
         vendors.set(
           model.vendor_name,
@@ -174,7 +199,7 @@ export const PricingSidebar = memo(function PricingSidebar(
       const quotaType = getModelQuotaType(model)
       if (quotaType) quotas[quotaType]++
     }
-    return { vendors, tags, endpoints, quotas }
+    return { vendors, tags, endpoints, quotas, suppliers, metadata }
   }, [props.models])
   const quotaTypeLabels = getQuotaTypeLabels(t)
   const endpointTypeLabels = getEndpointTypeLabels(t)
@@ -195,16 +220,33 @@ export const PricingSidebar = memo(function PricingSidebar(
       .filter((vendor) => vendor.count > 0),
   ]
 
-  const groupOptions: FilterOption[] = [
+  const supplierOptions: FilterOption[] = [
     {
       value: FILTER_ALL,
-      label: t('All Groups'),
+      label: t('All Suppliers'),
+      count: props.models.length,
     },
-    ...props.groups.map((group) => ({
-      value: group,
-      label: group,
-      suffix: formatGroupRatio(props.groupRatios?.[group]),
-    })),
+    ...Object.entries(props.suppliers ?? {})
+      .filter(([group]) => !EXCLUDED_GROUPS.includes(group))
+      .sort(
+        ([a, left], [b, right]) => left.sort - right.sort || a.localeCompare(b)
+      )
+      .map(([group, supplier]) => ({
+        value: group,
+        label: supplier.display_name,
+        icon: /^https?:\/\//i.test(supplier.icon) ? (
+          <img
+            src={supplier.icon}
+            alt=''
+            loading='lazy'
+            referrerPolicy='no-referrer'
+            className='size-3.5 rounded object-contain'
+          />
+        ) : (
+          getLobeIcon(supplier.icon || supplier.display_name, 14)
+        ),
+        count: counts.suppliers.get(group) ?? 0,
+      })),
   ]
 
   const quotaOptions: FilterOption[] = [
@@ -258,14 +300,52 @@ export const PricingSidebar = memo(function PricingSidebar(
       })),
   ]
 
+  const metadataTitles = {
+    input_modalities: t('Input modalities'),
+    output_modalities: t('Output modalities'),
+    capabilities: t('Capabilities'),
+  }
+  // Labels translate values from the response. New values still appear as sent.
+  const metadataLabels: Record<string, string> = {
+    text: t('Text'),
+    image: t('Image'),
+    audio: t('Audio'),
+    video: t('Video'),
+    file: t('File'),
+    embedding: t('Embedding'),
+    tools: t('Tools'),
+    vision: t('Vision'),
+    reasoning: t('Reasoning'),
+    structured_output: t('Structured output'),
+    prompt_cache: t('Prompt cache'),
+    streaming: t('Streaming'),
+    web_search: t('Web search'),
+  }
+  const catalog = props.catalog
+  const filters = catalog?.filters
+  const numericFilters = catalog
+    ? [
+        {
+          field: 'minContext' as const,
+          label: t('Minimum context (tokens)'),
+          step: 1,
+          matches: matchesMinimumContext,
+        },
+        {
+          field: 'maxInputPrice' as const,
+          label: t('Maximum input price (USD per 1M tokens)'),
+          step: 'any',
+          matches: (model: PricingModel, maximum: number) =>
+            matchesMaximumInputPrice(catalog.inputPrice(model), maximum),
+        },
+      ]
+    : []
+
   return (
     <aside className={cn('bg-card rounded-xl border p-3', props.className)}>
       <div className='mb-2.5 flex items-center justify-between gap-2'>
         <div>
           <h2 className='text-foreground text-sm font-bold'>{t('Filter')}</h2>
-          <p className='text-muted-foreground mt-1 text-xs'>
-            {t('Refine models by provider, group, type, and tags.')}
-          </p>
         </div>
         <Button
           type='button'
@@ -288,30 +368,109 @@ export const PricingSidebar = memo(function PricingSidebar(
 
       <div className='space-y-1'>
         <FilterSection
-          title={t('Groups')}
+          locale={locale}
+          title={t('Suppliers')}
           value={props.groupFilter}
-          options={groupOptions}
+          options={supplierOptions}
           onChange={props.onGroupChange}
         />
+        {catalog &&
+          CATALOG_METADATA_FIELDS.map(
+            (field) =>
+              counts.metadata[field].size > 0 && (
+                <FilterSection
+                  locale={locale}
+                  key={field}
+                  title={metadataTitles[field]}
+                  value={filters?.[field] ?? FILTER_ALL}
+                  options={[
+                    {
+                      value: FILTER_ALL,
+                      label: t('All'),
+                      count: props.models.length,
+                    },
+                    ...[...counts.metadata[field]]
+                      .sort(([a], [b]) => a.localeCompare(b))
+                      .map(([value, count]) => ({
+                        value,
+                        count,
+                        label: Object.hasOwn(metadataLabels, value)
+                          ? metadataLabels[value]
+                          : value,
+                      })),
+                  ]}
+                  onChange={(value) =>
+                    catalog.onChange({
+                      ...filters,
+                      [field]: value === FILTER_ALL ? undefined : value,
+                    })
+                  }
+                />
+              )
+          )}
+        {catalog &&
+          numericFilters.map(({ field, label, step, matches }) => {
+            const value = filters?.[field]
+            const count =
+              value === undefined
+                ? props.models.length
+                : props.models.filter((model) => matches(model, value)).length
+            return (
+              <label
+                key={field}
+                className='border-border/70 flex flex-col gap-1.5 border-b py-2.5 text-sm'
+              >
+                <span className='flex items-start justify-between gap-2'>
+                  <span className='font-semibold'>{label}</span>
+                  <Badge variant='secondary' aria-hidden>
+                    {formatNumber(count, locale)}
+                  </Badge>
+                </span>
+                <Input
+                  type='number'
+                  min={0}
+                  step={step}
+                  value={value ?? ''}
+                  onChange={(event) => {
+                    const next = event.currentTarget.valueAsNumber
+                    if (
+                      event.currentTarget.value &&
+                      !event.currentTarget.validity.valid
+                    ) {
+                      return
+                    }
+                    catalog.onChange({
+                      ...filters,
+                      [field]: Number.isFinite(next) ? next : undefined,
+                    })
+                  }}
+                />
+              </label>
+            )
+          })}
         <FilterSection
+          locale={locale}
           title={t('All Vendors')}
           value={props.vendorFilter}
           options={vendorOptions}
           onChange={props.onVendorChange}
         />
         <FilterSection
+          locale={locale}
           title={t('Model Tags')}
           value={props.tagFilter}
           options={tagOptions}
           onChange={props.onTagChange}
         />
         <FilterSection
+          locale={locale}
           title={t('Pricing Type')}
           value={props.quotaTypeFilter}
           options={quotaOptions}
           onChange={props.onQuotaTypeChange}
         />
         <FilterSection
+          locale={locale}
           title={t('Endpoint Type')}
           value={props.endpointTypeFilter}
           options={endpointOptions}

@@ -26,7 +26,7 @@ import {
   type QuotaTypeOption,
   type SortOption,
 } from '../constants'
-import type { ModelOrder, PricingModel } from '../types'
+import type { ModelOrder, ModelSupplier, PricingModel } from '../types'
 import { compileBillingExpression } from './billing-expression/parser'
 import { visitExpression } from './billing-expression/types'
 import {
@@ -38,6 +38,7 @@ import {
 import { isTokenBasedModel } from './model-helpers'
 import { withBasePricing } from './plugin-pricing'
 import { calculateTokenPrice } from './price'
+import { getSupplierPrice, sortSuppliers } from './suppliers'
 
 // ----------------------------------------------------------------------------
 // Filter Utilities
@@ -81,7 +82,9 @@ export function filterByGroup(
   group: string
 ): PricingModel[] {
   if (group === FILTER_ALL) return models
-  return models.filter((m) => m.enable_groups?.includes(group))
+  return models.filter((m) =>
+    m.suppliers?.some((supplier) => supplier.group === group)
+  )
 }
 
 /** Pricing category of the active configuration, shared by filters and counts. */
@@ -141,6 +144,76 @@ export function filterByEndpointType(
     m.supported_endpoint_types?.includes(endpointType)
   )
 }
+
+export const CATALOG_METADATA_FIELDS = [
+  'input_modalities',
+  'output_modalities',
+  'capabilities',
+] as const
+
+export type CatalogMetadataField = (typeof CATALOG_METADATA_FIELDS)[number]
+export type CatalogFilters = Partial<Record<CatalogMetadataField, string>> & {
+  minContext?: number
+  maxInputPrice?: number
+}
+
+export function matchesMinimumContext(model: PricingModel, minimum: number) {
+  return model.context_length != null && model.context_length >= minimum
+}
+
+export function matchesMaximumInputPrice(
+  price: number | undefined,
+  maximum: number
+) {
+  return price !== undefined && price <= maximum
+}
+
+export function getCatalogSupplierPrices(
+  model: PricingModel,
+  disabledGroups: readonly string[] | null,
+  now?: Date
+) {
+  // The pricing response has already removed inaccessible and hidden suppliers.
+  const suppliers = model.suppliers ?? []
+  // Pending or unavailable account preferences cannot establish an enabled quote.
+  let enabled = model.suppliers
+  if (disabledGroups === null) {
+    enabled = undefined
+  } else if (disabledGroups.length > 0) {
+    enabled = suppliers.filter(
+      (supplier) => !disabledGroups.includes(supplier.group)
+    )
+  }
+  const price =
+    suppliers.length > 0
+      ? getSupplierPrice(model, { tokenUnit: 'M', now }, 'input')
+      : undefined
+
+  // Only input prices per million tokens are comparable in the price filter.
+  const minimumInput = (candidates: ModelSupplier[]) => {
+    if (!price?.scaleTokenUnit || !Number.isFinite(price.value)) {
+      return undefined
+    }
+    const cheapest = sortSuppliers(
+      candidates,
+      {},
+      price.value,
+      'price',
+      false
+    )[0]
+    return cheapest ? price.value * cheapest.ratio : undefined
+  }
+
+  const availableInput = minimumInput(suppliers)
+  return {
+    enabled,
+    availableInput,
+    enabledInput:
+      enabled === suppliers ? availableInput : minimumInput(enabled ?? []),
+  }
+}
+
+type CatalogSupplierPrices = ReturnType<typeof getCatalogSupplierPrices>
 
 type SortPriceKind = 'input' | 'output' | 'request'
 
@@ -215,7 +288,8 @@ export function compareModelUsage(
 export function sortModels(
   models: PricingModel[],
   sortBy: string,
-  modelOrder?: ModelOrder
+  modelOrder?: ModelOrder,
+  supplierPrices?: ReadonlyMap<PricingModel, CatalogSupplierPrices>
 ): PricingModel[] {
   const sorted = [...models]
 
@@ -223,7 +297,12 @@ export function sortModels(
   if (priceSort) {
     // Extracting the price parses the billing expression, so compute once
     const price = new Map(
-      sorted.map((m) => [m, getSortPrice(m, priceSort.kind)])
+      sorted.map((m) => [
+        m,
+        supplierPrices && sortBy === SORT_OPTIONS.INPUT_PRICE_LOW
+          ? supplierPrices.get(m)?.enabledInput
+          : getSortPrice(m, priceSort.kind),
+      ])
     )
     // Models without this kind of price stay last in both directions
     sorted.sort((a, b) => {
@@ -250,6 +329,13 @@ export function sortModels(
   }
 
   switch (sortBy) {
+    case SORT_OPTIONS.LATEST:
+      sorted.sort(
+        (a, b) =>
+          (b.created_time ?? 0) - (a.created_time ?? 0) ||
+          compareModelNames(a, b)
+      )
+      break
     case SORT_OPTIONS.NAME:
       sorted.sort(compareModelNames)
       break
@@ -272,6 +358,8 @@ export function filterAndSortModels(
     tag: string
     sortBy: string
     modelOrder?: ModelOrder
+    catalog?: CatalogFilters
+    supplierPrices?: ReadonlyMap<PricingModel, CatalogSupplierPrices>
   }
 ): PricingModel[] {
   let result = filterBySearch(models, filters.search)
@@ -280,7 +368,30 @@ export function filterAndSortModels(
   result = filterByQuotaType(result, filters.quotaType)
   result = filterByEndpointType(result, filters.endpointType)
   result = filterByTag(result, filters.tag)
-  result = sortModels(result, filters.sortBy, filters.modelOrder)
+  const catalog = filters.catalog
+  if (catalog) {
+    const { minContext, maxInputPrice } = catalog
+    result = result.filter(
+      (model) =>
+        CATALOG_METADATA_FIELDS.every((field) => {
+          const selected = catalog[field]
+          return !selected || model[field]?.some((value) => value === selected)
+        }) &&
+        (minContext === undefined ||
+          matchesMinimumContext(model, minContext)) &&
+        (maxInputPrice === undefined ||
+          matchesMaximumInputPrice(
+            filters.supplierPrices?.get(model)?.availableInput,
+            maxInputPrice
+          ))
+    )
+  }
+  result = sortModels(
+    result,
+    filters.sortBy,
+    filters.modelOrder,
+    filters.supplierPrices
+  )
 
   return result
 }

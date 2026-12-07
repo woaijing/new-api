@@ -17,13 +17,18 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useSearch } from '@tanstack/react-router'
-import { renderHook } from '@testing-library/react'
+import { act, renderHook } from '@testing-library/react'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 
 import { SORT_OPTIONS } from '../constants'
 import { useFilters } from '../hooks/use-filters'
-import { compareModelUsage, sortModels } from '../lib/filters'
-import type { ModelOrder, PricingModel } from '../types'
+import {
+  compareModelUsage,
+  sortModels,
+  type CatalogFilters,
+} from '../lib/filters'
+import { getModelSuppliers } from '../lib/suppliers'
+import type { ModelOrder, PricingData, PricingModel } from '../types'
 
 vi.mock('@tanstack/react-router', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@tanstack/react-router')>()),
@@ -235,5 +240,125 @@ describe('model order sorting', () => {
       'beta',
       'Zeta',
     ])
+  })
+})
+
+describe('model catalog filtering', () => {
+  test('uses visible usable quotes for the price ceiling and excludes account-disabled quotes from lowest-price sorting', () => {
+    const profile = {
+      display_name: 'Supplier',
+      description: '',
+      icon: '',
+      tags: [],
+      sort: 0,
+    }
+    const data: PricingData = {
+      success: true,
+      data: [],
+      vendors: [],
+      usable_group: {},
+      supported_endpoint: {},
+      auto_groups: ['available'],
+      suppliers: { available: profile, disabled: profile, auto: profile },
+      group_ratio: {
+        available: 2,
+        disabled: 1,
+        hidden: 0,
+        inaccessible: 0,
+        auto: 0,
+      },
+      group_model_ratio: { available: { cheaper: 1 } },
+    }
+    const rows = [
+      pricingModel('expensive', {
+        enable_groups: [
+          'available',
+          'disabled',
+          'hidden',
+          'inaccessible',
+          'auto',
+        ],
+      }),
+      pricingModel('cheaper', { enable_groups: ['available'] }),
+      pricingModel('no-visible-supplier', { enable_groups: ['hidden'] }),
+      pricingModel('only-disabled', { enable_groups: ['disabled'] }),
+      pricingModel('per-request', {
+        enable_groups: ['available'],
+        quota_type: 1,
+        model_price: 0,
+      }),
+    ].map((model) => ({ ...model, suppliers: getModelSuppliers(model, data) }))
+    vi.mocked(useSearch).mockReturnValue({ sort: SORT_OPTIONS.INPUT_PRICE_LOW })
+    const { result } = renderHook(() =>
+      useFilters(rows, undefined, {
+        expensive: ['disabled'],
+        'only-disabled': ['disabled'],
+      })
+    )
+    expect(result.current.filteredModels.map((row) => row.model_name)).toEqual([
+      'cheaper',
+      'expensive',
+      'no-visible-supplier',
+      'only-disabled',
+      'per-request',
+    ])
+    expect(result.current.supplierPrices.get(rows[0])).toMatchObject({
+      availableInput: 2,
+      enabledInput: 4,
+    })
+    act(() => result.current.setCatalogFilters({ maxInputPrice: 2 }))
+    expect(result.current.filteredModels.map((row) => row.model_name)).toEqual([
+      'cheaper',
+      'expensive',
+      'only-disabled',
+    ])
+    act(() => {
+      result.current.clearFilters()
+      result.current.setGroupFilter('available')
+    })
+    expect(result.current.filteredModels.map((row) => row.model_name)).toEqual([
+      'cheaper',
+      'expensive',
+      'per-request',
+    ])
+  })
+
+  test.each<CatalogFilters>([
+    { input_modalities: 'image' },
+    { output_modalities: 'embedding' },
+    { capabilities: 'prompt_cache' },
+    { minContext: 32768 },
+  ])(
+    'filters missing metadata only when a matching criterion is active (%j)',
+    (filter) => {
+      const rows = [
+        pricingModel('legacy', {}),
+        pricingModel('indexed', {
+          input_modalities: ['image'],
+          output_modalities: ['embedding'],
+          capabilities: ['prompt_cache'],
+          context_length: 32768,
+        }),
+      ]
+      const { result } = renderHook(() => useFilters(rows))
+      expect(result.current.filteredModels).toHaveLength(2)
+      act(() => result.current.setCatalogFilters(filter))
+      expect(result.current.filteredModels).toEqual([rows[1]])
+      expect(result.current.activeFilterCount).toBe(1)
+      act(() => result.current.clearFilters())
+      expect(result.current.filteredModels).toHaveLength(2)
+    }
+  )
+
+  test('puts most recently added models first and undated models last', () => {
+    const rows = [
+      pricingModel('old', { created_time: 100, released_at: 300 }),
+      pricingModel('undated', { released_at: 400 }),
+      pricingModel('new', { created_time: 200, released_at: 100 }),
+      pricingModel('also-new', { created_time: 200 }),
+    ]
+    expect(
+      sortModels(rows, SORT_OPTIONS.LATEST).map((row) => row.model_name)
+    ).toEqual(['also-new', 'new', 'old', 'undated'])
   })
 })
