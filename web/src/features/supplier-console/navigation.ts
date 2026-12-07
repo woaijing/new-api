@@ -33,6 +33,7 @@ export function supplierEntry(
 ) {
   if (status === 'active' || status === 'suspended') return 'console'
   if (applicationsEnabled) return 'apply'
+  if (status) return 'application'
   return null
 }
 
@@ -41,19 +42,15 @@ export function useSupplierSettings() {
   const settings = status as
     | (typeof status & {
         supplier_applications_enabled?: boolean
-        supplier_channel_types?: number[]
         site_timezone?: string
       })
     | null
 
   return {
-    applicationsEnabled: settings?.supplier_applications_enabled ?? true,
-    channelTypes: settings?.supplier_channel_types ?? DEFAULT_CHANNEL_TYPES,
-    timeZone: settings?.site_timezone ?? 'Asia/Shanghai',
+    applicationsEnabled: settings?.supplier_applications_enabled === true,
+    timeZone: settings?.site_timezone,
   }
 }
-
-const DEFAULT_CHANNEL_TYPES = [1, 14, 24]
 
 export function useSupplierNavigation(): NavGroup[] {
   const { t } = useTranslation()
@@ -78,10 +75,11 @@ export function useSupplierNavigation(): NavGroup[] {
       id: 'supplier',
       title: t('Supplier'),
       items:
-        entry === 'apply'
+        entry !== 'console'
           ? [
               {
-                title: t('Apply as a supplier'),
+                title:
+                  entry === 'apply' ? t('Apply as a supplier') : t('Supplier'),
                 url: '/supplier/apply',
                 icon: Building2,
               },

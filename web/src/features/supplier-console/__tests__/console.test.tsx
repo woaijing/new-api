@@ -42,6 +42,7 @@ import { PricingEditor } from '../components/Pricing'
 import { Profile } from '../components/Profile'
 import { SupplierConsole } from '../components/SupplierPage'
 import { WithdrawalForm } from '../components/WithdrawalForm'
+import { supplierWeek } from '../lib/date-range'
 import { useSupplierNavigation } from '../navigation'
 import type { Channel, Price, Supplier } from '../types'
 
@@ -65,6 +66,7 @@ const supplier: Supplier = {
   status: 'suspended',
   group_name: 'sup-5',
   commission_bps: 2000,
+  supplier_channel_types: [14],
   effective_ratio_min: 0.001,
   effective_ratio_max: 3,
   display_name: 'Example supplier',
@@ -130,7 +132,7 @@ function Wrapper(props: { children: ReactNode }) {
 
 beforeEach(() => {
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  client.setQueryData(['status'], {})
+  client.setQueryData(['status'], { site_timezone: 'America/New_York' })
   useAuthStore
     .getState()
     .auth.setUser({ id: 1, username: 'supplier-test', role: 1 })
@@ -166,6 +168,24 @@ describe('supplier channel credentials', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
     await waitFor(() => expect(send).toHaveBeenCalledOnce())
     expect(send.mock.calls[0][0].data).not.toHaveProperty('key')
+  })
+
+  it('lists only the channel types returned by the supplier self endpoint', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (url) =>
+      url.endsWith('/self')
+        ? reply({ ...supplier, status: 'active' })
+        : reply({ page: 1, page_size: 20, total: 0, items: [] })
+    )
+    render(<Channels disabled={false} />, { wrapper: Wrapper })
+    const create = screen.getByRole('button', { name: 'Create Channel' })
+    await waitFor(() => expect(create).toBeEnabled())
+    fireEvent.click(create)
+    const select = within(await screen.findByRole('combobox', { name: 'Type' }))
+    expect(
+      select
+        .getAllByRole('option')
+        .map((option) => option.getAttribute('value'))
+    ).toEqual(['14'])
   })
 
   it('disables enable and displays the reason when the administrator disabled a channel', async () => {
@@ -310,6 +330,22 @@ describe('supplier navigation', () => {
     }
   )
 
+  it('keeps access to the submitted application when new applications are closed', async () => {
+    client.setQueryData(['status'], { supplier_applications_enabled: false })
+    vi.spyOn(api, 'get').mockImplementation(async (url) => {
+      if (url.endsWith('/application')) {
+        return reply({ ...supplier, status: 'pending' })
+      }
+      throw failure(403, 'SUPPLIER_FORBIDDEN')
+    })
+    const { result } = renderHook(useSupplierNavigation, { wrapper: Wrapper })
+    await waitFor(() =>
+      expect(result.current[0]?.items).toEqual([
+        expect.objectContaining({ title: 'Supplier', url: '/supplier/apply' }),
+      ])
+    )
+  })
+
   it('lets a supplier read the console during suspension', async () => {
     vi.spyOn(api, 'get').mockResolvedValue(reply(supplier))
     const { result } = renderHook(useSupplierNavigation, { wrapper: Wrapper })
@@ -377,7 +413,8 @@ describe('supplier request logs', () => {
   })
 
   it('lets users retry a failed query and shows an empty result after recovery', async () => {
-    vi.spyOn(api, 'get')
+    const get = vi
+      .spyOn(api, 'get')
       .mockRejectedValueOnce(
         failure(503, 'SUPPLIER_INTERNAL_ERROR', { message: 'Logs unavailable' })
       )
@@ -398,7 +435,29 @@ describe('supplier request logs', () => {
     })
     fireEvent.click(screen.getByRole('button', { name: 'Search' }))
     expect(await screen.findByText('Logs unavailable')).toBeVisible()
+    expect(get).toHaveBeenCalledWith(
+      '/api/supplier/logs',
+      expect.objectContaining({
+        params: expect.objectContaining({
+          start_timestamp: Date.parse('2026-01-01T05:00:00Z') / 1000,
+          end_timestamp: Date.parse('2026-01-02T05:00:00Z') / 1000,
+        }),
+      })
+    )
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
     expect(await screen.findByText('No Data')).toBeVisible()
+  })
+})
+
+describe('supplier calendar', () => {
+  it('uses site-local Monday boundaries across the start of daylight saving time', () => {
+    const range = supplierWeek(
+      'America/New_York',
+      new Date('2026-03-08T23:30:00Z')
+    )
+    expect(range).toEqual({
+      start_timestamp: Date.parse('2026-03-02T05:00:00Z') / 1000,
+      end_timestamp: Date.parse('2026-03-09T04:00:00Z') / 1000,
+    })
   })
 })

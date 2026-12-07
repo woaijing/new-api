@@ -43,6 +43,8 @@ func GetStatus(c *gin.Context) {
 
 	cs := console_setting.GetConsoleSetting()
 	passkeySetting := system_setting.PasskeySettingsSnapshot()
+	supplierApplicationsEnabled := model.GetSupplierOnboarding().ApplicationsEnabled
+	siteTimezone := model.SupplierSettlementLocation().String()
 	common.OptionMapRWMutex.RLock()
 	defer common.OptionMapRWMutex.RUnlock()
 
@@ -133,6 +135,9 @@ func GetStatus(c *gin.Context) {
 		"quota_remind_enabled":        common.QuotaRemindEnabled,
 		"quota_remind_threshold":      common.QuotaRemindThreshold,
 	}
+
+	data["supplier_applications_enabled"] = supplierApplicationsEnabled
+	data["site_timezone"] = siteTimezone
 
 	// 根据启用状态注入可选内容
 	if cs.ApiInfoEnabled {

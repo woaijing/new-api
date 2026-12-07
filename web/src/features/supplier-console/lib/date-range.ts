@@ -36,9 +36,28 @@ export function supplierWeek(timeZone: string, now = new Date()) {
   }
 }
 
-export function supplierDateRange(start: string, end: string) {
-  const startSeconds = Date.parse(start) / 1000
-  const endSeconds = Date.parse(end) / 1000
+export function formatSupplierTimestamp(
+  timestamp: number,
+  timeZone: string | undefined,
+  pattern = 'YYYY-MM-DD HH:mm:ss'
+): string {
+  return timeZone ? dayjs.unix(timestamp).tz(timeZone).format(pattern) : '—'
+}
+
+export function supplierDateRange(
+  start: string,
+  end: string,
+  timeZone: string
+) {
+  if (!dayjs.utc(start).isValid() || !dayjs.utc(end).isValid()) return null
+  const startDate = dayjs.tz(start, timeZone)
+  const endDate = dayjs.tz(end, timeZone)
+  const pattern = 'YYYY-MM-DDTHH:mm'
+  if (startDate.format(pattern) !== start || endDate.format(pattern) !== end) {
+    return null
+  }
+  const startSeconds = startDate.unix()
+  const endSeconds = endDate.unix()
   if (
     !Number.isFinite(startSeconds) ||
     !Number.isFinite(endSeconds) ||

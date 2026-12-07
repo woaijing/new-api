@@ -111,10 +111,17 @@ func GetSupplierSelf(c *gin.Context) {
 	minimum, maximum := supplier.EffectiveRatioBounds(model.GetSupplierOnboarding())
 	common.ApiSuccess(c, struct {
 		*model.Supplier
-		EffectiveRatioMin float64                  `json:"effective_ratio_min"`
-		EffectiveRatioMax float64                  `json:"effective_ratio_max"`
-		Profile           supplier_setting.Profile `json:"profile"`
-	}{&supplier, minimum, maximum, supplier_setting.GetProfile(*supplier.GroupName)})
+		EffectiveRatioMin    float64                  `json:"effective_ratio_min"`
+		EffectiveRatioMax    float64                  `json:"effective_ratio_max"`
+		Profile              supplier_setting.Profile `json:"profile"`
+		SupplierChannelTypes []int                    `json:"supplier_channel_types"`
+	}{
+		Supplier:             &supplier,
+		EffectiveRatioMin:    minimum,
+		EffectiveRatioMax:    maximum,
+		Profile:              supplier_setting.GetProfile(*supplier.GroupName),
+		SupplierChannelTypes: append([]int{}, model.GetSupplierChannelPolicy().Types...),
+	})
 }
 
 func PutSupplierProfile(c *gin.Context) {

@@ -23,7 +23,6 @@ import { Button } from '@/components/ui/button'
 import { getSupplierPrice } from '@/features/pricing/lib/suppliers'
 import type { PricingModel } from '@/features/pricing/types'
 import { toIntlLocale } from '@/i18n/languages'
-import { formatTimestamp } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { resolveLocalizedText } from '@/lib/localized-text'
 import {
@@ -32,6 +31,8 @@ import {
 } from '@/lib/server-error-message'
 
 import { useSupplierPage, useSupplierQuery, useSupplierWrite } from '../api'
+import { formatSupplierTimestamp } from '../lib/date-range'
+import { useSupplierSettings } from '../navigation'
 import type { Price, PriceChange } from '../types'
 import { ConsoleField } from './ConsoleField'
 import { ConsolePage, ConsoleQuery, ConsoleTable } from './ConsoleTable'
@@ -255,6 +256,7 @@ export function PricingEditor(props: { prices: Price[]; disabled: boolean }) {
 
 export function Pricing(props: { disabled: boolean }) {
   const { t, i18n } = useTranslation()
+  const { timeZone } = useSupplierSettings()
   const ratioFormat = new Intl.NumberFormat(
     toIntlLocale(i18n.resolvedLanguage || i18n.language),
     { maximumSignificantDigits: 15 }
@@ -282,7 +284,10 @@ export function Pricing(props: { disabled: boolean }) {
                 id: 'time',
                 header: t('Time'),
                 cell: (row) =>
-                  formatTimestamp(Date.parse(row.created_at) / 1000),
+                  formatSupplierTimestamp(
+                    Date.parse(row.created_at) / 1000,
+                    timeZone
+                  ),
               },
               { id: 'model', header: t('Model'), cell: (row) => row.model },
               {

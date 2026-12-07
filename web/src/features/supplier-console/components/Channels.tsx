@@ -33,15 +33,15 @@ import {
   getServerErrorSources,
 } from '@/lib/server-error-message'
 
-import { useSupplierPage, useSupplierWrite } from '../api'
-import { useSupplierSettings } from '../navigation'
+import { useSupplierIdentity, useSupplierPage, useSupplierWrite } from '../api'
 import type { Channel } from '../types'
 import { ChannelEditor } from './ChannelEditor'
 import { ConsolePage, ConsoleQuery } from './ConsoleTable'
 
 export function Channels(props: { disabled: boolean }) {
   const { t } = useTranslation()
-  const { channelTypes } = useSupplierSettings()
+  const { self } = useSupplierIdentity()
+  const channelTypes = self.data?.supplier_channel_types
   const [page, setPage] = useState(1)
   const [editing, setEditing] = useState<Channel | null>()
   const [deleting, setDeleting] = useState<Channel | null>(null)
@@ -93,7 +93,10 @@ export function Channels(props: { disabled: boolean }) {
 
   return (
     <>
-      <Button disabled={disabled} onClick={() => setEditing(null)}>
+      <Button
+        disabled={disabled || !channelTypes?.length}
+        onClick={() => setEditing(null)}
+      >
         {t('Create Channel')}
       </Button>
       <ConsoleQuery query={channels}>
@@ -205,7 +208,7 @@ export function Channels(props: { disabled: boolean }) {
           />
         )}
       </ConsoleQuery>
-      {editing !== undefined && (
+      {editing !== undefined && channelTypes && (
         <Dialog
           open
           onOpenChange={(open) => {

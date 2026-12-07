@@ -26,9 +26,11 @@ import { Button } from '@/components/ui/button'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatQuotaWithCurrency } from '@/lib/currency'
-import { formatNumber, formatTimestamp } from '@/lib/format'
+import { formatNumber } from '@/lib/format'
 
 import { useSupplierPage, useSupplierQuery, useSupplierWrite } from '../api'
+import { formatSupplierTimestamp } from '../lib/date-range'
+import { useSupplierSettings } from '../navigation'
 import type {
   Balance,
   Daily,
@@ -83,6 +85,7 @@ function WithdrawalStatus(props: { status: string }) {
 
 function Withdrawals(props: { disabled: boolean }) {
   const { t } = useTranslation()
+  const { timeZone } = useSupplierSettings()
   const money = useMoney()
   const [page, setPage] = useState(1)
   const balance = useSupplierQuery<Balance>('/balance')
@@ -114,7 +117,10 @@ function Withdrawals(props: { disabled: boolean }) {
                 id: 'date',
                 header: t('Time'),
                 cell: (row) =>
-                  formatTimestamp(Date.parse(row.created_at) / 1000),
+                  formatSupplierTimestamp(
+                    Date.parse(row.created_at) / 1000,
+                    timeZone
+                  ),
               },
               {
                 id: 'amount',

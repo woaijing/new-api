@@ -35,7 +35,11 @@ export function Overview(props: { supplier: Supplier }) {
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const ratio = new Intl.NumberFormat(locale, { maximumSignificantDigits: 15 })
   const balance = useSupplierQuery<Balance>('/balance')
-  const stats = useSupplierQuery<Items<Stat>>('/stats', supplierWeek(timeZone))
+  const stats = useSupplierQuery<Items<Stat>>(
+    '/stats',
+    timeZone ? supplierWeek(timeZone) : undefined,
+    Boolean(timeZone)
+  )
   return (
     <div className='grid gap-4 md:grid-cols-2'>
       <Card>
@@ -96,29 +100,31 @@ export function Overview(props: { supplier: Supplier }) {
               </dl>
             )}
           </ConsoleQuery>
-          <ConsoleQuery query={stats}>
-            {(data) => {
-              const rows = (data.items ?? []).filter(
-                (row) => row.revenue !== null
-              )
-              return (
-                <dl>
-                  <dt>{t('Revenue this week')}</dt>
-                  <dd>
-                    {rows.length
-                      ? formatQuotaWithCurrency(
-                          rows.reduce(
-                            (sum, row) => sum + (row.revenue ?? 0),
-                            0
-                          ),
-                          { locale }
-                        )
-                      : '—'}
-                  </dd>
-                </dl>
-              )
-            }}
-          </ConsoleQuery>
+          {timeZone && (
+            <ConsoleQuery query={stats}>
+              {(data) => {
+                const rows = (data.items ?? []).filter(
+                  (row) => row.revenue !== null
+                )
+                return (
+                  <dl>
+                    <dt>{t('Revenue this week')}</dt>
+                    <dd>
+                      {rows.length
+                        ? formatQuotaWithCurrency(
+                            rows.reduce(
+                              (sum, row) => sum + (row.revenue ?? 0),
+                              0
+                            ),
+                            { locale }
+                          )
+                        : '—'}
+                    </dd>
+                  </dl>
+                )
+              }}
+            </ConsoleQuery>
+          )}
         </CardContent>
       </Card>
     </div>

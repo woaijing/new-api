@@ -24,14 +24,10 @@ import { CopyButton } from '@/components/copy-button'
 import { Button } from '@/components/ui/button'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatQuotaWithCurrency } from '@/lib/currency'
-import {
-  formatNumber,
-  formatTimestamp,
-  formatTimestampForInput,
-} from '@/lib/format'
+import { formatNumber } from '@/lib/format'
 
 import { useSupplierPage, useSupplierQuery } from '../api'
-import { supplierDateRange } from '../lib/date-range'
+import { formatSupplierTimestamp, supplierDateRange } from '../lib/date-range'
 import { useSupplierSettings } from '../navigation'
 import type { Items, Log, Stat } from '../types'
 import { ConsoleField } from './ConsoleField'
@@ -47,13 +43,19 @@ type Filters = Range & {
 
 function RangeForm(props: {
   logs: boolean
+  timeZone: string
   onApply: (values: Filters) => void
 }) {
   const { t } = useTranslation()
+  const now = Math.floor(Date.now() / 1000)
   const form = useForm({
     defaultValues: {
-      start: formatTimestampForInput(Math.floor(Date.now() / 1000) - 7 * 86400),
-      end: formatTimestampForInput(Math.floor(Date.now() / 1000)),
+      start: formatSupplierTimestamp(
+        now - 7 * 86400,
+        props.timeZone,
+        'YYYY-MM-DDTHH:mm'
+      ),
+      end: formatSupplierTimestamp(now, props.timeZone, 'YYYY-MM-DDTHH:mm'),
       channel_id: '',
       user_id: '',
       model_name: '',
@@ -64,7 +66,11 @@ function RangeForm(props: {
     <form
       className='space-y-3'
       onSubmit={form.handleSubmit((values) => {
-        const range = supplierDateRange(values.start, values.end)
+        const range = supplierDateRange(
+          values.start,
+          values.end,
+          props.timeZone
+        )
         if (!range) {
           form.setError('end', {
             message: t('Select a time range of up to 31 days.'),
@@ -143,6 +149,7 @@ function LogStatus(props: { type: number }) {
 export function Logs() {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const { timeZone } = useSupplierSettings()
   const [page, setPage] = useState(1)
   const [filters, setFilters] = useState<Filters>()
   const logs = useSupplierPage<Log>(
@@ -153,13 +160,17 @@ export function Logs() {
   )
   return (
     <>
-      <RangeForm
-        logs
-        onApply={(values) => {
-          setPage(1)
-          setFilters(values)
-        }}
-      />
+      {timeZone && (
+        <RangeForm
+          key={timeZone}
+          timeZone={timeZone}
+          logs
+          onApply={(values) => {
+            setPage(1)
+            setFilters(values)
+          }}
+        />
+      )}
       {filters && (
         <ConsoleQuery query={logs}>
           {(data) => (
@@ -174,7 +185,8 @@ export function Logs() {
                 {
                   id: 'date',
                   header: t('Time'),
-                  cell: (row) => formatTimestamp(row.created_at),
+                  cell: (row) =>
+                    formatSupplierTimestamp(row.created_at, timeZone),
                 },
                 {
                   id: 'model',
@@ -243,10 +255,20 @@ export function Statistics() {
     const end_timestamp = Math.floor(Date.now() / 1000)
     return { start_timestamp: end_timestamp - 7 * 86400, end_timestamp }
   })
-  const stats = useSupplierQuery<Items<Stat>>('/stats', range)
+  const stats = useSupplierQuery<Items<Stat>>(
+    '/stats',
+    range,
+    Boolean(timeZone)
+  )
+  if (!timeZone) return null
   return (
     <>
-      <RangeForm logs={false} onApply={setRange} />
+      <RangeForm
+        key={timeZone}
+        timeZone={timeZone}
+        logs={false}
+        onApply={setRange}
+      />
       <ConsoleQuery query={stats}>
         {(data) => (
           <ConsoleTable
