@@ -35,6 +35,7 @@ import { parseTags } from '../lib/filters'
 import type { PricingModel } from '../types'
 import { CachedPriceCell } from './cached-price-cell'
 import { ModelBillingModeBadge } from './model-billing-mode-badge'
+import { ModelCompareToggle } from './model-compare-toggle'
 import { ModelPriceCell, type ModelPriceCellOptions } from './model-price-cell'
 import { SupplierPriceSummary } from './supplier-price-summary'
 
@@ -102,6 +103,13 @@ export function usePricingColumns(
         <ModelBillingModeBadge model={row.original} className='-ml-1.5' />
       ),
       size: 110,
+      enableSorting: false,
+    },
+
+    {
+      id: 'compare',
+      header: t('Model comparison'),
+      cell: ({ row }) => <ModelCompareToggle model={row.original.model_name} />,
       enableSorting: false,
     },
 

@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery } from '@tanstack/react-query'
+import { queryOptions, useQuery } from '@tanstack/react-query'
 
 import { parseUserSettings } from '@/features/profile/lib/format'
 import { api } from '@/lib/api'
@@ -43,9 +43,8 @@ type ModelUptimeResponse = {
   }
 }
 
-export function useModelUptime(model: string) {
-  const userId = useAuthStore((state) => state.auth.user?.id)
-  return useQuery({
+export function modelUptimeQuery(model: string, userId: number | undefined) {
+  return queryOptions({
     queryKey: ['pricing', 'uptime', userId, model, 30],
     queryFn: async ({ signal }) => {
       const response = await api.get<ModelUptimeResponse>(
@@ -62,8 +61,31 @@ export function useModelUptime(model: string) {
   })
 }
 
+export function useModelUptime(model: string) {
+  const userId = useAuthStore((state) => state.auth.user?.id)
+  return useQuery(modelUptimeQuery(model, userId))
+}
+
 type ModelSupplierStatsResponse = Omit<SupplierStatsResponse, 'data'> & {
   data: Record<string, SupplierStats & { cache_hit_rate?: number | null }>
+}
+
+export function modelSupplierStatsQuery(
+  model: string,
+  userId: number | undefined,
+  disabled: Record<string, string[]> | undefined,
+  enabled = true
+) {
+  const disabledForModel =
+    disabled && Object.hasOwn(disabled, model) ? disabled[model] : []
+  return queryOptions<ModelSupplierStatsResponse>({
+    queryKey: ['pricing', 'supplier-stats', userId, model, disabledForModel],
+    queryFn: ({ signal }) => getSupplierStats(model, signal),
+    enabled,
+    staleTime: 60_000,
+    retry: false,
+    meta: { errorToast: false },
+  })
 }
 
 export function useModelSupplierStats(model: string, enabled: boolean) {
@@ -72,14 +94,5 @@ export function useModelSupplierStats(model: string, enabled: boolean) {
   const disabled = parseUserSettings(
     typeof setting === 'string' ? setting : undefined
   )?.disabled_suppliers
-  const disabledForModel =
-    disabled && Object.hasOwn(disabled, model) ? disabled[model] : []
-  return useQuery<ModelSupplierStatsResponse>({
-    queryKey: ['pricing', 'supplier-stats', userId, model, disabledForModel],
-    queryFn: ({ signal }) => getSupplierStats(model, signal),
-    enabled,
-    staleTime: 60_000,
-    retry: false,
-    meta: { errorToast: false },
-  })
+  return useQuery(modelSupplierStatsQuery(model, userId, disabled, enabled))
 }

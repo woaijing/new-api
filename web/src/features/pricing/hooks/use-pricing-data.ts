@@ -28,7 +28,7 @@ import { getModelSuppliers } from '../lib/suppliers'
 export function usePricingData(enabled = true) {
   const { status } = useStatus()
 
-  const { data, isLoading, error, refetch } = useQuery({
+  const { data, isLoading, isSuccess, isFetching, error, refetch } = useQuery({
     queryKey: ['pricing'],
     queryFn: async () => requireServerSuccess(await getPricing()),
     staleTime: 5 * 60 * 1000,
@@ -82,6 +82,7 @@ export function usePricingData(enabled = true) {
     autoGroups: data?.auto_groups ?? [],
     modelOrder: data?.model_order,
     isLoading,
+    catalogReady: isSuccess && !isFetching,
     error,
     refetch,
     priceRate,

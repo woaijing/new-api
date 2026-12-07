@@ -27,6 +27,7 @@ import { PageTransition } from '@/components/page-transition'
 import { EmptyState } from './components/empty-state'
 import { LoadingSkeleton } from './components/loading-skeleton'
 import { ModelCardGrid } from './components/model-card-grid'
+import { ModelCompareBar } from './components/model-compare-bar'
 import { PricingSidebar } from './components/pricing-sidebar'
 import { PricingTable } from './components/pricing-table'
 import { PricingToolbar } from './components/pricing-toolbar'
@@ -34,6 +35,7 @@ import { SearchBar } from './components/search-bar'
 import { VIEW_MODES } from './constants'
 import { useFilters, type FilterState } from './hooks/use-filters'
 import { usePricingData } from './hooks/use-pricing-data'
+import { usePruneModelComparison } from './hooks/use-prune-model-comparison'
 import { useSupplierPreference } from './hooks/use-supplier-preference'
 import type { PricingModel } from './types'
 
@@ -65,6 +67,7 @@ export function ModelCatalog(props: ModelCatalogProps) {
 
   const {
     models: catalogModels,
+    catalogReady,
     vendors,
     suppliers,
     groupRatio,
@@ -78,6 +81,8 @@ export function ModelCatalog(props: ModelCatalogProps) {
     priceRate,
     usdExchangeRate,
   } = usePricingData()
+
+  usePruneModelComparison(catalogModels, catalogReady)
 
   const models = useMemo(() => {
     if (!fixedSupplier) return catalogModels
@@ -365,6 +370,10 @@ export function ModelCatalog(props: ModelCatalogProps) {
     return (
       <section aria-labelledby='supplier-models' className='border-t pt-6'>
         {content}
+        <ModelCompareBar
+          tokenUnit={tokenUnit}
+          rechargePrice={showRechargePrice}
+        />
       </section>
     )
   }
@@ -389,6 +398,10 @@ export function ModelCatalog(props: ModelCatalogProps) {
       <PageTransition className='relative mx-auto w-full max-w-[1800px] px-3 pt-16 pb-8 sm:px-6 sm:pt-20 sm:pb-10 xl:px-8'>
         {content}
       </PageTransition>
+      <ModelCompareBar
+        tokenUnit={tokenUnit}
+        rechargePrice={showRechargePrice}
+      />
     </div>
   )
 }
