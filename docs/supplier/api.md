@@ -40,3 +40,23 @@
 ## 路由约定
 
 `service.supplierDisabled(c, modelName, group)` 是按请求排除分组的入口，后续用户拉黑过滤可在这里加入。暂停集合由 `model.SupplierGroupSuspended(group)` 提供原子快照。固定分组、自动分组和亲和选择经过该过滤，显式渠道绑定另外核对渠道分组。暂停后本节点在写接口返回前发布快照，其他节点走现有选项同步通知及周期刷新。刷新失败时继续使用上次成功加载的快照。已有上游任务由后台轮询继续收尾。
+
+## 供应商渠道
+
+渠道接口沿用本人资料的令牌权限。读取要求 `profile:read`，允许暂停的供应商读取。新建、编辑、删除、测试和启停要求 `profile:write`，且供应商状态必须为 `active`。找不到当前供应商名下的指定渠道时返回 404。
+
+| 方法 | 路径 | 请求及返回 |
+| --- | --- | --- |
+| GET | `/api/supplier/channels` | 按渠道 ID 降序分页，支持 `p` 和 `page_size`。 |
+| POST | `/api/supplier/channels` | 新建停用渠道，返回所建渠道。名称、类型、地址、密钥、模型列表必填。 |
+| GET、PUT、DELETE | `/api/supplier/channels/:id` | 获取、部分更新、删除。 |
+| POST | `/api/supplier/channels/:id/test` | 发送实际探测请求。可选 `model` 默认为第一个模型。 |
+| POST | `/api/supplier/channels/:id/enable` | 对当前配置发起实际探测，成功后启用。可选 `model`。 |
+| POST | `/api/supplier/channels/:id/disable` | 停用渠道。 |
+| GET | `/api/supplier/channels/:id/models` | 使用已保存的地址和密钥获取上游模型 ID。 |
+
+写入字段允许 `name`、`type`、`base_url`、`key`、`models`（逗号分隔）、`model_mapping`（JSON 对象字符串）、`response_header_timeout`、`attempt_timeout`（秒）、`priority`、`weight`。其他字段返回 400。省略密钥时保留原值。修改地址、密钥或类型后须重新启用。站方渠道响应增加 `supplier_id`、`supplier_display_name`。站方停用会置位 `supplier_admin_disabled`。站方解除停用后，供应商仍须调用启用接口通过探测。
+
+全局选项 `supplier_setting.channels` 接受 JSON 对象字符串。默认 `max_channels: 50`、`writes_per_minute: 30`、`types: [1, 14, 24]`（OpenAI、Anthropic、Gemini）、`allow_http: false`、`exempt_hosts: []`。豁免名单按主机精确匹配，仅豁免 IP 地址限制。超过写入限额返回 429 和 `SUPPLIER_RATE_LIMITED`。渠道满额、探测后配置变化及站方停用返回 409。上游失败返回 502 和 `SUPPLIER_UPSTREAM_FAILED`，探测的 `detail` 仅包含受控错误摘要。
+
+供应商写入在两秒窗口内合并发送渠道同步通知。应用节点通过现有的渠道同步任务重载，禁用和删除时写入节点先移除本地选路项。重载查询失败时保留上一次成功加载的快照并重试。

@@ -104,6 +104,12 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if channel.SupplierID != nil {
+		if testModel == "" {
+			testModel, _, _ = strings.Cut(channel.Models, ",")
+		}
+		return testResult{localErr: probeSupplierChannel(ctx, channel, testModel)}
+	}
 	tik := time.Now()
 	var unsupportedTestChannelTypes = []int{
 		constant.ChannelTypeMidjourney,

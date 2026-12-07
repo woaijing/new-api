@@ -71,6 +71,9 @@ func parseStatusFilter(statusParam string) int {
 }
 
 func clearChannelInfo(channel *model.Channel) {
+	if channel.SupplierID != nil {
+		channel.Key = ""
+	}
 	channel.BalanceDetail = channel.GetBalanceDetail()
 	if channel.ChannelInfo.IsMultiKey {
 		channel.ChannelInfo.MultiKeyDisabledReason = nil
@@ -292,6 +295,8 @@ func GetAllChannels(c *gin.Context) {
 		clearChannelInfo(datum)
 	}
 
+	populateChannelSupplierNames(channelData)
+
 	countQuery := buildChannelListQuery(groupFilter, statusFilter, -1)
 	var results []struct {
 		Type  int64
@@ -363,6 +368,10 @@ func FetchUpstreamModels(c *gin.Context) {
 		return
 	}
 
+	if channel.SupplierID != nil {
+		writeSupplierUpstreamModels(c, channel)
+		return
+	}
 	ids, err := fetchChannelUpstreamModelIDs(channel)
 	if err != nil {
 		common.ApiErrorT(c, "Failed to fetch models: {{error}}", map[string]any{"error": err.Error()})
@@ -486,6 +495,7 @@ func SearchChannels(c *gin.Context) {
 	for _, datum := range pagedData {
 		clearChannelInfo(datum)
 	}
+	populateChannelSupplierNames(pagedData)
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -512,6 +522,7 @@ func GetChannel(c *gin.Context) {
 	}
 	if channel != nil {
 		clearChannelInfo(channel)
+		populateChannelSupplierNames([]*model.Channel{channel})
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -538,6 +549,11 @@ func GetChannelKey(c *gin.Context) {
 	}
 	if err != nil {
 		writeSecurityOperationError(c, err)
+		return
+	}
+
+	if channel.SupplierID != nil {
+		supplierError(c, model.ErrSupplierForbidden)
 		return
 	}
 
@@ -842,6 +858,10 @@ func AddChannel(c *gin.Context) {
 		addChannelRequest.Channel.Type == constant.ChannelTypeTaskPlugin &&
 		(addChannelRequest.Channel.BaseURL == nil || strings.TrimSpace(*addChannelRequest.Channel.BaseURL) == "")
 	// 使用统一的校验函数
+	if addChannelRequest.Channel != nil {
+		addChannelRequest.Channel.SupplierID = nil
+		addChannelRequest.Channel.SupplierAdminDisabled = false
+	}
 	if err := validateChannel(addChannelRequest.Channel, true); err != nil {
 		common.ApiError(c, err)
 		return
@@ -1259,6 +1279,12 @@ func UpdateChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if originChannel.SupplierID != nil {
+		updateSupplierChannelAsAdmin(c, originChannel, rawBody, requestData)
+		return
+	}
+	channel.SupplierID = nil
+	channel.SupplierAdminDisabled = false
 	originProxy := originChannel.GetSetting().Proxy
 	proxyChanged := false
 	_, settingProvided := requestData["setting"]
@@ -1499,7 +1525,7 @@ func UpdateChannelStatus(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	changed := model.UpdateChannelStatus(id, "", req.Status, "manual operation")
+	changed := updateManagedChannelStatus(id, req.Status, "manual operation")
 	if changed {
 		model.InitChannelCache()
 		if req.Status != common.ChannelStatusEnabled {
@@ -1527,7 +1553,7 @@ func BatchUpdateChannelStatus(c *gin.Context) {
 	changedCount := 0
 	var disabledIDs []int
 	for _, id := range req.Ids {
-		if model.UpdateChannelStatus(id, "", req.Status, "manual batch operation") {
+		if updateManagedChannelStatus(id, req.Status, "manual batch operation") {
 			changedCount++
 			if req.Status != common.ChannelStatusEnabled {
 				disabledIDs = append(disabledIDs, id)
@@ -1841,6 +1867,11 @@ func CopyChannel(c *gin.Context) {
 	if (origin.Type == constant.ChannelTypeTaskPlugin || len(origin.GetSetting().TaskPluginBindings()) > 0) &&
 		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
 		c.JSON(http.StatusOK, gin.H{"success": false, "message": "task plugin channels require the task_plugin.bind permission"})
+		return
+	}
+
+	if origin.SupplierID != nil {
+		supplierError(c, model.ErrSupplierForbidden)
 		return
 	}
 

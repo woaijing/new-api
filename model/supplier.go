@@ -42,6 +42,9 @@ type Supplier struct {
 	RatioMax        *float64   `json:"ratio_max"`
 	CreatedAt       time.Time  `json:"created_at"`
 	UpdatedAt       time.Time  `json:"updated_at"`
+
+	ChannelWriteMinute int64 `json:"-" gorm:"default:0"`
+	ChannelWriteCount  int   `json:"-" gorm:"default:0"`
 }
 
 func FindSupplierByUser(userID int) (*Supplier, error) {

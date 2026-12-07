@@ -60,11 +60,29 @@ type Channel struct {
 
 	OtherSettings string `json:"settings" gorm:"column:settings"` // 其他设置，存储azure版本等不需要检索的信息，详见dto.ChannelOtherSettings
 
+	SupplierID            *int   `json:"supplier_id,omitempty" gorm:"index"`
+	SupplierDisplayName   string `json:"supplier_display_name,omitempty" gorm:"-"`
+	SupplierAdminDisabled bool   `json:"supplier_admin_disabled,omitempty"`
+	SupplierRevision      int64  `json:"-" gorm:"default:0"`
+
 	// cache info
 	Keys []string `json:"-" gorm:"-"`
 	// BalanceDetail is the last balance query in channel responses; see
 	// GetBalanceDetail.
 	BalanceDetail *ChannelBalanceDetail `json:"balance_detail,omitempty" gorm:"-"`
+}
+
+// MarshalJSON excludes the write-only supplier credential even when a caller
+// fetched the complete channel row for an administrative operation.
+func (channel Channel) MarshalJSON() ([]byte, error) {
+	type channelJSON Channel
+	if channel.SupplierID == nil {
+		return common.Marshal(channelJSON(channel))
+	}
+	return common.Marshal(struct {
+		channelJSON
+		Key *string `json:"key,omitempty"`
+	}{channelJSON: channelJSON(channel)})
 }
 
 const ChannelStatusReasonAllKeysDisabled = "All keys are disabled"
@@ -885,7 +903,7 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 
 	if common.MemoryCacheEnabled {
 		channelCache, _ := CacheGetChannel(channelId)
-		if channelCache == nil {
+		if channelCache == nil || channelCache.SupplierID != nil {
 			return false
 		}
 		// A request failure must not replace an admin's manual disable;
@@ -924,6 +942,9 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 	// stored row, keeping what another writer stores in other_info meanwhile.
 	written, err := UpdateChannelOtherInfo(channelId, func(channel *Channel) (map[string]any, error) {
 		shouldUpdateAbilities = false
+		if channel.SupplierID != nil {
+			return nil, nil
+		}
 		// Check the stored row too, since this node's cache may be stale.
 		if status == common.ChannelStatusAutoDisabled && channel.Status == common.ChannelStatusManuallyDisabled {
 			return nil, nil
@@ -1291,7 +1312,7 @@ func BatchSetChannelTag(ids []int, tag *string) error {
 	}
 
 	// 更新标签
-	err := tx.Model(&Channel{}).Where("id in (?)", ids).Update("tag", tag).Error
+	err := tx.Model(&Channel{}).Where("supplier_id IS NULL AND id in (?)", ids).Update("tag", tag).Error
 	if err != nil {
 		tx.Rollback()
 		return err
@@ -1299,7 +1320,7 @@ func BatchSetChannelTag(ids []int, tag *string) error {
 
 	// Read our uncommitted tag changes before rebuilding abilities.
 	var channels []*Channel
-	err = tx.Where("id in (?)", ids).Find(&channels).Error
+	err = tx.Where("supplier_id IS NULL AND id in (?)", ids).Find(&channels).Error
 	if err != nil {
 		tx.Rollback()
 		return err

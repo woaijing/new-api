@@ -367,7 +367,7 @@ func sendFetchModelsRequest(method string, requestURL string, channel *model.Cha
 		}
 	}
 	setting := channel.GetSetting()
-	client, err := service.GetHttpClientWithProxySettings(setting.Proxy, setting)
+	client, err := service.GetChannelHTTPClient(channel.SupplierID != nil, setting)
 	if err != nil {
 		return nil, err
 	}
@@ -375,6 +375,19 @@ func sendFetchModelsRequest(method string, requestURL string, channel *model.Cha
 }
 
 func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
+	models, err := fetchChannelUpstreamModelIDsRaw(channel)
+	if channel.SupplierID == nil {
+		return models, err
+	}
+	if err != nil {
+		return nil, fmt.Errorf("supplier upstream model list failed")
+	}
+	return slices.DeleteFunc(models, func(name string) bool {
+		return strings.Contains(name, channel.Key) || strings.Contains(name, "[REDACTED]")
+	}), nil
+}
+
+func fetchChannelUpstreamModelIDsRaw(channel *model.Channel) ([]string, error) {
 	if channel.Type == constant.ChannelTypeTaskPlugin {
 		plugin, ok := jsplugin.DefaultRegistry.Get(channel.GetSetting().TaskPluginKey)
 		if !ok {
@@ -407,7 +420,7 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 			return nil, fmt.Errorf("failed to get channel key: %w", apiErr)
 		}
 		key = strings.TrimSpace(key)
-		models, err := gemini.FetchGeminiModels(baseURL, key, channel.GetSetting())
+		models, err := gemini.FetchGeminiModelsWithChannel(baseURL, key, channel.GetSetting(), channel.SupplierID != nil)
 		if err != nil {
 			return nil, err
 		}
@@ -573,7 +586,7 @@ func pluginKeyIndex(channel *model.Channel, key string) int {
 // channel's proxy and TLS setting. The caller closes the response body.
 func sendChannelRequest(channel *model.Channel, request *http.Request) (*http.Response, error) {
 	setting := channel.GetSetting()
-	client, err := service.GetHttpClientWithProxySettings(setting.Proxy, setting)
+	client, err := service.GetChannelHTTPClient(channel.SupplierID != nil, setting)
 	if err != nil {
 		return nil, err
 	}
