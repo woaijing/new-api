@@ -1525,7 +1525,7 @@ func UpdateChannelStatus(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	changed := updateManagedChannelStatus(id, req.Status, "manual operation")
+	changed, supplierEnableRequired := updateManagedChannelStatus(id, req.Status, "manual operation")
 	if changed {
 		model.InitChannelCache()
 		if req.Status != common.ChannelStatusEnabled {
@@ -1537,11 +1537,11 @@ func UpdateChannelStatus(c *gin.Context) {
 		"status":  req.Status,
 		"changed": changed,
 	})
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data":    changed,
-	})
+	response := gin.H{"success": true, "message": "", "data": changed}
+	if supplierEnableRequired {
+		response["supplier_enable_required"] = true
+	}
+	c.JSON(http.StatusOK, response)
 }
 
 func BatchUpdateChannelStatus(c *gin.Context) {
@@ -1553,7 +1553,7 @@ func BatchUpdateChannelStatus(c *gin.Context) {
 	changedCount := 0
 	var disabledIDs []int
 	for _, id := range req.Ids {
-		if updateManagedChannelStatus(id, req.Status, "manual batch operation") {
+		if changed, _ := updateManagedChannelStatus(id, req.Status, "manual batch operation"); changed {
 			changedCount++
 			if req.Status != common.ChannelStatusEnabled {
 				disabledIDs = append(disabledIDs, id)

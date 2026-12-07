@@ -35,17 +35,27 @@ source "$SEED_ENV"
 cd ..
 ```
 
-脚本重复执行会复用同名夹具和密钥，补足钱包并恢复种子配置中的选项和渠道配置。保留 `t23.env`，PAT 明文只在创建时返回。脚本写入的 `*_ACCESS` 是短期控制台 JWT，`*_COOKIE` 是刷新 Cookie 文件。在各段开始前如已过期，重新登录并更新对应 JWT；可从隔离浏览器会话获取，或在终端运行下方 `dashboard_login`。故障试验期间保留现有余额，避免重跑种子时补足额度。
+脚本重复执行会复用同名夹具和密钥，补足钱包并恢复种子配置中的选项和渠道配置。保留 `t23.env`，PAT 明文只在创建时返回。脚本写入的 `*_ACCESS` 是短期控制台 JWT，`*_COOKIE` 是刷新 Cookie 文件。日常加载只执行 `source "$SEED_ENV"`。每次加载时重复登录会新增会话并触发 `AUTH_SESSION_LIMIT`。故障试验期间保留现有余额，避免为刷新凭证重跑种子。
+
+JWT 到期后，在当前 Bash 会话单独执行以下刷新步骤，并选择本轮需要的角色。刷新会更新 Cookie 文件，后续用其中最新的 Cookie。启用安全 Cookie 时，`AUTH_BASE` 用登录时的同一 HTTPS 入口及受信任 Origin。刷新 Cookie 也过期或被撤销时，从隔离浏览器会话退出旧会话后重新登录一次，或在终端重新登录该角色并更新其 Cookie 文件与 JWT。若达到会话上限，先通过已有会话撤销不用的测试会话。
+
+```bash
+AUTH_BASE="${AUTH_BASE:-$A}"
+dashboard_refresh() {
+  curl -fsS -X POST -b "$1" -c "$1" -H "Origin: $AUTH_BASE" \
+    "$AUTH_BASE/api/user/auth/refresh" | jq -er '.data.access_token'
+}
+if token=$(dashboard_refresh "$ROOT_COOKIE"); then ROOT_ACCESS=$token; fi
+if token=$(dashboard_refresh "$USER_COOKIE"); then USER_ACCESS=$token; fi
+if token=$(dashboard_refresh "$SUPPLIER_COOKIE"); then SUPPLIER_ACCESS=$token; fi
+if token=$(dashboard_refresh "$SUB_COOKIE"); then SUB_ACCESS=$token; fi
+unset token
+```
 
 定义 `PG_DSN`、`LOG_PG_DSN`、`REDIS_URL` 为服务器可访问的隔离依赖地址。同库时两个 PostgreSQL URL 相同。回归测试另用空库 `TEST_POSTGRES_DSN`、`TEST_PERF_POSTGRES_DSN`（URL 形式，不设 search_path），`TEST_HOTPATH_REDIS_ADDR` 指向可清理的专用 Redis。业务验证库启用 `shared_preload_libraries=pg_stat_statements` 后启动 PostgreSQL，执行 `psql "$PG_DSN" -c 'CREATE EXTENSION IF NOT EXISTS pg_stat_statements'`。收集累计差值，保留历史统计。从主机使用 `psql`、`redis-cli`、`websocat`，或配置等效的容器客户端。Docker Compose 默认未发布数据库与 Redis 端口。
 
 ```bash
 jq -nc --arg model "$MODEL" '{model:$model,messages:[{role:"user",content:"ping"}]}' > request.json
-dashboard_login() {
-  jq -nc --arg u "$1" --arg p "$2" '{username:$u,password:$p}' |
-    curl -fsS -X POST -c "$3" -H 'Content-Type: application/json' --data-binary @- "$A/api/user/login" |
-    jq -er '.data.access_token'
-}
 root_api() {
   curl -fsS -H "Authorization: Bearer $ROOT_ACCESS" -H "New-Api-User: $ROOT_ID" "$@"
 }
@@ -53,7 +63,8 @@ mock_set() { curl -fsS -X PUT --json "$2" "$MOCK/_admin/s/$1"; }
 mock_stats() { curl -fsS "$MOCK/_admin/s/$1/stats"; }
 mock_reset() { curl -fsS -X DELETE "$MOCK/_admin/s/$1/stats"; }
 # 模型端点按身份计数。PUT 替换行为，DELETE 只清计数。
-# status_count 为 0 时返回成功。stall_after 从 1 开始，每次等待客户端取消。
+# status_count 为 0 时不触发该故障。需持续失败时设为大于本轮请求数的值。
+# 例如 {"status":503,"status_count":1000000}。stall_after 从 1 开始，每次等待客户端取消。
 # 示例 mock_set "$PRIMARY_MOCK" '{"status":429,"status_count":1}'
 relay() {
   curl -sS --max-time 20 -D "$3.headers" -o "$3.json" -w '%{http_code} %{time_starttransfer} %{time_total}\n' \
@@ -508,13 +519,10 @@ mock_stats "$MULTI_MOCK"
 
 ## SV17 供应商入驻、渠道探测与实际转发
 
-**前置** 用两个健康节点、隔离库和默认行为的假上游。首次执行用尚无供应商申请的空库。以下各节沿用 SV01 前定义的变量和函数，短期 JWT 过期后用 `dashboard_login` 刷新。T23 的 `SUPPLIER` 仍指原站方分组，新的入驻供应商用 `SUPPLIER_GROUP`。
+**前置** 用两个健康节点、隔离库和默认行为的假上游。首次执行用尚无供应商申请的空库。以下各节沿用 SV01 前定义的变量和函数，短期 JWT 过期后执行开头的独立刷新步骤。T23 的 `SUPPLIER` 仍指原站方分组，新的入驻供应商用 `SUPPLIER_GROUP`。
 
 ```bash
-GATEWAY="$A" MOCK_BASE=http://mock:9000 SEED_ENV="$SEED_ENV" \
-  CONFIRM_TEST_PAYMENT_TERMS=yes ROOT_PASSWORD="$ROOT_PASSWORD" TEST_PASSWORD="$TEST_PASSWORD" \
-  bash deploy/testkit/seed.sh
-source "$SEED_ENV"
+# 沿用清单开头生成并加载的夹具。
 sup_api() {
   curl -fsS -H "Authorization: Bearer $SUPPLIER_ACCESS" -H "New-Api-User: $SUPPLIER_USER_ID" "$@"
 }
@@ -530,7 +538,22 @@ sup_path="/api/supplier/channels/$SUPPLIER_CHANNEL_ID"
 admin_sup="$A/api/admin/suppliers/$SUPPLIER_ID"
 sup_api "$A/api/supplier/self" | jq -e --arg g "$SUPPLIER_GROUP" '.data.status == "active" and .data.group_name == $g'
 root_api "$admin_sup" | jq -e --argjson u "$SUPPLIER_USER_ID" '.data.user_id == $u and .data.status == "active"'
+wait_supplier_route() {
+  local node=$1 key=$2 expected=$3 result deadline=$((SECONDS + 20))
+  while (( SECONDS < deadline )); do
+    result=$(relay "$node" "$key" supplier-wait) || return
+    if [[ $result == "$expected "* ]]; then
+      printf '%s %s\n' "$node" "$result"
+      return 0
+    fi
+    sleep 1
+  done
+  printf 'Timed out waiting for HTTP %s from %s\n' "$expected" "$node" >&2
+  return 1
+}
 mock_set "$SUPPLIER_MOCK" '{}'
+wait_supplier_route "$A" "$SUPPLIER_KEY" 200 &&
+  wait_supplier_route "$B" "$SUPPLIER_KEY" 200 || exit 1
 mock_reset "$SUPPLIER_MOCK"
 result=$(relay "$A" "$SUPPLIER_KEY" sv17)
 printf '%s\n' "$result"
@@ -538,7 +561,7 @@ printf '%s\n' "$result"
 mock_stats "$SUPPLIER_MOCK" | jq -e '.by_path["/v1/chat/completions"] == 1'
 ```
 
-再次执行同一段种子命令，对比两次输出的夹具 ID 和同一比对窗口的对象数。用浏览器以 `SUPPLIER_USER` 登录 `/supplier/overview`、`/supplier/channels`，确认本人资料和启用状态。另用一个普通测试账号在申请页提交，管理员在 `/suppliers-admin` 驳回后重提，先用 `GROUP` 复验重名冲突，再用自动分组批准。该账号新建临时渠道时使用 `$MOCK_BASE/s/$SUPPLIER_MOCK` 与 `$SUPPLIER_MOCK_KEY`。确认初始停用，将该假身份设置为持续返回 503，启用探测失败后仍停用，恢复为 `{}` 再启用。测试结束删除临时渠道，避免影响其他项目。用只读与无读权限的管理员分别检查列表、写按钮、侧栏和直达 `/403`。在 `/system-settings/billing/suppliers` 保存两组抽成与倍率设置并刷新，随后恢复。
+仅在专门验证重复播种时再次运行开头的种子命令，对比两次夹具 ID 和对象数。启用后用上述有界轮询等各节点可路由，实测约 4 秒。用浏览器以 `SUPPLIER_USER` 登录 `/supplier/overview`、`/supplier/channels`，确认本人资料和启用状态。另用一个普通测试账号在申请页提交，管理员在 `/suppliers-admin` 驳回后重提，先用 `GROUP` 复验重名冲突，再用自动分组批准。该账号新建临时渠道时使用 `$MOCK_BASE/s/$SUPPLIER_MOCK` 与 `$SUPPLIER_MOCK_KEY`。确认初始停用，将该假身份设置为持续返回 503，启用探测失败后仍停用，恢复为 `{}` 再启用。测试结束删除临时渠道，避免影响其他项目。用只读与无读权限的管理员分别检查列表、写按钮、侧栏和直达 `/403`。在 `/system-settings/billing/suppliers` 保存两组抽成与倍率设置并刷新，随后恢复。
 
 **通过** 首次种子申请、批准、探测并启用，重复执行复用相同 ID，正常转发返回 200 且计数加一。权限、重提和探测失败符合上述结果。
 
@@ -599,7 +622,7 @@ check_charge() {
   jq -e '.code == "SUPPLIER_INVALID"' sv18-invalid.json
   test "$(quote_ratio "$A")" = 1.5
   sup_api "$A/api/supplier/pricing/history" | jq -e --arg m "$MODEL" '
-    any(.data.items[]; .model_name == $m and .new_ratio == 1.5)'
+    any(.data.items[]; .model == $m and .new_ratio == 1.5)'
 )
 ```
 
@@ -640,18 +663,23 @@ check_supplier_route "$SUPPLIER_KEY"
 supplier_channel_state 2
 sup_status sv19-enable.json -X POST "$A$sup_path/enable"
 check_supplier_route "$SUPPLIER_KEY"
-supplier_channel_state 1
+root_api -X POST --json '{"status":1}' "$A/api/channel/$SUPPLIER_CHANNEL_ID/status" |
+  jq -e '.success and .supplier_enable_required'
 sup_api -X POST "$A$sup_path/enable" | jq -e '.data.status == 1'
+wait_supplier_route "$A" "$SUPPLIER_KEY" 200 &&
+  wait_supplier_route "$B" "$SUPPLIER_KEY" 200 || exit 1
 check_supplier_route "$SUPPLIER_KEY"
 
 block_supplier_user
-check_supplier_route "$SUPPLIER_KEY"
+wait_supplier_route "$A" "$SUPPLIER_KEY" 403 &&
+  wait_supplier_route "$B" "$SUPPLIER_KEY" 403 || exit 1
 check_supplier_route "$SUPPLIER_OTHER_KEY"
 unblock_supplier_user
-check_supplier_route "$SUPPLIER_KEY"
+wait_supplier_route "$A" "$SUPPLIER_KEY" 200 &&
+  wait_supplier_route "$B" "$SUPPLIER_KEY" 200 || exit 1
 ```
 
-每次变更先测 A，再逐秒重做 B 的请求，记录首次达到新状态的时间。暂停和拉黑后，受影响请求应返回 403。停渠后检查错误与假上游零命中，供应商自行启用应返回 409。B 的配置轮询或缓存刷新可晚于 A，依据 README 的同步周期判定并记录首读。管理员列表中的解除记录须消失，暂停账号的写按钮须禁用。观察同一两秒批次连续两次修改渠道优先级后，每节点的 Channels 主题只重载一次，并看到最终值。
+每次变更先测 A，再逐秒重做 B 的请求，记录首次达到新状态的时间。暂停和拉黑后，受影响请求应返回 403。停渠后检查错误与假上游零命中，供应商自行启用应返回 409。B 的配置轮询或缓存刷新可晚于 A，记录首次命中新状态的时刻，并核对 `supplier_user_blocks` 主题修订。管理员列表中的解除记录须消失，暂停账号的写按钮须禁用。观察同一两秒批次连续两次修改渠道优先级后，每节点的 Channels 主题只重载一次，并看到最终值。
 
 ```bash
 root_api "$B/api/system-info/sync"
@@ -669,7 +697,7 @@ TEST_POSTGRES_DSN="$TEST_POSTGRES_DSN" TEST_PERF_POSTGRES_DSN="$TEST_PERF_POSTGR
 TEST_HOTPATH_REDIS_ADDR="$TEST_HOTPATH_REDIS_ADDR" go test -count=1 -v ./e2e/hotpath
 ```
 
-**失败先查** 各节点 Channels 和 Options 的修订、黑名单同步时间、是否存在同组其他渠道，以及 Redis 和 PostgreSQL 可用性。异常退出后先恢复供应商、渠道和拉黑状态。
+**失败先查** 各节点 Channels、Options 和 `supplier_user_blocks` 的修订、是否存在同组其他渠道，以及 Redis 和 PostgreSQL 可用性。异常退出后先恢复供应商、渠道和拉黑状态。
 
 ## SV20 日汇总、周账单、冻结与提现
 
@@ -693,9 +721,10 @@ WHERE supplier_id = :sid ORDER BY id DESC LIMIT 10;
 SQL
 ```
 
-测试使用过去日期和显式 `now` 验证两节点抢跑、周账单封账、上一周仍冻结、再过周界后才可提现，以及迟到退款进入后续账单与原账单不变。部署上另从日志库选一个已结束且未封账的日 `RECALC_DAY`。手工重算两次，核对日表金额相同。将 `general_setting.site_timezone` 从当前值改为 `America/New_York`，对照两个节点的同一日志区间及已汇总日。冻结与过渡日的跨界结果由上述显式时间夹具核对，部署实际日切后复检查询。另选一已封账日发相同重算，预期拒绝。
+测试使用过去日期和显式 `now` 验证两节点抢跑、周账单封账、上一周仍冻结、再过周界后才可提现，以及迟到退款进入后续账单与原账单不变。部署上将 `RECALC_DAY` 设为站点时区的昨天，确认日志库有当天样本且该日未封账。当天的账务窗口仍开放，重算接口只接受已经结束的日期，因此当天会被拒绝。手工重算两次，核对日表金额相同。将 `general_setting.site_timezone` 从当前值改为 `America/New_York`，对照两个节点的同一日志区间及已汇总日。冻结与过渡日的跨界结果由上述显式时间夹具核对，部署实际日切后复检查询。另选一已封账日发相同重算，预期拒绝。
 
 ```bash
+RECALC_DAY=$(TZ="$SITE_TIMEZONE" date -d yesterday +%F) # SITE_TIMEZONE 取当前站点时区
 root_api --json "$(jq -nc --arg date "$RECALC_DAY" '{date:$date}')" \
   "$A/api/admin/suppliers/usage/recalculate" | jq -e '.success'
 psql "$PG_DSN" -X -v ON_ERROR_STOP=1 -v sid="$SUPPLIER_ID" <<'SQL'
@@ -703,7 +732,9 @@ SELECT day, model_name, sum(income_quota) FROM supplier_usage_daily
 WHERE supplier_id = :sid GROUP BY day, model_name ORDER BY day, model_name;
 SQL
 
-root_api --json '{"quota":100,"reason":"SV20 test credit"}' "$admin_sup/adjustments" | jq -e '.success'
+adjustment_key="sv20-adjust-$(date +%s)"
+root_api -H "Idempotency-Key: $adjustment_key" \
+  --json '{"quota":100,"reason":"SV20 test credit"}' "$admin_sup/adjustments" | jq -e '.success'
 sup_api -X PUT --json '{"info":"SV20 fake payout details"}' "$A/api/supplier/payout" | jq -e '.success'
 sv20_withdraw() {
   sup_api -H "Idempotency-Key: $1" --json '{"quota":10}' "$A/api/supplier/withdrawals" | jq -er '.data.id'
@@ -794,13 +825,13 @@ rg -n 'supplier|Supplier' middleware/distributor.go relay/channel/api_request.go
 
 管理端表格和卡片应标明供应商归属和站方停用状态，编辑、复制、取密钥入口应隐藏。供应商控制台应允许写入新密钥，编辑时密钥输入为空，留空保存既有值，修改后需要重新探测。管理员提交有效操作证明后读取密钥应返回 403。回归同时检查响应与日志遮蔽、非同源跳转策略、探测期间配置变更及并发创建上限。
 
-| R28 动态验证缺口 | 本项可收集的替代证据 |
-|---|---|
-| DNS 重绑定及混合解析 | 审核保存与连接阶段都调用地址策略，拨号使用经过校验的解析地址。真实重绑定与混合 DNS 动态用例仍待验证。 |
-| 302 至受限目的地址 | 用上面的两个假身份验证同源 302 以及独立的目标计数，结合现有跨源拒绝回归。指定内网目的地址的动态证据仍待验证。 |
-| Responses WebSocket、Realtime、Midjourney | 分别记录对应的供应商限制分支和选择条件，并确认站方通道的 SV02 WebSocket 正例成立。三种传输的服务器拒绝结果仍待验证。 |
-| 环境代理 | 核对两套供应商传输的代理设置及豁免传输从已禁用代理的传输克隆。动态代理流量对照仍待验证。 |
-| 精确主机名豁免负例 | 对照现有精确主机正例与源码的全名比较。R28c 的附加用例须在包含其测试的分支上核对。 |
+在网关的隔离 Docker 网络启动三只临时测试容器，分别提供可切换响应的跳转服务、内网目标、记录代理。使用服务器验证时的临时测试镜像或等效夹具。内网目标和代理需能清零并读取请求计数。为对应容器通过 `--network` 和 `--network-alias` 指定网络和主机名。先验证测试容器自己的计数和健康状态，再清零开始以下检查。
+
+1. **主机名豁免。** 将 `supplier_setting.channels` 的 `exempt_hosts` 暂时设为仅含 `mock`，保留其他配置。把 `mock.evil.com`、`evil-mock.com` 和 `target` 配为内网目标的网络别名。用供应商控制台或 `POST /api/supplier/channels` 分别以三个别名作为 Base URL 尝试创建临时渠道。预期创建均被拒绝，内网目标收到零次请求。
+2. **跨源跳转。** 用单独的临时主机名运行跳转服务并对该主机做精确豁免。以正常响应完成供应商渠道自动测试，按 SV19 轮询确认可转发。再将服务响应切换为指向内网目标的 HTTP 302。预期拉取模型列表失败，转发改用同一供应商的另一条可用渠道，目标计数仍为零。
+3. **拨号时重查。** 将临时上游恢复为正常响应，确认渠道可用，再从 `exempt_hosts` 移除该临时主机，等待各节点配置同步。清零计数，在 A/B/C 分别发起模型列表和转发请求。预期该临时上游零命中。原样验证 DNS 重绑定以及一次应答混合公网和私网地址，需要能控制应答内容和切换时机的 DNS 服务。
+4. **旧传输。** 用固定到供应商分组的令牌分别建立 Realtime 与 Responses WebSocket，预期握手后返回错误事件、上游零命中。提交 Midjourney 请求预期返回模型未配置。
+5. **环境代理。** 在节点 C 临时设置 `HTTP_PROXY` 和 `HTTPS_PROXY` 为记录代理地址，同时在 `NO_PROXY` 保留 `127.0.0.1,localhost`。重建 C 并确认健康。发起供应商渠道转发，预期返回 200 且代理零命中。用站方渠道复验代理可观察到流量。记录代理与目标计数，恢复节点环境和豁免列表，删除临时渠道与三个测试容器。
 
 **失败先查** 当前发布提交是否包含对应回归、操作证明的精确用途、响应是否来自目标渠道，以及计数是否在本轮开始时清零。
 
@@ -902,9 +933,10 @@ policy=${policy:-'{}'}
 
 ## SV25 升级顺序与迁移门禁
 
-**前置** 还原上一版本的隔离数据库备份，记录新镜像的发布提交，关闭测试入口。按 [部署说明的升级步骤](README.md#升级顺序) 启动主节点并检查数据库，然后才启动两个从节点。
+**前置** 还原上一版本的隔离数据库备份，记录新镜像的发布提交，关闭测试入口。按 [部署说明的升级步骤](README.md#升级顺序) 启动主节点并检查数据库，然后才启动两个从节点。将 `deploy/.env` 里的 `BUILD_COMMIT` 更新为此发布提交。
 
 ```bash
+export BUILD_COMMIT="$(git rev-parse HEAD)"
 dc stop nginx gateway-b gateway-c gateway-a
 dc up -d --wait --build gateway-a
 A=http://127.0.0.1:13001

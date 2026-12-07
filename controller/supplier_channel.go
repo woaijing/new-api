@@ -450,15 +450,15 @@ func populateChannelSupplierNames(channels []*model.Channel) {
 	}
 }
 
-func updateManagedChannelStatus(id, status int, reason string) bool {
-	changed, err := model.SetSupplierChannelAdminStatus(id, status)
+func updateManagedChannelStatus(id, status int, reason string) (changed, supplierEnableRequired bool) {
+	changed, supplierEnableRequired, err := model.SetSupplierChannelAdminStatus(id, status)
 	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return model.UpdateChannelStatus(id, "", status, reason)
+		return model.UpdateChannelStatus(id, "", status, reason), false
 	}
 	if changed {
 		model.BumpSyncTopic(model.SyncTopicChannels)
 	}
-	return changed
+	return changed, supplierEnableRequired
 }
 
 func updateSupplierChannelAsAdmin(c *gin.Context, original *model.Channel, body []byte, fields map[string]any) {

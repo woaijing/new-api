@@ -162,14 +162,14 @@ func scheduleSupplierChannelReload() {
 
 // SetSupplierChannelAdminStatus records a site-level stop even if the channel
 // was already disabled. Clearing it still requires the supplier's next probe.
-func SetSupplierChannelAdminStatus(id int, status int) (bool, error) {
-	changed := false
-	err := DB.Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)}).Transaction(func(tx *gorm.DB) error {
+func SetSupplierChannelAdminStatus(id int, status int) (changed, supplierEnableRequired bool, err error) {
+	err = DB.Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)}).Transaction(func(tx *gorm.DB) error {
 		var channel Channel
 		if err := lockForUpdate(tx.Where("supplier_id IS NOT NULL")).First(&channel, id).Error; err != nil {
 			return err
 		}
 		disabled := status != common.ChannelStatusEnabled
+		supplierEnableRequired = !disabled && (channel.SupplierAdminDisabled || channel.Status != common.ChannelStatusEnabled)
 		if channel.SupplierAdminDisabled == disabled && (!disabled || channel.Status == common.ChannelStatusManuallyDisabled) {
 			return nil
 		}
@@ -187,7 +187,7 @@ func SetSupplierChannelAdminStatus(id int, status int) (bool, error) {
 		CacheUpdateChannelStatus(id, common.ChannelStatusManuallyDisabled)
 		channelCacheReloadLock.Unlock()
 	}
-	return err == nil && changed, err
+	return err == nil && changed, err == nil && supplierEnableRequired, err
 }
 
 // AllowSupplierChannelWrite enforces one window across all application nodes.

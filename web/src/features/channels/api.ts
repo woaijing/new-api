@@ -276,7 +276,12 @@ export async function updateChannel(
 export async function updateChannelStatus(
   id: number,
   status: number
-): Promise<{ success: boolean; message?: string; data?: boolean }> {
+): Promise<{
+  success: boolean
+  message?: string
+  data?: boolean
+  supplier_enable_required?: boolean
+}> {
   const res = await api.post(
     `/api/channel/${id}/status`,
     { status },

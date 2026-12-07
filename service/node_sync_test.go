@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -14,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
 
@@ -387,5 +391,72 @@ func TestNodeSyncCapsWhatTheRegistryRowCarries(t *testing.T) {
 	assert.NotContains(t, state.Errors, "plugin-50")
 	for _, message := range state.Errors {
 		assert.Equal(t, 300, utf8.RuneCountInString(message))
+	}
+}
+
+func TestSupplierUserBlockNodeSyncPostgreSQL(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN is not configured")
+	}
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, sqlDB.Close()) })
+	previousDB, previousRegistry, previousDialect := model.DB, nodeSync, common.MainDatabaseType()
+	model.DB, nodeSync = db, newNodeSyncRegistry()
+	common.SetMainDatabaseType(common.DatabaseTypePostgreSQL)
+	t.Cleanup(func() {
+		model.DB, nodeSync = previousDB, previousRegistry
+		common.SetMainDatabaseType(previousDialect)
+	})
+
+	const blockedUser = 12345
+	if id := os.Getenv("TEST_BLOCK_SYNC_SUPPLIER_ID"); id != "" {
+		supplierID, err := strconv.Atoi(id)
+		require.NoError(t, err)
+		blocked, err := strconv.ParseBool(os.Getenv("TEST_BLOCK_SYNC_BLOCKED"))
+		require.NoError(t, err)
+		require.NoError(t, model.SetSupplierUserBlock(supplierID, 0, blockedUser, "", blocked))
+		return
+	}
+
+	var schema, version string
+	require.NoError(t, db.Raw("SELECT current_schema()").Scan(&schema).Error)
+	require.NotEmpty(t, schema)
+	require.NoError(t, db.Raw("SHOW server_version").Scan(&version).Error)
+	t.Logf("PostgreSQL %s, schema %s", version, schema)
+	require.NoError(t, db.AutoMigrate(&model.Supplier{}, &model.SupplierUserBlock{}, &model.Option{}, &model.SystemTask{}))
+	group := "block-sync-" + common.GetUUID()
+	supplier := model.Supplier{GroupName: &group, UserID: -int(common.GetTimestamp()), Status: model.SupplierActive}
+	require.NoError(t, db.Create(&supplier).Error)
+	t.Cleanup(func() {
+		assert.NoError(t, db.Where("supplier_id = ?", supplier.ID).Delete(&model.SupplierUserBlock{}).Error)
+		assert.NoError(t, db.Delete(&supplier).Error)
+		assert.NoError(t, model.RefreshSupplierUserBlocks())
+	})
+
+	// This process is node B. Node A writes from a separate process with its
+	// own in-memory snapshot. A single sync tick must update B.
+	RegisterSyncTopic(model.SyncTopicSupplierUserBlocks, func(context.Context) error {
+		return model.RefreshSupplierUserBlocks()
+	})
+	ReadStartupSyncRevisions()
+	require.NoError(t, model.RefreshSupplierUserBlocks())
+	applyStartupSyncRevisions()
+	for _, blocked := range []bool{true, false} {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestSupplierUserBlockNodeSyncPostgreSQL$")
+		cmd.Env = append(os.Environ(),
+			"TEST_BLOCK_SYNC_SUPPLIER_ID="+strconv.Itoa(supplier.ID),
+			"TEST_BLOCK_SYNC_BLOCKED="+strconv.FormatBool(blocked),
+		)
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		require.Equal(t, !blocked, model.SupplierGroupBlocksUser(group, blockedUser))
+		require.True(t, syncNodeTopics(context.Background()))
+		assert.Equal(t, blocked, model.SupplierGroupBlocksUser(group, blockedUser))
+		assert.False(t, model.SupplierGroupBlocksUser(group, blockedUser+1))
+		assert.False(t, syncNodeTopics(context.Background()))
 	}
 }

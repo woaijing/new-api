@@ -6345,6 +6345,7 @@
     "Site & Branding": "Site et marque",
     "Site currency ({{currency}})": "Devise du site ({{currency}})",
     "Site Key": "Clé du site",
+    "Site restriction removed. The supplier must enable the channel and pass the automatic test.": "La restriction du site a été levée. Le fournisseur doit activer le canal et réussir le test automatique.",
     "Site URL": "URL du site",
     "Size {{size}}": "Taille {{size}}",
     "Size:": "Taille :",
