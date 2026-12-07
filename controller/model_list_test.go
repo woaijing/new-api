@@ -735,7 +735,7 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 	var version string
 	require.NoError(t, tx.Raw("SHOW server_version").Scan(&version).Error)
 	t.Logf("PostgreSQL %s", version)
-	require.NoError(t, tx.AutoMigrate(&model.Ability{}, &model.Channel{}, &model.Model{}, &model.Vendor{}, &model.Option{}, &model.SystemTask{}))
+	require.NoError(t, tx.AutoMigrate(&model.Ability{}, &model.Channel{}, &model.Model{}, &model.Vendor{}, &model.Option{}, &model.SystemTask{}, &model.Supplier{}))
 	previousDB, previousExport := model.DB, common.DataExportEnabled
 	previousOptions := common.OptionMap
 	common.OptionMap = make(map[string]string)
@@ -1031,6 +1031,7 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 	})
 
 	t.Run("supplier stats preferences", func(t *testing.T) {
+		sqlCalls = 0
 		originalAutoGroups := setting.AutoGroups2JsonString()
 		t.Cleanup(func() { require.NoError(t, setting.UpdateAutoGroupsByJsonString(originalAutoGroups)) })
 		require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["t10-model","t10-base","t10-special"]`))
