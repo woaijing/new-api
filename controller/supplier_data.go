@@ -15,7 +15,9 @@ type supplierDataRange struct {
 }
 
 func (r supplierDataRange) valid() bool {
-	return r.End > r.Start && r.End-r.Start <= 31*86400
+	// Keep both timestamps representable as settlement date labels.
+	const endOfYear9999 = 253402300800
+	return r.End > r.Start && r.End <= endOfYear9999 && r.End-r.Start <= 31*86400
 }
 
 func GetSupplierLogs(c *gin.Context) {
@@ -38,7 +40,7 @@ func GetSupplierLogs(c *gin.Context) {
 		supplierError(c, model.ErrSupplierTerms)
 		return
 	}
-	items, total, err := model.GetSupplierRequestLogs(c.Request.Context(), identity.GroupName, model.SupplierLogFilter{
+	items, total, err := model.GetSupplierRequestLogs(c.Request.Context(), identity.ID, identity.GroupName, model.SupplierLogFilter{
 		Start: input.Start, End: input.End, ModelName: input.ModelName, ChannelID: input.ChannelID,
 		UserID: input.UserID, RequestID: input.RequestID, IncludeRefunds: input.IncludeRefunds,
 	}, page.GetStartIdx(), page.GetPageSize())

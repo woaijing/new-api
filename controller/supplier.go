@@ -119,12 +119,14 @@ func GetSupplierSelf(c *gin.Context) {
 
 func PutSupplierProfile(c *gin.Context) {
 	var input struct {
-		DisplayName *string   `json:"display_name"`
-		Description *string   `json:"description"`
-		Icon        *string   `json:"icon"`
-		Tags        *[]string `json:"tags"`
+		LongDescription *string   `json:"long_description"`
+		Website         *string   `json:"website"`
+		DisplayName     *string   `json:"display_name"`
+		Description     *string   `json:"description"`
+		Icon            *string   `json:"icon"`
+		Tags            *[]string `json:"tags"`
 	}
-	if !decodeSupplierBody(c, &input, false, "display_name", "description", "icon", "tags") {
+	if !decodeSupplierBody(c, &input, false, "display_name", "description", "icon", "tags", "long_description", "website") {
 		return
 	}
 	if input.Icon != nil {
@@ -137,6 +139,12 @@ func PutSupplierProfile(c *gin.Context) {
 		}
 		if input.Description != nil {
 			profile.Description = *input.Description
+		}
+		if input.LongDescription != nil {
+			profile.LongDescription = *input.LongDescription
+		}
+		if input.Website != nil {
+			profile.Website = *input.Website
 		}
 		if input.Icon != nil {
 			profile.Icon = *input.Icon

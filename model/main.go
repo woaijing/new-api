@@ -357,8 +357,6 @@ func migrateDB() error {
 		&SupplierLedger{},
 		&SupplierPayout{},
 		&SupplierUsageAdjustment{},
-		&supplierUsageReceipt{},
-		&supplierSettlementClock{},
 		&LoginEncryptionKey{},
 		&Redemption{},
 		&Ability{},
@@ -390,6 +388,9 @@ func migrateDB() error {
 		&UserAccessToken{},
 	)
 	if err != nil {
+		return err
+	}
+	if err := MigrateSupplierAccounting(DB); err != nil {
 		return err
 	}
 	if err := InitializeUserAuthVersions(); err != nil {

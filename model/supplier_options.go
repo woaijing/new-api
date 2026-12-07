@@ -154,7 +154,8 @@ func ApproveSupplier(id, reviewer int, group, note string, edit func(*Supplier))
 		}
 		ratios[group] = 1
 		groups[group] = supplier.DisplayName
-		profile, err := common.Marshal(supplier_setting.Profile{DisplayName: supplier.DisplayName})
+		now := time.Now()
+		profile, err := common.Marshal(supplier_setting.Profile{DisplayName: supplier.DisplayName, JoinedAt: new(now.Unix())})
 		if err != nil {
 			return err
 		}
@@ -179,7 +180,6 @@ func ApproveSupplier(id, reviewer int, group, note string, edit func(*Supplier))
 		if err := supplier.validateTerms(settings); err != nil {
 			return err
 		}
-		now := time.Now()
 		supplier.GroupName, supplier.Status = &group, SupplierActive
 		supplier.ReviewedBy, supplier.ReviewedAt = &reviewer, &now
 		if err := tx.Save(&supplier).Error; err != nil {

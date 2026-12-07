@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
@@ -64,6 +65,19 @@ func TestSupplierSettlementPostgreSQL(t *testing.T) {
 	models := []any{&SupplierUsageDaily{}, &SupplierSettlement{}, &SupplierWithdrawal{}, &SupplierLedger{},
 		&SupplierPayout{}, &SupplierUsageAdjustment{}, &supplierUsageReceipt{}, &supplierSettlementClock{}}
 	require.NoError(t, db.AutoMigrate(models...))
+	oldZone := operation_setting.GetGeneralSetting().SiteTimezone
+	operation_setting.GetGeneralSetting().SiteTimezone = "America/New_York"
+	t.Cleanup(func() { operation_setting.GetGeneralSetting().SiteTimezone = oldZone })
+	var previousEpochs []supplierCalendarEpoch
+	require.NoError(t, db.AutoMigrate(&supplierCalendarEpoch{}))
+	require.NoError(t, db.Find(&previousEpochs).Error)
+	require.NoError(t, db.Where("first_day >= ?", supplierFirstDate).Delete(&supplierCalendarEpoch{}).Error)
+	t.Cleanup(func() {
+		assert.NoError(t, db.Where("first_day >= ?", supplierFirstDate).Delete(&supplierCalendarEpoch{}).Error)
+		if len(previousEpochs) != 0 {
+			assert.NoError(t, db.Create(&previousEpochs).Error)
+		}
+	})
 	var previousClock supplierSettlementClock
 	db.First(&previousClock, 1)
 	require.NoError(t, db.Where("id = ?", 1).Delete(&supplierSettlementClock{}).Error)
@@ -83,9 +97,28 @@ func TestSupplierSettlementPostgreSQL(t *testing.T) {
 		}
 	})
 
-	channels := []Channel{{Name: groupA, Group: groupA}, {Name: groupA + "-2", Group: groupA},
-		{Name: groupB, Group: groupB}, {Name: "house", Group: groupA + ",default"}}
+	channels := []Channel{{Name: groupA, Group: groupA, SupplierID: &a.ID}, {Name: groupA + "-2", Group: groupA, SupplierID: &a.ID},
+		{Name: groupB, Group: groupB, SupplierID: &b.ID}, {Name: "house", Group: groupA}}
 	require.NoError(t, db.Create(&channels).Error)
+	legacyReceipt := supplierUsageReceipt{LogID: -run, Day: "2026-09-30"}
+	savedLogs = append(savedLogs, int(legacyReceipt.LogID))
+	require.NoError(t, db.Create(&legacyReceipt).Error)
+	require.NoError(t, db.Create(&supplierSettlementClock{ID: 1, LastRunDay: "2026-09-29"}).Error)
+	require.NoError(t, MigrateSupplierAccounting(db))
+	require.NoError(t, MigrateSupplierAccounting(db))
+	var migratedClock supplierSettlementClock
+	require.NoError(t, db.First(&migratedClock, 1).Error)
+	assert.Equal(t, "2026-10-01", migratedClock.CalendarThrough)
+	var epochs []supplierCalendarEpoch
+	require.NoError(t, db.Find(&epochs).Error)
+	require.Len(t, epochs, 1)
+	assert.Equal(t, supplierLegacyZone, epochs[0].Zone)
+	require.NoError(t, db.Delete(&legacyReceipt).Error)
+	savedLogs = savedLogs[:0]
+	require.NoError(t, db.Delete(&migratedClock).Error)
+	require.NoError(t, db.Delete(&epochs[0]).Error)
+	require.NoError(t, db.Delete(&channels[1]).Error)
+	require.NoError(t, db.Delete(&channels[3]).Error)
 	t.Cleanup(func() {
 		for _, channel := range channels {
 			assert.NoError(t, db.Delete(&channel).Error)
@@ -106,9 +139,9 @@ func TestSupplierSettlementPostgreSQL(t *testing.T) {
 	insert(sunday, LogTypeRefund, channels[0].Id, a.UserID, 200, groupA)
 	insert(sunday, LogTypeRefund, channels[0].Id, 11, 200, groupA)
 	insert(sunday, LogTypeRefund, channels[0].Id, 11, 100, "")
-	insert(sunday, LogTypeConsume, channels[1].Id, 11, 125, groupA)
+	insert(sunday, LogTypeConsume, channels[1].Id, 11, 125, groupB)
 	insert(sunday, LogTypeConsume, channels[2].Id, 11, 200, groupB)
-	insert(sunday, LogTypeConsume, channels[3].Id, 11, 900, "default")
+	insert(sunday, LogTypeConsume, channels[3].Id, 11, 900, groupA)
 	insert(sunday, LogTypeError, channels[2].Id, 11, 900, groupB)
 	insert(sunday, LogTypeRefund, channels[3].Id, 11, 700, "")
 	insert(monday, LogTypeConsume, channels[0].Id, 11, 1000, groupA)
@@ -154,6 +187,20 @@ func TestSupplierSettlementPostgreSQL(t *testing.T) {
 	assert.EqualValues(t, 100, daily[1].IncomeQuota)
 	assert.EqualValues(t, 150, daily[2].IncomeQuota)
 	require.ErrorIs(t, UpdateOption(supplierConsumeLogOption, "false"), ErrSupplierConsumeLogsRequired)
+
+	// Simulate a T30 receipt and rollup that credited a deleted site channel by
+	// group. The first run under the new ownership rule repairs open rollups.
+	require.NoError(t, db.Model(&supplierUsageReceipt{}).Where("log_id = ?", savedLogs[7]).
+		Updates(map[string]any{"supplier_id": a.ID, "channel_id": channels[3].Id, "model_name": first.ModelName, "type": LogTypeConsume, "quota": 900}).Error)
+	stale := SupplierUsageDaily{SupplierID: a.ID, Day: first.Day, ChannelID: channels[3].Id, ModelName: first.ModelName, IncomeQuota: 720}
+	require.NoError(t, db.Create(&stale).Error)
+	require.NoError(t, db.Model(&supplierSettlementClock{}).Where("id = 1").Update("ownership_updated", false).Error)
+	repaired, err := RunSupplierSettlement(t.Context(), monday)
+	require.NoError(t, err)
+	assert.True(t, repaired)
+	var staleCount int64
+	require.NoError(t, db.Model(&SupplierUsageDaily{}).Where("id = ?", stale.ID).Count(&staleCount).Error)
+	assert.Zero(t, staleCount)
 
 	require.NoError(t, db.Model(&a).Update("commission_bps", 5000).Error)
 	require.NoError(t, RecalculateSupplierDay(t.Context(), first.Day, monday))
@@ -296,4 +343,31 @@ func TestSupplierSettlementPostgreSQL(t *testing.T) {
 	var sharedUsage SupplierUsageDaily
 	require.NoError(t, db.Where("supplier_id = ? AND model_name = ?", a.ID, sharedLog.ModelName).Take(&sharedUsage).Error)
 	assert.EqualValues(t, 50, sharedUsage.IncomeQuota)
+	var stats []SupplierUsageStat
+	stats, err = GetSupplierUsageStats(ctx, a.ID, groupA, sharedDay.Unix(), sharedDay.AddDate(0, 0, 1).Unix())
+	require.NoError(t, err)
+	require.Len(t, stats, 1)
+	require.NotNil(t, stats[0].Revenue)
+	assert.Equal(t, sharedUsage.IncomeQuota, *stats[0].Revenue)
+
+	// Recalculation has already closed sharedDay in New York. A late log
+	// immediately before that cutoff and a new one at it must land once each.
+	LOG_DB = logDB.Table(table)
+	cutoff := sharedDay.AddDate(0, 0, 1)
+	insert(cutoff.Add(-time.Second), LogTypeConsume, channels[0].Id, 11, 100, groupA)
+	insert(cutoff, LogTypeConsume, channels[0].Id, 11, 100, groupA)
+	operation_setting.GetGeneralSetting().SiteTimezone = "Asia/Shanghai"
+	now := cutoff.AddDate(0, 0, 2)
+	ran, err := RunSupplierSettlement(t.Context(), now)
+	require.NoError(t, err)
+	assert.True(t, ran)
+	ran, err = RunSupplierSettlement(t.Context(), now)
+	require.NoError(t, err)
+	assert.False(t, ran)
+	var receiptDays []string
+	require.NoError(t, db.Model(&supplierUsageReceipt{}).Where("log_id IN ?", savedLogs[len(savedLogs)-2:]).Order("log_id").Pluck("day", &receiptDays).Error)
+	assert.Equal(t, []string{sharedDay.Format(time.DateOnly), cutoff.Format(time.DateOnly)}, receiptDays)
+	require.NoError(t, db.First(&recalculated, first.ID).Error)
+	assert.Equal(t, first, recalculated)
+
 }
