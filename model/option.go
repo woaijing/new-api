@@ -1,8 +1,10 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -160,6 +162,8 @@ func InitOptionMap() {
 	common.OptionMap["ModelPrice"] = ratio_setting.ModelPrice2JSONString()
 	common.OptionMap["CacheRatio"] = ratio_setting.CacheRatio2JSONString()
 	common.OptionMap["CreateCacheRatio"] = ratio_setting.CreateCacheRatio2JSONString()
+	supplierDefaults, _ := common.Marshal(supplierOnboardingDefaults())
+	common.OptionMap[SupplierOnboardingOption] = string(supplierDefaults)
 	common.OptionMap["GroupRatio"] = ratio_setting.GroupRatio2JSONString()
 	common.OptionMap["GroupGroupRatio"] = ratio_setting.GroupGroupRatio2JSONString()
 	common.OptionMap["UserUsableGroups"] = setting.UserUsableGroups2JSONString()
@@ -248,10 +252,17 @@ func SyncOptions(frequency int) {
 		if err := LoadOptionsFromDatabase(); err != nil {
 			common.SysError(common.LogText("failed to load options from database: %s", err.Error()))
 		}
+		if err := RefreshSupplierRouting(); err != nil {
+			common.SysError(err.Error())
+		}
 	}
 }
 
 func validateOptionValue(key string, value string) error {
+	if key == SupplierOnboardingOption {
+		_, err := parseSupplierOnboarding(value)
+		return err
+	}
 	if key == "GroupGroupRatio" || key == "group_ratio_setting.group_group_ratio" {
 		var tiers map[string]common.RawMessage
 		if err := common.UnmarshalJsonStr(value, &tiers); err != nil {
@@ -318,6 +329,16 @@ func validateOptionValue(key string, value string) error {
 	if key == operation_setting.SystemTaskRetentionDaysOptionKey {
 		return operation_setting.ValidateSystemTaskRetentionDays(value)
 	}
+	switch key {
+	case supplierGroupRatio:
+		return ratio_setting.CheckGroupRatio(value)
+	case supplierUsableGroups:
+		var groups map[string]string
+		return common.UnmarshalJsonStr(value, &groups)
+	case supplierAutoGroups:
+		var groups []string
+		return common.UnmarshalJsonStr(value, &groups)
+	}
 	if key == "MaxTokenAutoGroups" {
 		return setting.ValidateMaxTokenAutoGroups(value)
 	}
@@ -327,7 +348,10 @@ func validateOptionValue(key string, value string) error {
 var supplierProfilesOptionMutex sync.Mutex
 
 func UpdateOption(key string, value string) error {
-	if key == supplier_setting.ProfilesOption || key == "UserUsableGroups" || key == ratio_setting.GroupModelRatioOption {
+	if key == SupplierOnboardingOption {
+		return updateSupplierOnboarding(value)
+	}
+	if isSupplierGroupOption(key) || key == ratio_setting.GroupModelRatioOption {
 		return UpdateOptionsBulk(map[string]string{key: value})
 	}
 	if IsRequestPolicyOption(key) {
@@ -348,23 +372,36 @@ func UpdateOption(key string, value string) error {
 		Key: key,
 	}
 	// https://gorm.io/docs/update.html#Save-All-Fields
-	DB.FirstOrCreate(&option, Option{Key: key})
+	if err := DB.FirstOrCreate(&option, Option{Key: key}).Error; err != nil {
+		return err
+	}
 	option.Value = value
 	// Save is a combination function.
 	// If save value does not contain primary key, it will execute Create,
 	// otherwise it will execute Update (with all fields).
-	DB.Save(&option)
+	if err := DB.Save(&option).Error; err != nil {
+		return err
+	}
 	BumpSyncTopic(SyncTopicOptions)
 	// Update OptionMap
 	return updateOptionMap(key, value)
 }
 
-// UpdateOptionsBulk persists multiple key/value pairs in a single database
-// transaction, then dispatches them through updateOptionMap in one pass. If
-// any DB write fails the whole transaction rolls back and no in-memory state
-// is touched — safe for callers that must commit a set of related options
-// atomically (e.g. payment gateway binding).
+var ErrSupplierOptionChanged = errors.New("supplier option changed")
+
+func UpdateSupplierGroupOption(key, value string, expected *string) error {
+	if !isSupplierGroupOption(key) {
+		return ErrSupplierOptionChanged
+	}
+	return updateOptionsBulk(map[string]string{key: value}, expected)
+}
+
+// UpdateOptionsBulk commits related options together before publishing them.
 func UpdateOptionsBulk(values map[string]string) error {
+	return updateOptionsBulk(values, nil)
+}
+
+func updateOptionsBulk(values map[string]string, expected *string) error {
 	if len(values) == 0 {
 		return nil
 	}
@@ -379,23 +416,17 @@ func UpdateOptionsBulk(values map[string]string) error {
 			return err
 		}
 	}
+	var supplierKeys []string
+	for key := range values {
+		if isSupplierGroupOption(key) {
+			supplierKeys = append(supplierKeys, key)
+		}
+	}
 	profiles, updateProfiles := values[supplier_setting.ProfilesOption]
-	groupJSON, updateGroups := values["UserUsableGroups"]
-	if updateProfiles || updateGroups {
+	if len(supplierKeys) != 0 {
+		values = maps.Clone(values)
 		supplierProfilesOptionMutex.Lock()
 		defer supplierProfilesOptionMutex.Unlock()
-	}
-	if updateProfiles {
-		groups := setting.GetUserUsableGroupsCopy()
-		if updateGroups {
-			groups = nil
-			if err := common.UnmarshalJsonStr(groupJSON, &groups); err != nil {
-				return err
-			}
-		}
-		if err := supplier_setting.ValidateProfiles(profiles, groups); err != nil {
-			return err
-		}
 	}
 	var policySnapshot *RequestPolicySnapshot
 	for key := range values {
@@ -418,6 +449,42 @@ func UpdateOptionsBulk(values map[string]string) error {
 	}
 
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		if len(supplierKeys) != 0 {
+			lockKeys := slices.Clone(supplierKeys)
+			if updateProfiles && !slices.Contains(lockKeys, supplierUsableGroups) {
+				lockKeys = append(lockKeys, supplierUsableGroups)
+			}
+			current, err := lockSupplierOptions(tx, lockKeys)
+			if err != nil {
+				return err
+			}
+			if expected != nil && current[supplierKeys[0]] != *expected {
+				return ErrSupplierOptionChanged
+			}
+			if expected == nil {
+				prior := make(map[string]string, len(supplierKeys))
+				for _, key := range supplierKeys {
+					prior[key] = current[key]
+				}
+				if err := preserveSupplierOptionEntries(tx, prior, values); err != nil {
+					return err
+				}
+			}
+			if updateProfiles {
+				profiles = values[supplier_setting.ProfilesOption]
+				groupJSON, ok := values[supplierUsableGroups]
+				if !ok {
+					groupJSON = current[supplierUsableGroups]
+				}
+				var groups map[string]string
+				if err := common.UnmarshalJsonStr(groupJSON, &groups); err != nil {
+					return err
+				}
+				if err := supplier_setting.ValidateProfiles(profiles, groups); err != nil {
+					return err
+				}
+			}
+		}
 		for k, v := range values {
 			option := Option{Key: k}
 			if err := tx.FirstOrCreate(&option, Option{Key: k}).Error; err != nil {

@@ -128,6 +128,9 @@ type supplierGroupOrder struct {
 // supplierDisabled also checks the routing alias so suffixes cannot bypass a
 // preference saved for the model advertised in the marketplace.
 func supplierDisabled(c *gin.Context, modelName, group string) bool {
+	if model.SupplierGroupSuspended(group) {
+		return true
+	}
 	settings, _ := common.GetContextKeyType[dto.UserSetting](c, constant.ContextKeyUserSetting)
 	if len(settings.DisabledSuppliers) == 0 {
 		return false
