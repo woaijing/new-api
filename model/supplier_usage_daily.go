@@ -47,6 +47,7 @@ type supplierUsageReceipt struct {
 	PromptTokens     int64
 	CompletionTokens int64
 	Own              bool
+	TaskSupplement   bool `gorm:"not null;default:false"`
 }
 
 type SupplierUsageAdjustment struct {
@@ -118,7 +119,29 @@ func addSupplierAmount(total, amount int64) (int64, error) {
 	return result, nil
 }
 
-func ingestSupplierDay(tx, logs *gorm.DB, day time.Time, calendar supplierCalendar, owners map[string]Supplier, clock supplierSettlementClock, force bool) error {
+// Task settlement has always recorded both quotas and the task ID in Other.
+func isTaskSupplement(row Log) bool {
+	if row.Type != LogTypeConsume || row.Other == "" {
+		return false
+	}
+	var task struct {
+		ID       string `json:"task_id"`
+		Reserved *int   `json:"pre_consumed_quota"`
+		Actual   *int   `json:"actual_quota"`
+	}
+	return common.UnmarshalJsonStr(row.Other, &task) == nil && task.ID != "" &&
+		task.Reserved != nil && task.Actual != nil && *task.Actual > *task.Reserved
+}
+
+func supplierBillingLogs(logs *gorm.DB, typ int, start, end int64, pendingOnly bool) *gorm.DB {
+	query := logs.Session(&gorm.Session{}).Model(&Log{}).Where("type = ? AND created_at >= ? AND created_at < ?", typ, start, end)
+	if pendingOnly {
+		query = query.Where("supplier_settled = ?", false)
+	}
+	return query
+}
+
+func ingestSupplierDay(tx, logs *gorm.DB, day time.Time, calendar supplierCalendar, owners map[string]Supplier, clock supplierSettlementClock, acknowledged *[]int) error {
 	date := day.Format(time.DateOnly)
 	week := supplierWeek(day).Format(time.DateOnly)
 	closed := clock.SealedBefore != "" && week < clock.SealedBefore
@@ -134,13 +157,29 @@ func ingestSupplierDay(tx, logs *gorm.DB, day time.Time, calendar supplierCalend
 		}
 	}
 
-	var rows []Log
-	err := logs.Model(&Log{}).Select("id", "created_at", "type", "user_id", "channel_id", "model_name", "quota", "prompt_tokens", "completion_tokens", "group").
-		Where("created_at >= ? AND created_at < ? AND type IN ?", calendar.start(day), calendar.start(day.AddDate(0, 0, 1)), []int{LogTypeConsume, LogTypeRefund}).
-		FindInBatches(&rows, 1000, func(_ *gorm.DB, _ int) error {
+	const batchSize = 1000
+	start, end := calendar.start(day), calendar.start(day.AddDate(0, 0, 1))
+	for _, typ := range []int{LogTypeConsume, LogTypeRefund} {
+		var after Log
+		for {
+			var rows []Log
+			query := supplierBillingLogs(logs, typ, start, end, acknowledged != nil && !rebuild).
+				Select("id", "created_at", "type", "user_id", "channel_id", "model_name", "quota", "prompt_tokens", "completion_tokens", "group", "other", "supplier_settled")
+			if after.Id != 0 {
+				query = query.Where("(created_at, id) > (?, ?)", after.CreatedAt, after.Id)
+			}
+			if err := query.Order("created_at, id").Limit(batchSize).Find(&rows).Error; err != nil {
+				return err
+			}
+			if len(rows) == 0 {
+				break
+			}
 			ids := make([]int, 0, len(rows))
 			for _, row := range rows {
 				ids = append(ids, row.Id)
+				if acknowledged != nil && !row.SupplierSettled {
+					*acknowledged = append(*acknowledged, row.Id)
+				}
 			}
 			var recorded []int
 			if err := tx.Model(&supplierUsageReceipt{}).Where("log_id IN ?", ids).Pluck("log_id", &recorded).Error; err != nil {
@@ -161,8 +200,13 @@ func ingestSupplierDay(tx, logs *gorm.DB, day time.Time, calendar supplierCalend
 				return err
 			}
 			receipts := make([]supplierUsageReceipt, 0, len(rows)-len(recorded))
+			var existingSupplements []int
 			for _, row := range rows {
+				supplement := isTaskSupplement(row)
 				if existing[row.Id] {
+					if supplement && !closed {
+						existingSupplements = append(existingSupplements, row.Id)
+					}
 					continue
 				}
 				owner := owners[row.Group]
@@ -176,18 +220,34 @@ func ingestSupplierDay(tx, logs *gorm.DB, day time.Time, calendar supplierCalend
 					}
 					receipt.SupplierID, receipt.ChannelID, receipt.ModelName = owner.ID, row.ChannelId, row.ModelName
 					receipt.Quota, receipt.Type, receipt.Own = int64(row.Quota), row.Type, row.UserId == owner.UserID
+					receipt.TaskSupplement = supplement
 					receipt.PromptTokens, receipt.CompletionTokens = int64(row.PromptTokens), int64(row.CompletionTokens)
 					changed = true
 				}
 				receipts = append(receipts, receipt)
 			}
-			if len(receipts) == 0 {
-				return nil
+			if len(receipts) > 0 {
+				if err := tx.Create(&receipts).Error; err != nil {
+					return err
+				}
 			}
-			return tx.Create(&receipts).Error
-		}).Error
-	if err != nil || !changed && !force && !rebuild {
-		return err
+			if len(existingSupplements) > 0 {
+				result := tx.Model(&supplierUsageReceipt{}).
+					Where("log_id IN ? AND supplier_id > 0 AND NOT task_supplement", existingSupplements).
+					UpdateColumn("task_supplement", true)
+				if result.Error != nil {
+					return result.Error
+				}
+				changed = changed || result.RowsAffected > 0
+			}
+			if len(rows) < batchSize {
+				break
+			}
+			after = rows[len(rows)-1]
+		}
+	}
+	if !changed && acknowledged != nil && !rebuild {
+		return nil
 	}
 
 	var rowsBefore []SupplierUsageDaily
@@ -213,14 +273,14 @@ func ingestSupplierDay(tx, logs *gorm.DB, day time.Time, calendar supplierCalend
 		booked[key] += row.IncomeQuota
 	}
 	var totals []SupplierUsageDaily
-	err = tx.Model(&supplierUsageReceipt{}).Where("day = ? AND supplier_id > 0", date).
+	err := tx.Model(&supplierUsageReceipt{}).Where("day = ? AND supplier_id > 0", date).
 		Select(`supplier_id, channel_id, model_name,
-			SUM(CASE WHEN type = 2 THEN 1 ELSE 0 END) AS requests,
-			SUM(CASE WHEN type = 2 THEN prompt_tokens ELSE 0 END) AS prompt_tokens,
-			SUM(CASE WHEN type = 2 THEN completion_tokens ELSE 0 END) AS completion_tokens,
+			SUM(CASE WHEN type = 2 AND NOT task_supplement THEN 1 ELSE 0 END) AS requests,
+			SUM(CASE WHEN type = 2 AND NOT task_supplement THEN prompt_tokens ELSE 0 END) AS prompt_tokens,
+			SUM(CASE WHEN type = 2 AND NOT task_supplement THEN completion_tokens ELSE 0 END) AS completion_tokens,
 			SUM(CASE WHEN type = 2 AND NOT own THEN quota ELSE 0 END) AS paid_quota,
 			SUM(CASE WHEN type = 6 AND NOT own THEN quota ELSE 0 END) AS refund_quota,
-			SUM(CASE WHEN type = 2 AND own THEN 1 ELSE 0 END) AS own_requests,
+			SUM(CASE WHEN type = 2 AND own AND NOT task_supplement THEN 1 ELSE 0 END) AS own_requests,
 			SUM(CASE WHEN type = 2 AND own THEN quota ELSE 0 END) AS own_paid_quota,
 			SUM(CASE WHEN type = 6 AND own THEN quota ELSE 0 END) AS own_refund_quota`).
 		Group("supplier_id, channel_id, model_name").Scan(&totals).Error
@@ -311,7 +371,7 @@ func RecalculateSupplierDay(ctx context.Context, date string, now time.Time) err
 		if calendar.start(next) > now.Unix() {
 			return ErrSupplierTerms
 		}
-		if err := ingestSupplierDay(tx, supplierSettlementLogs(tx), day, calendar, owners, clock, true); err != nil {
+		if err := ingestSupplierDay(tx, supplierSettlementLogs(tx), day, calendar, owners, clock, nil); err != nil {
 			return err
 		}
 		nextDate := next.Format(time.DateOnly)
@@ -339,6 +399,7 @@ func RunSupplierSettlement(ctx context.Context, now time.Time) (bool, error) {
 	local := now.In(loc)
 	today := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.UTC)
 	ran := false
+	var acknowledged []int
 	var transactionOptions []*sql.TxOptions
 	// The rollup reads before acquiring supplier row locks. Read committed
 	// makes later ledger reads see withdrawals that committed under those locks.
@@ -372,24 +433,26 @@ func RunSupplierSettlement(ctx context.Context, now time.Time) (bool, error) {
 			return nil
 		}
 		logs := supplierSettlementLogs(tx)
-		var first struct{ CreatedAt int64 }
-		err = logs.Model(&Log{}).Select("created_at").Where("type IN ? AND created_at < ?", []int{LogTypeConsume, LogTypeRefund}, calendar.start(today)).
-			Order("created_at").Take(&first).Error
-		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		// Start at the previous cutoff for new days. Before that cutoff,
+		// only pending logs are eligible, except for the one-time ownership repair.
+		end := calendar.start(today)
+		start := int64(-1 << 63)
+		if clock.LastRunDay != "" && clock.OwnershipUpdated {
+			lastDay, err := time.Parse(time.DateOnly, clock.LastRunDay)
+			if err != nil {
+				return err
+			}
+			start = calendar.start(lastDay)
+		}
+		if err := ingestSupplierRange(tx, logs, calendar, owners, clock, start, end, &acknowledged); err != nil {
 			return err
 		}
-		if err == nil {
-			firstUTC := time.Unix(first.CreatedAt, 0).UTC()
-			firstDay := time.Date(firstUTC.Year(), firstUTC.Month(), firstUTC.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -2)
-			for day := firstDay; day.Before(today); day = day.AddDate(0, 0, 1) {
-				if calendar.start(day.AddDate(0, 0, 1)) <= first.CreatedAt {
-					continue
-				}
-				if err := ingestSupplierDay(tx, logs, day, calendar, owners, clock, false); err != nil {
-					return err
-				}
+		if start != -1<<63 {
+			if err := ingestSupplierRange(tx, logs, calendar, owners, clock, -1<<63, start, &acknowledged); err != nil {
+				return err
 			}
 		}
+
 		// A previewed timezone change takes effect only once its first date ends.
 		for _, epoch := range pending {
 			if epoch.FirstDay < date {
@@ -409,9 +472,63 @@ func RunSupplierSettlement(ctx context.Context, now time.Time) (bool, error) {
 		clock.LastRunDay = max(clock.LastRunDay, date)
 		clock.OwnershipUpdated = true
 		ran = true
+		if LOG_DB == DB {
+			if err := acknowledgeSupplierLogs(logs, acknowledged); err != nil {
+				return err
+			}
+		}
 		return tx.Save(&clock).Error
 	}, transactionOptions...)
-	return ran && err == nil, err
+	if err != nil {
+		return false, err
+	}
+	// Separate log databases can acknowledge only after the ledger commits.
+	// If the update fails, pending logs are retried against durable receipts.
+	if LOG_DB != DB && len(acknowledged) > 0 {
+		err = acknowledgeSupplierLogs(LOG_DB.WithContext(ctx), acknowledged)
+	}
+	return ran, err
+}
+
+func acknowledgeSupplierLogs(logs *gorm.DB, ids []int) error {
+	for batch := range slices.Chunk(ids, 1000) {
+		if err := logs.Model(&Log{}).Where("id IN ? AND NOT supplier_settled", batch).
+			UpdateColumn("supplier_settled", true).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Jump between dates with work, using an index probe per billing log type.
+func ingestSupplierRange(tx, logs *gorm.DB, calendar supplierCalendar, owners map[string]Supplier, clock supplierSettlementClock, start, end int64, acknowledged *[]int) error {
+	for start < end {
+		first := end
+		for _, typ := range []int{LogTypeConsume, LogTypeRefund} {
+			var row Log
+			result := supplierBillingLogs(logs, typ, start, end, clock.OwnershipUpdated).
+				Select("created_at").Order("created_at").Limit(1).Find(&row)
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != 0 {
+				first = min(first, row.CreatedAt)
+			}
+		}
+		if first == end {
+			break
+		}
+		instant := time.Unix(first, 0).UTC()
+		day := time.Date(instant.Year(), instant.Month(), instant.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, -2)
+		for calendar.start(day.AddDate(0, 0, 1)) <= first {
+			day = day.AddDate(0, 0, 1)
+		}
+		if err := ingestSupplierDay(tx, logs, day, calendar, owners, clock, acknowledged); err != nil {
+			return err
+		}
+		start = calendar.start(day.AddDate(0, 0, 1))
+	}
+	return nil
 }
 
 func issueSupplierSettlements(tx *gorm.DB, from, until string) error {
