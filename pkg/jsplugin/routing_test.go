@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -674,5 +675,60 @@ func TestReservedRouteNamespacesCoverConsolePages(t *testing.T) {
 			continue
 		}
 		assert.Contains(t, reservedRouteNamespaces, "/"+name, "console page /%s", name)
+	}
+}
+
+func TestReservedRouteNamespacesCoverPublicPages(t *testing.T) {
+	const routesDir = "../../web/src/routes"
+	err := filepath.WalkDir(routesDir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path == routesDir {
+			return nil
+		}
+
+		name := entry.Name()
+		if strings.HasPrefix(name, "-") || name == "_authenticated" {
+			if entry.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !entry.IsDir() && filepath.Ext(name) != ".tsx" {
+			return nil
+		}
+
+		// Route groups and pathless layouts do not contribute a URL segment.
+		for segment := range strings.SplitSeq(strings.TrimSuffix(name, ".tsx"), ".") {
+			if strings.HasPrefix(segment, "(") || strings.HasPrefix(segment, "_") {
+				continue
+			}
+			if segment != "index" && segment != "route" {
+				namespace := "/" + strings.TrimSuffix(segment, "_")
+				assert.Contains(t, reservedRouteNamespaces, namespace, "public route %s", path)
+				if entry.IsDir() {
+					return fs.SkipDir
+				}
+			}
+			break
+		}
+		return nil
+	})
+	require.NoError(t, err)
+}
+
+func TestRegistryRejectsReservedPageRoutes(t *testing.T) {
+	for path, namespace := range map[string]string{
+		"/supplier/x":      "/supplier",
+		"/pricing/compare": "/pricing",
+	} {
+		t.Run(path, func(t *testing.T) {
+			source := routingTestPluginSource("page-route", 0, `["model"]`, fmt.Sprintf(`routes: [
+				{method: "GET", path: %q, type: "query", render: "render"},
+			],`, path), `export const native = {render: function(ctx, task) { return task; }};`)
+			_, err := NewRegistry().Register(source, Options{})
+			require.ErrorContains(t, err, fmt.Sprintf("plugin route path %q intersects reserved namespace %s", path, namespace))
+		})
 	}
 }
