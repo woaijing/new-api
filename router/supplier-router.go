@@ -15,6 +15,8 @@ func registerSupplierRoutes(api *gin.RouterGroup) {
 	self.GET("/application", middleware.UserAuth(), controller.GetSupplierApplication)
 	self.GET("/self", append(middleware.SupplierAuth(false), controller.GetSupplierSelf)...)
 	self.PUT("/profile", append(middleware.SupplierAuth(true), controller.PutSupplierProfile)...)
+	self.GET("/logs", append(middleware.SupplierAuth(false), controller.GetSupplierLogs)...)
+	self.GET("/stats", append(middleware.SupplierAuth(false), controller.GetSupplierStats)...)
 
 	admin := api.Group("/admin/suppliers", middleware.DisableCache(), middleware.AdminAuth())
 	handlePermissionRoute(admin, http.MethodGet, "", authz.SupplierRead, controller.ListSuppliers)

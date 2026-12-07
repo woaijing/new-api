@@ -65,6 +65,8 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/supplier/application": accessTokenScopeRule("profile:read"),
 	"GET /api/supplier/self":        accessTokenScopeRule("profile:read"),
 	"PUT /api/supplier/profile":     accessTokenScopeRule("profile:write"),
+	"GET /api/supplier/logs":        accessTokenScopeRule("profile:read"),
+	"GET /api/supplier/stats":       accessTokenScopeRule("profile:read"),
 
 	// router/api-router.go: /api/user (self)
 	"GET /api/user/sessions":                       accessTokenSessionRule,
