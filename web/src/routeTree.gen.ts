@@ -53,6 +53,15 @@ import { Route as AuthenticatedRedemptionCodesIndexRouteImport } from './routes/
 import { Route as AuthenticatedRequestProcessingIndexRouteImport } from './routes/_authenticated/request-processing/index'
 import { Route as AuthenticatedSecurityIndexRouteImport } from './routes/_authenticated/security/index'
 import { Route as AuthenticatedSubscriptionsIndexRouteImport } from './routes/_authenticated/subscriptions/index'
+import { Route as AuthenticatedSupplierApplyRouteImport } from './routes/_authenticated/supplier/apply'
+import { Route as AuthenticatedSupplierChannelsRouteImport } from './routes/_authenticated/supplier/channels'
+import { Route as AuthenticatedSupplierFinanceRouteImport } from './routes/_authenticated/supplier/finance'
+import { Route as AuthenticatedSupplierLogsRouteImport } from './routes/_authenticated/supplier/logs'
+import { Route as AuthenticatedSupplierOverviewRouteImport } from './routes/_authenticated/supplier/overview'
+import { Route as AuthenticatedSupplierPricingRouteImport } from './routes/_authenticated/supplier/pricing'
+import { Route as AuthenticatedSupplierProfileRouteImport } from './routes/_authenticated/supplier/profile'
+import { Route as AuthenticatedSupplierStatsRouteImport } from './routes/_authenticated/supplier/stats'
+import { Route as AuthenticatedSupplierUserBlocksRouteImport } from './routes/_authenticated/supplier/user-blocks'
 import { Route as AuthenticatedSuppliersAdminIndexRouteImport } from './routes/_authenticated/suppliers-admin/index'
 import { Route as AuthenticatedSuppliersAdminSupplierIdRouteImport } from './routes/_authenticated/suppliers-admin/$supplierId'
 import { Route as AuthenticatedSuppliersAdminFinanceRouteImport } from './routes/_authenticated/suppliers-admin/finance'
@@ -315,6 +324,60 @@ const AuthenticatedSubscriptionsIndexRoute =
     path: '/subscriptions/',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
+const AuthenticatedSupplierApplyRoute =
+  AuthenticatedSupplierApplyRouteImport.update({
+    id: '/supplier/apply',
+    path: '/supplier/apply',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedSupplierChannelsRoute =
+  AuthenticatedSupplierChannelsRouteImport.update({
+    id: '/supplier/channels',
+    path: '/supplier/channels',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedSupplierFinanceRoute =
+  AuthenticatedSupplierFinanceRouteImport.update({
+    id: '/supplier/finance',
+    path: '/supplier/finance',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedSupplierLogsRoute =
+  AuthenticatedSupplierLogsRouteImport.update({
+    id: '/supplier/logs',
+    path: '/supplier/logs',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedSupplierOverviewRoute =
+  AuthenticatedSupplierOverviewRouteImport.update({
+    id: '/supplier/overview',
+    path: '/supplier/overview',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedSupplierPricingRoute =
+  AuthenticatedSupplierPricingRouteImport.update({
+    id: '/supplier/pricing',
+    path: '/supplier/pricing',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedSupplierProfileRoute =
+  AuthenticatedSupplierProfileRouteImport.update({
+    id: '/supplier/profile',
+    path: '/supplier/profile',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedSupplierStatsRoute =
+  AuthenticatedSupplierStatsRouteImport.update({
+    id: '/supplier/stats',
+    path: '/supplier/stats',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedSupplierUserBlocksRoute =
+  AuthenticatedSupplierUserBlocksRouteImport.update({
+    id: '/supplier/user-blocks',
+    path: '/supplier/user-blocks',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
 const AuthenticatedSuppliersAdminIndexRoute =
   AuthenticatedSuppliersAdminIndexRouteImport.update({
     id: '/',
@@ -521,6 +584,15 @@ export interface FileRoutesByFullPath {
   '/dashboard/$section': typeof AuthenticatedDashboardSectionRoute
   '/errors/$error': typeof AuthenticatedErrorsErrorRoute
   '/models/$section': typeof AuthenticatedModelsSectionRoute
+  '/supplier/apply': typeof AuthenticatedSupplierApplyRoute
+  '/supplier/channels': typeof AuthenticatedSupplierChannelsRoute
+  '/supplier/finance': typeof AuthenticatedSupplierFinanceRoute
+  '/supplier/logs': typeof AuthenticatedSupplierLogsRoute
+  '/supplier/overview': typeof AuthenticatedSupplierOverviewRoute
+  '/supplier/pricing': typeof AuthenticatedSupplierPricingRoute
+  '/supplier/profile': typeof AuthenticatedSupplierProfileRoute
+  '/supplier/stats': typeof AuthenticatedSupplierStatsRoute
+  '/supplier/user-blocks': typeof AuthenticatedSupplierUserBlocksRoute
   '/suppliers-admin/$supplierId': typeof AuthenticatedSuppliersAdminSupplierIdRoute
   '/suppliers-admin/finance': typeof AuthenticatedSuppliersAdminFinanceRoute
   '/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
@@ -591,6 +663,15 @@ export interface FileRoutesByTo {
   '/dashboard/$section': typeof AuthenticatedDashboardSectionRoute
   '/errors/$error': typeof AuthenticatedErrorsErrorRoute
   '/models/$section': typeof AuthenticatedModelsSectionRoute
+  '/supplier/apply': typeof AuthenticatedSupplierApplyRoute
+  '/supplier/channels': typeof AuthenticatedSupplierChannelsRoute
+  '/supplier/finance': typeof AuthenticatedSupplierFinanceRoute
+  '/supplier/logs': typeof AuthenticatedSupplierLogsRoute
+  '/supplier/overview': typeof AuthenticatedSupplierOverviewRoute
+  '/supplier/pricing': typeof AuthenticatedSupplierPricingRoute
+  '/supplier/profile': typeof AuthenticatedSupplierProfileRoute
+  '/supplier/stats': typeof AuthenticatedSupplierStatsRoute
+  '/supplier/user-blocks': typeof AuthenticatedSupplierUserBlocksRoute
   '/suppliers-admin/$supplierId': typeof AuthenticatedSuppliersAdminSupplierIdRoute
   '/suppliers-admin/finance': typeof AuthenticatedSuppliersAdminFinanceRoute
   '/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
@@ -667,6 +748,15 @@ export interface FileRoutesById {
   '/_authenticated/dashboard/$section': typeof AuthenticatedDashboardSectionRoute
   '/_authenticated/errors/$error': typeof AuthenticatedErrorsErrorRoute
   '/_authenticated/models/$section': typeof AuthenticatedModelsSectionRoute
+  '/_authenticated/supplier/apply': typeof AuthenticatedSupplierApplyRoute
+  '/_authenticated/supplier/channels': typeof AuthenticatedSupplierChannelsRoute
+  '/_authenticated/supplier/finance': typeof AuthenticatedSupplierFinanceRoute
+  '/_authenticated/supplier/logs': typeof AuthenticatedSupplierLogsRoute
+  '/_authenticated/supplier/overview': typeof AuthenticatedSupplierOverviewRoute
+  '/_authenticated/supplier/pricing': typeof AuthenticatedSupplierPricingRoute
+  '/_authenticated/supplier/profile': typeof AuthenticatedSupplierProfileRoute
+  '/_authenticated/supplier/stats': typeof AuthenticatedSupplierStatsRoute
+  '/_authenticated/supplier/user-blocks': typeof AuthenticatedSupplierUserBlocksRoute
   '/_authenticated/suppliers-admin/$supplierId': typeof AuthenticatedSuppliersAdminSupplierIdRoute
   '/_authenticated/suppliers-admin/finance': typeof AuthenticatedSuppliersAdminFinanceRoute
   '/_authenticated/usage-logs/$section': typeof AuthenticatedUsageLogsSectionRoute
@@ -742,6 +832,15 @@ export interface FileRouteTypes {
     | '/dashboard/$section'
     | '/errors/$error'
     | '/models/$section'
+    | '/supplier/apply'
+    | '/supplier/channels'
+    | '/supplier/finance'
+    | '/supplier/logs'
+    | '/supplier/overview'
+    | '/supplier/pricing'
+    | '/supplier/profile'
+    | '/supplier/stats'
+    | '/supplier/user-blocks'
     | '/suppliers-admin/$supplierId'
     | '/suppliers-admin/finance'
     | '/usage-logs/$section'
@@ -812,6 +911,15 @@ export interface FileRouteTypes {
     | '/dashboard/$section'
     | '/errors/$error'
     | '/models/$section'
+    | '/supplier/apply'
+    | '/supplier/channels'
+    | '/supplier/finance'
+    | '/supplier/logs'
+    | '/supplier/overview'
+    | '/supplier/pricing'
+    | '/supplier/profile'
+    | '/supplier/stats'
+    | '/supplier/user-blocks'
     | '/suppliers-admin/$supplierId'
     | '/suppliers-admin/finance'
     | '/usage-logs/$section'
@@ -887,6 +995,15 @@ export interface FileRouteTypes {
     | '/_authenticated/dashboard/$section'
     | '/_authenticated/errors/$error'
     | '/_authenticated/models/$section'
+    | '/_authenticated/supplier/apply'
+    | '/_authenticated/supplier/channels'
+    | '/_authenticated/supplier/finance'
+    | '/_authenticated/supplier/logs'
+    | '/_authenticated/supplier/overview'
+    | '/_authenticated/supplier/pricing'
+    | '/_authenticated/supplier/profile'
+    | '/_authenticated/supplier/stats'
+    | '/_authenticated/supplier/user-blocks'
     | '/_authenticated/suppliers-admin/$supplierId'
     | '/_authenticated/suppliers-admin/finance'
     | '/_authenticated/usage-logs/$section'
@@ -1259,6 +1376,69 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedSubscriptionsIndexRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/supplier/apply': {
+      id: '/_authenticated/supplier/apply'
+      path: '/supplier/apply'
+      fullPath: '/supplier/apply'
+      preLoaderRoute: typeof AuthenticatedSupplierApplyRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/supplier/channels': {
+      id: '/_authenticated/supplier/channels'
+      path: '/supplier/channels'
+      fullPath: '/supplier/channels'
+      preLoaderRoute: typeof AuthenticatedSupplierChannelsRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/supplier/finance': {
+      id: '/_authenticated/supplier/finance'
+      path: '/supplier/finance'
+      fullPath: '/supplier/finance'
+      preLoaderRoute: typeof AuthenticatedSupplierFinanceRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/supplier/logs': {
+      id: '/_authenticated/supplier/logs'
+      path: '/supplier/logs'
+      fullPath: '/supplier/logs'
+      preLoaderRoute: typeof AuthenticatedSupplierLogsRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/supplier/overview': {
+      id: '/_authenticated/supplier/overview'
+      path: '/supplier/overview'
+      fullPath: '/supplier/overview'
+      preLoaderRoute: typeof AuthenticatedSupplierOverviewRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/supplier/pricing': {
+      id: '/_authenticated/supplier/pricing'
+      path: '/supplier/pricing'
+      fullPath: '/supplier/pricing'
+      preLoaderRoute: typeof AuthenticatedSupplierPricingRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/supplier/profile': {
+      id: '/_authenticated/supplier/profile'
+      path: '/supplier/profile'
+      fullPath: '/supplier/profile'
+      preLoaderRoute: typeof AuthenticatedSupplierProfileRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/supplier/stats': {
+      id: '/_authenticated/supplier/stats'
+      path: '/supplier/stats'
+      fullPath: '/supplier/stats'
+      preLoaderRoute: typeof AuthenticatedSupplierStatsRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
+    '/_authenticated/supplier/user-blocks': {
+      id: '/_authenticated/supplier/user-blocks'
+      path: '/supplier/user-blocks'
+      fullPath: '/supplier/user-blocks'
+      preLoaderRoute: typeof AuthenticatedSupplierUserBlocksRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/suppliers-admin/': {
       id: '/_authenticated/suppliers-admin/'
       path: '/'
@@ -1583,6 +1763,15 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedDashboardSectionRoute: typeof AuthenticatedDashboardSectionRoute
   AuthenticatedErrorsErrorRoute: typeof AuthenticatedErrorsErrorRoute
   AuthenticatedModelsSectionRoute: typeof AuthenticatedModelsSectionRoute
+  AuthenticatedSupplierApplyRoute: typeof AuthenticatedSupplierApplyRoute
+  AuthenticatedSupplierChannelsRoute: typeof AuthenticatedSupplierChannelsRoute
+  AuthenticatedSupplierFinanceRoute: typeof AuthenticatedSupplierFinanceRoute
+  AuthenticatedSupplierLogsRoute: typeof AuthenticatedSupplierLogsRoute
+  AuthenticatedSupplierOverviewRoute: typeof AuthenticatedSupplierOverviewRoute
+  AuthenticatedSupplierPricingRoute: typeof AuthenticatedSupplierPricingRoute
+  AuthenticatedSupplierProfileRoute: typeof AuthenticatedSupplierProfileRoute
+  AuthenticatedSupplierStatsRoute: typeof AuthenticatedSupplierStatsRoute
+  AuthenticatedSupplierUserBlocksRoute: typeof AuthenticatedSupplierUserBlocksRoute
   AuthenticatedUsageLogsSectionRoute: typeof AuthenticatedUsageLogsSectionRoute
   AuthenticatedUsageLogsAuditRoute: typeof AuthenticatedUsageLogsAuditRoute
   AuthenticatedChannelsIndexRoute: typeof AuthenticatedChannelsIndexRoute
@@ -1613,6 +1802,15 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedDashboardSectionRoute: AuthenticatedDashboardSectionRoute,
   AuthenticatedErrorsErrorRoute: AuthenticatedErrorsErrorRoute,
   AuthenticatedModelsSectionRoute: AuthenticatedModelsSectionRoute,
+  AuthenticatedSupplierApplyRoute: AuthenticatedSupplierApplyRoute,
+  AuthenticatedSupplierChannelsRoute: AuthenticatedSupplierChannelsRoute,
+  AuthenticatedSupplierFinanceRoute: AuthenticatedSupplierFinanceRoute,
+  AuthenticatedSupplierLogsRoute: AuthenticatedSupplierLogsRoute,
+  AuthenticatedSupplierOverviewRoute: AuthenticatedSupplierOverviewRoute,
+  AuthenticatedSupplierPricingRoute: AuthenticatedSupplierPricingRoute,
+  AuthenticatedSupplierProfileRoute: AuthenticatedSupplierProfileRoute,
+  AuthenticatedSupplierStatsRoute: AuthenticatedSupplierStatsRoute,
+  AuthenticatedSupplierUserBlocksRoute: AuthenticatedSupplierUserBlocksRoute,
   AuthenticatedUsageLogsSectionRoute: AuthenticatedUsageLogsSectionRoute,
   AuthenticatedUsageLogsAuditRoute: AuthenticatedUsageLogsAuditRoute,
   AuthenticatedChannelsIndexRoute: AuthenticatedChannelsIndexRoute,

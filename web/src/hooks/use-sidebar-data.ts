@@ -42,6 +42,7 @@ import { useTranslation } from 'react-i18next'
 
 import type { SidebarBadges, SidebarData } from '@/components/layout/types'
 import { hasPermission } from '@/lib/admin-permissions'
+import { useSupplierNavigation } from '@/features/supplier-console/navigation'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -59,6 +60,7 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
       state.auth.user.role >= ROLE.ADMIN &&
       hasPermission(state.auth.user, 'supplier', 'read')
   )
+  const supplierNavigation = useSupplierNavigation()
 
   return {
     navGroups: [
@@ -205,6 +207,7 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
           },
         ],
       },
+      ...supplierNavigation,
     ],
   }
 }

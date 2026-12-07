@@ -957,4 +957,9 @@ export const STATIC_I18N_KEYS = [
   'Channel priorities changed. Refresh and try again.',
   'Invalid channel priority move',
   'Channel priority is outside the sortable range',
+  // Supplier console API errors.
+  'Invalid supplier parameters',
+  'Supplier operation is forbidden',
+  'Supplier record not found',
+  'Supplier status or group name conflicts with existing data',
 ] as const
