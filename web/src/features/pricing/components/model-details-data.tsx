@@ -39,6 +39,7 @@ type ModelUptimeResponse = {
   data: {
     overall: DailyUptime[]
     groups: Record<string, DailyUptime[]>
+    group_uptime_7d: Record<string, number>
   }
 }
 

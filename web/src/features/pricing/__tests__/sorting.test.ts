@@ -16,9 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useSearch } from '@tanstack/react-router'
 import { act, renderHook } from '@testing-library/react'
-import { afterEach, describe, expect, test, vi } from 'vitest'
+import { describe, expect, test } from 'vitest'
 
 import { SORT_OPTIONS } from '../constants'
 import { useFilters } from '../hooks/use-filters'
@@ -29,15 +28,6 @@ import {
 } from '../lib/filters'
 import { getModelSuppliers } from '../lib/suppliers'
 import type { ModelOrder, PricingData, PricingModel } from '../types'
-
-vi.mock('@tanstack/react-router', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@tanstack/react-router')>()),
-  useSearch: vi.fn(() => ({})),
-}))
-
-afterEach(() => {
-  vi.mocked(useSearch).mockReturnValue({})
-})
 
 function pricingModel(
   modelName: string,
@@ -213,9 +203,9 @@ describe('model order sorting', () => {
   })
 
   test('keeps name order for old links with sort=name', () => {
-    vi.mocked(useSearch).mockReturnValue({ sort: 'name' })
-
-    const { result } = renderHook(() => useFilters(squareModels, order))
+    const { result } = renderHook(() =>
+      useFilters(squareModels, order, undefined, { sort: 'name' })
+    )
 
     expect(result.current.filteredModels.map((m) => m.model_name)).toEqual(
       nameOrder
@@ -288,12 +278,16 @@ describe('model catalog filtering', () => {
         model_price: 0,
       }),
     ].map((model) => ({ ...model, suppliers: getModelSuppliers(model, data) }))
-    vi.mocked(useSearch).mockReturnValue({ sort: SORT_OPTIONS.INPUT_PRICE_LOW })
     const { result } = renderHook(() =>
-      useFilters(rows, undefined, {
-        expensive: ['disabled'],
-        'only-disabled': ['disabled'],
-      })
+      useFilters(
+        rows,
+        undefined,
+        {
+          expensive: ['disabled'],
+          'only-disabled': ['disabled'],
+        },
+        { sort: SORT_OPTIONS.INPUT_PRICE_LOW }
+      )
     )
     expect(result.current.filteredModels.map((row) => row.model_name)).toEqual([
       'cheaper',

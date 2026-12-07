@@ -70,6 +70,7 @@ export interface PricingSidebarProps {
   quotaTypeFilter: string
   endpointTypeFilter: string
   vendorFilter: string
+  hideSupplierFilter?: boolean
   groupFilter: string
   tagFilter: string
   onQuotaTypeChange: (value: string) => void
@@ -367,13 +368,15 @@ export const PricingSidebar = memo(function PricingSidebar(
       )}
 
       <div className='space-y-1'>
-        <FilterSection
-          locale={locale}
-          title={t('Suppliers')}
-          value={props.groupFilter}
-          options={supplierOptions}
-          onChange={props.onGroupChange}
-        />
+        {!props.hideSupplierFilter && (
+          <FilterSection
+            locale={locale}
+            title={t('Suppliers')}
+            value={props.groupFilter}
+            options={supplierOptions}
+            onChange={props.onGroupChange}
+          />
+        )}
         {catalog &&
           CATALOG_METADATA_FIELDS.map(
             (field) =>

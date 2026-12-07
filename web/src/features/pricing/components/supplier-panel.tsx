@@ -58,11 +58,7 @@ import type {
   PricingModel,
   SupplierStats,
 } from '../types'
-import {
-  useModelSupplierStats,
-  useModelUptime,
-  type DailyUptime,
-} from './model-details-data'
+import { useModelSupplierStats, useModelUptime } from './model-details-data'
 import { ModelPriceCell, type ModelPriceCellOptions } from './model-price-cell'
 
 const NO_STATS: Record<string, SupplierStats> = {}
@@ -232,6 +228,16 @@ export function SupplierPanel(props: {
             <TableBody>
               {rows.map((supplier) => {
                 const metric = metrics[supplier.group]
+                const weeklyRate =
+                  uptime.data?.group_uptime_7d?.[supplier.group]
+                let weeklyAvailability = unavailable
+                if (weeklyRate != null) {
+                  weeklyAvailability = t('{{value}}%', {
+                    value: formatNumber(weeklyRate * 100, locale),
+                  })
+                } else if (uptime.data) {
+                  weeklyAvailability = t('Insufficient data')
+                }
                 return (
                   <TableRow key={supplier.group}>
                     <TableCell className='max-w-64 min-w-40 break-words whitespace-normal'>
@@ -345,13 +351,7 @@ export function SupplierPanel(props: {
                           })
                         : unavailable}
                     </TableCell>
-                    <TableCell>
-                      <SupplierWeeklyUptime
-                        days={uptime.data?.groups?.[supplier.group]}
-                        unavailable={unavailable}
-                        locale={locale}
-                      />
-                    </TableCell>
+                    <TableCell>{weeklyAvailability}</TableCell>
                     <TableCell>
                       <Switch
                         aria-label={t('Enable {{supplier}}', {
@@ -383,13 +383,6 @@ export function SupplierPanel(props: {
               {t('Prices shown per {{unit}} tokens', {
                 unit: pricingOptions.tokenUnit === 'K' ? '1K' : '1M',
               })}
-            </p>
-          )}
-          {uptime.data && (
-            <p className='text-muted-foreground text-xs'>
-              {t(
-                '7-day availability uses the request counts from days with sufficient data.'
-              )}
             </p>
           )}
         </>
@@ -441,26 +434,5 @@ function SupplierTokenPriceCells(props: {
         {price ?? '—'}
       </TableCell>
     )
-  })
-}
-
-function SupplierWeeklyUptime(props: {
-  days?: DailyUptime[]
-  unavailable: string
-  locale?: string
-}) {
-  const { t } = useTranslation()
-  if (!props.days) return props.unavailable
-
-  let samples = 0
-  let successes = 0
-  for (const day of props.days.slice(-7)) {
-    if (day.insufficient || day.uptime_rate == null) continue
-    samples += day.sample_count
-    successes += day.uptime_rate * day.sample_count
-  }
-  if (samples === 0) return t('Insufficient data')
-  return t('{{value}}%', {
-    value: formatNumber((successes / samples) * 100, props.locale),
   })
 }

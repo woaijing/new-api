@@ -40,10 +40,10 @@ import type { DailyUptime } from './model-details-data'
 // Uptime sparkline
 // ---------------------------------------------------------------------------
 //
-// Compact 30-day uptime visualisation: a row of small coloured bars where:
-//   - Bar colour reflects per-day uptime (green / amber / red)
-//   - Bar height reflects severity (the worse the day, the shorter the bar)
-//   - Hovering a bar reveals the exact date and uptime
+// Compact 24-hour uptime visualisation: a row of small coloured bars where:
+//   - Bar colour reflects uptime per time bucket (green / amber / red)
+//   - Bar height reflects severity (the lower the uptime, the shorter the bar)
+//   - Hovering a bar reveals the bucket time and uptime
 //
 // Useful as a header strip ("at-a-glance" status) and as a per-row visual
 // inside the per-group performance table.
@@ -68,6 +68,7 @@ function heightFor(uptime: number): string {
 }
 
 export function UptimeSparkline(props: UptimeSparklineProps) {
+  const { t } = useTranslation()
   const size = props.size ?? 'md'
   const showOverall = props.showOverall ?? true
 
@@ -92,7 +93,7 @@ export function UptimeSparkline(props: UptimeSparklineProps) {
       <div
         className={cn('flex items-end', containerHeight, gap)}
         role='img'
-        aria-label={`30 day uptime ${overall.toFixed(2)}%`}
+        aria-label={`${t('Request success rate sampled over the last 24 hours')} · ${formatUptimePct(overall)}`}
       >
         {props.series.map((day) => (
           <Tooltip key={day.date}>

@@ -16,7 +16,6 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useSearch } from '@tanstack/react-router'
 import { useMemo, useCallback, useState } from 'react'
 
 import { useDebounce } from '@/hooks/use-debounce'
@@ -39,7 +38,7 @@ import {
 import type { ModelOrder, PricingModel, TokenUnit } from '../types'
 import { useBillingTime } from './use-billing-time'
 
-type FilterState = {
+export type FilterState = {
   search?: string
   sort?: string
   vendor?: string
@@ -63,21 +62,12 @@ function normalizeViewMode(value: unknown): ViewMode {
 export function useFilters(
   models: PricingModel[],
   modelOrder?: ModelOrder,
-  disabledSuppliers?: Record<string, string[]> | null
+  disabledSuppliers?: Record<string, string[]> | null,
+  initialFilters?: FilterState
 ) {
-  const search = useSearch({ from: '/pricing/' })
-  const [filterState, setFilterState] = useState<FilterState>(() => ({
-    search: search.search,
-    sort: search.sort,
-    vendor: search.vendor,
-    group: search.group,
-    quotaType: search.quotaType,
-    endpointType: search.endpointType,
-    tag: search.tag,
-    tokenUnit: search.tokenUnit,
-    view: search.view,
-    rechargePrice: search.rechargePrice,
-  }))
+  const [filterState, setFilterState] = useState<FilterState>(
+    () => initialFilters ?? {}
+  )
 
   const catalogFilters = filterState.catalog
   const setCatalogFilters = useCallback((catalog: CatalogFilters) => {

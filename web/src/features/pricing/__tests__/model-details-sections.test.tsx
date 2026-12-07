@@ -30,6 +30,7 @@ import {
 } from '../components/model-details'
 import { ModelDetailsAvailability } from '../components/model-details-availability'
 import { ModelDetailsCacheHitRates } from '../components/model-details-performance'
+import { UptimeSparkline } from '../components/model-details-uptime-sparkline'
 import type { PricingModel } from '../types'
 
 vi.mock('@visactor/react-vchart', () => ({ VChart: () => null }))
@@ -96,6 +97,21 @@ it('omits the capabilities heading when the model has no metadata for it', () =>
   expect(
     screen.queryByRole('heading', { name: 'Capabilities' })
   ).not.toBeInTheDocument()
+})
+
+it('labels the hourly sparkline as 24-hour uptime', () => {
+  render(
+    <UptimeSparkline
+      series={[
+        { date: '09:00', uptime_pct: 95, incidents: 0, outage_minutes: 0 },
+      ]}
+    />
+  )
+  expect(
+    screen.getByRole('img', {
+      name: /Request success rate sampled over the last 24 hours.*95/,
+    })
+  ).toBeVisible()
 })
 
 it('shows insufficient days without percentages and switches to the selected supplier', async () => {
