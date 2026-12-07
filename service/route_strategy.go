@@ -8,7 +8,13 @@ import (
 	"sort"
 	"strconv"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service/supplierstats"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/supplier_setting"
+	"github.com/gin-gonic/gin"
 )
 
 type routeStrategyOptions struct {
@@ -54,9 +60,12 @@ func orderSupplierGroups(strategy, modelName, userGroup string, groups []string,
 	ratio func(userGroup, group, modelName string) float64,
 	stats func(modelName, group string) (supplierstats.Stats, bool),
 	options routeStrategyOptions, shuffle func(int, func(int, int)),
-) []string {
-	if len(groups) < 2 || (strategy != "price" && strategy != "speed" && strategy != "balanced") {
-		return slices.Clone(groups)
+) ([]string, string) {
+	if len(groups) < 2 {
+		return slices.Clone(groups), "single_candidate"
+	}
+	if strategy != "price" && strategy != "speed" && strategy != "balanced" {
+		return slices.Clone(groups), "default_order"
 	}
 
 	billingModelName := ResolveBillingModelName(modelName)
@@ -133,12 +142,66 @@ func orderSupplierGroups(strategy, modelName, userGroup string, groups []string,
 	for i, entry := range scores {
 		ordered[i] = entry.group
 	}
-	return ordered
+	if strategy != "price" && maxSpeed == 0 {
+		return ordered, "insufficient_metrics"
+	}
+	return ordered, ""
 }
 
 func orderRequestSupplierGroups(strategy, modelName, userGroup string, groups []string) []string {
-	return orderSupplierGroups(strategy, modelName, userGroup, groups,
-		func(userGroup, group, modelName string) float64 {
-			return ResolveGroupRatio(userGroup, group, modelName).GroupRatio
-		}, supplierstats.Get, requestRouteOptions, rand.Shuffle)
+	ordered, _ := orderSupplierGroups(strategy, modelName, userGroup, groups,
+		supplierRouteRatio, supplierstats.Get, requestRouteOptions, rand.Shuffle)
+	return ordered
+}
+
+func supplierRouteRatio(userGroup, group, modelName string) float64 {
+	return ResolveGroupRatio(userGroup, group, modelName).GroupRatio
+}
+
+// PreferredSupplierGroups previews the inherited Auto list without shuffling ties.
+// As in relay selection, rank the Auto groups before looking for one serving the model.
+func PreferredSupplierGroups(c *gin.Context, modelName string, enabledGroups []string,
+	stats func(string, string) (supplierstats.Stats, bool),
+) (map[string]string, map[string]string) {
+	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+	groups := slices.DeleteFunc(GetRequestAutoGroups(c, userGroup), func(group string) bool {
+		return supplierDisabled(c, modelName, group)
+	})
+	preferred, basis := make(map[string]string), make(map[string]string)
+	if len(groups) == 0 {
+		return preferred, basis
+	}
+	serving := make(map[string]bool, len(enabledGroups))
+	for _, group := range enabledGroups {
+		serving[group] = true
+	}
+	for _, group := range model.GetCachedModelEnableGroups(ratio_setting.RoutingMatchModelName(modelName)) {
+		serving[group] = true
+	}
+	candidates := 0
+	for _, group := range groups {
+		if serving[group] {
+			candidates++
+		}
+	}
+	for _, strategy := range []string{"price", "speed", "balanced"} {
+		order, reason := orderSupplierGroups(strategy, modelName, userGroup, groups,
+			supplierRouteRatio, stats, requestRouteOptions, func(int, func(int, int)) {})
+		for _, group := range order {
+			if !serving[group] {
+				continue
+			}
+			if !supplier_setting.GetProfile(group).Hidden {
+				preferred[strategy] = group
+				if candidates == 1 {
+					reason = "single_candidate"
+				}
+				if reason != "" {
+					basis[strategy] = reason
+				}
+			}
+			break
+		}
+	}
+	return preferred, basis
 }

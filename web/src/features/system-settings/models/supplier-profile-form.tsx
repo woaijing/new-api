@@ -35,6 +35,21 @@ import {
 } from './supplier-settings-data'
 
 const profileSchema = z.object({
+  long_description: z.string().refine((value) => [...value].length <= 4000),
+  website: z.string().refine((value) => {
+    if (value === '') return true
+    if (
+      !value.startsWith('https://') ||
+      new TextEncoder().encode(value).length > 512
+    ) {
+      return false
+    }
+    if (/[\\ \t\r\n]/.test(value)) return false
+    if (!URL.canParse(value)) return false
+    const address = new URL(value)
+    return Boolean(address.hostname && !address.username && !address.password)
+  }),
+  joined_at: z.number().int().safe().nullable(),
   display_name: z.string().refine((value) => [...value].length <= 128),
   description: z.string().refine((value) => [...value].length <= 1024),
   icon: z.string(),
@@ -52,6 +67,9 @@ function profileFields(profile: SupplierProfile): ProfileFields {
   return {
     display_name: profile.display_name ?? '',
     description: profile.description ?? '',
+    long_description: profile.long_description ?? '',
+    website: profile.website ?? '',
+    joined_at: profile.joined_at ?? null,
     icon: profile.icon ?? '',
     tags: profile.tags?.join('\n') ?? '',
     sort: profile.sort ?? 0,
@@ -114,6 +132,16 @@ export function SupplierProfileForm(props: {
       label: t('Description'),
       error: t('Description must be at most 1024 characters'),
     },
+    {
+      name: 'long_description',
+      label: t('Long description'),
+      error: t('Long description must be at most 4000 characters'),
+    },
+    {
+      name: 'website',
+      label: t('Supplier website'),
+      error: t('Enter a valid HTTPS URL of at most 512 bytes'),
+    },
     { name: 'icon', label: t('Icon'), error: '' },
     { name: 'tags', label: t('Tags (one per line)'), error: '' },
   ] as const
@@ -125,12 +153,17 @@ export function SupplierProfileForm(props: {
           const invalid = Boolean(form.formState.errors[name])
           const fieldId = `${id}${name}`
           const Component =
-            name === 'description' || name === 'tags' ? Textarea : Input
+            name === 'description' ||
+            name === 'long_description' ||
+            name === 'tags'
+              ? Textarea
+              : Input
           return (
             <div key={name} className='space-y-2'>
               <Label htmlFor={fieldId}>{label}</Label>
               <Component
                 id={fieldId}
+                type={name === 'website' ? 'url' : undefined}
                 aria-invalid={invalid}
                 aria-describedby={invalid ? `${fieldId}-error` : undefined}
                 {...form.register(name)}
@@ -147,6 +180,35 @@ export function SupplierProfileForm(props: {
             </div>
           )
         })}
+        <div className='space-y-2'>
+          <Label htmlFor={`${id}-joined-at`}>
+            {t('Joined at (Unix seconds)')}
+          </Label>
+          <Input
+            id={`${id}-joined-at`}
+            type='number'
+            step='1'
+            aria-invalid={Boolean(form.formState.errors.joined_at)}
+            aria-describedby={
+              form.formState.errors.joined_at
+                ? `${id}-joined-at-error`
+                : undefined
+            }
+            {...form.register('joined_at', {
+              setValueAs: (value: string | number | null) =>
+                value === '' || value === null ? null : Number(value),
+            })}
+          />
+          {form.formState.errors.joined_at && (
+            <p
+              id={`${id}-joined-at-error`}
+              role='alert'
+              className='text-destructive text-sm'
+            >
+              {t('Enter a whole number')}
+            </p>
+          )}
+        </div>
         <div className='space-y-2'>
           <Label htmlFor={`${id}-sort`}>{t('Sort Order')}</Label>
           <Input

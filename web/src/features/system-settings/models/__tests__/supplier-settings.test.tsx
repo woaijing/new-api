@@ -184,11 +184,20 @@ describe('supplier settings', () => {
     expect(await screen.findByDisplayValue('OpenAI')).toBeVisible()
   })
 
-  it('saves the description, icon, tags, sort order and hidden status', async () => {
+  it('saves supplier profile details and clears an optional join timestamp', async () => {
     const { user, options } = setup()
     await screen.findByLabelText('Display Name')
     fireEvent.change(screen.getByLabelText('Description'), {
       target: { value: 'Fast service' },
+    })
+    fireEvent.change(screen.getByLabelText('Long description'), {
+      target: { value: 'More about this supplier' },
+    })
+    fireEvent.change(screen.getByLabelText('Supplier website'), {
+      target: { value: 'https://example.com/' },
+    })
+    fireEvent.change(screen.getByLabelText('Joined at (Unix seconds)'), {
+      target: { value: '1740000000' },
     })
     fireEvent.change(screen.getByLabelText('Icon'), {
       target: { value: 'https://example.com/icon.png' },
@@ -207,11 +216,36 @@ describe('supplier settings', () => {
     expect(JSON.parse(options.get(PROFILES_OPTION) ?? '{}').default).toEqual({
       display_name: 'Original',
       description: 'Fast service',
+      long_description: 'More about this supplier',
+      website: 'https://example.com/',
+      joined_at: 1740000000,
       icon: 'https://example.com/icon.png',
       tags: ['Fast', 'Vision'],
       sort: -2,
       hidden: true,
     })
+
+    await user.clear(screen.getByLabelText('Joined at (Unix seconds)'))
+    await user.click(
+      screen.getByRole('button', { name: 'Save supplier profile' })
+    )
+    expect(
+      JSON.parse(options.get(PROFILES_OPTION) ?? '{}').default.joined_at
+    ).toBeNull()
+  })
+
+  it('shows an error and skips saving when the supplier website uses HTTP', async () => {
+    const { user, put } = setup()
+    const website = await screen.findByLabelText('Supplier website')
+    fireEvent.change(website, { target: { value: 'http://example.com' } })
+    await user.click(
+      screen.getByRole('button', { name: 'Save supplier profile' })
+    )
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Enter a valid HTTPS URL of at most 512 bytes'
+    )
+    expect(website).toHaveAttribute('aria-invalid', 'true')
+    expect(put).not.toHaveBeenCalled()
   })
 
   it('keeps an unsaved group multiplier when a supplier profile is saved', async () => {

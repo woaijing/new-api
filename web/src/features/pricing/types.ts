@@ -56,6 +56,9 @@ export type BillingPluginVariant = {
 }
 
 export type SupplierProfile = {
+  long_description?: string
+  website?: string
+  joined_at?: number
   display_name: string
   description: string
   icon: string
@@ -78,6 +81,8 @@ export type SupplierStatsResponse = {
   success: boolean
   message?: string
   data: Record<string, SupplierStats>
+  preferred?: Partial<Record<'price' | 'speed' | 'balanced', string>>
+  basis?: Partial<Record<'price' | 'speed' | 'balanced', string>>
   snapshot_age_sec: number
 }
 
