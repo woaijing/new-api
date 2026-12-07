@@ -11,9 +11,7 @@ import (
 
 const DefaultMaxTokenAutoGroups = 5
 
-var autoGroups = []string{
-	"default",
-}
+var autoGroups atomic.Pointer[[]string]
 
 var DefaultUseAutoGroup = false
 
@@ -21,27 +19,34 @@ var maxTokenAutoGroups atomic.Int64
 
 func init() {
 	maxTokenAutoGroups.Store(DefaultMaxTokenAutoGroups)
+	defaults := []string{"default"}
+	autoGroups.Store(&defaults)
 }
 
 func ContainsAutoGroup(group string) bool {
-	return slices.Contains(autoGroups, group)
+	return slices.Contains(GetAutoGroups(), group)
 }
 
 func UpdateAutoGroupsByJsonString(jsonString string) error {
-	autoGroups = make([]string, 0)
-	return common.Unmarshal([]byte(jsonString), &autoGroups)
+	groups := make([]string, 0)
+	if err := common.Unmarshal([]byte(jsonString), &groups); err != nil {
+		return err
+	}
+	autoGroups.Store(&groups)
+	return nil
 }
 
 func AutoGroups2JsonString() string {
-	jsonBytes, err := common.Marshal(autoGroups)
+	jsonBytes, err := common.Marshal(GetAutoGroups())
 	if err != nil {
 		return "[]"
 	}
 	return string(jsonBytes)
 }
 
+// GetAutoGroups returns the current immutable snapshot. Callers must not modify it.
 func GetAutoGroups() []string {
-	return autoGroups
+	return *autoGroups.Load()
 }
 
 func GetMaxTokenAutoGroups() int {

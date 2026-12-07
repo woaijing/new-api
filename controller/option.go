@@ -136,8 +136,9 @@ func GetOptions(c *gin.Context) {
 }
 
 type OptionUpdateRequest struct {
-	Key   string `json:"key"`
-	Value any    `json:"value"`
+	Key           string  `json:"key"`
+	Value         any     `json:"value"`
+	ExpectedValue *string `json:"expected_value"`
 }
 
 func UpdatePasskeyDomains(c *gin.Context) {
@@ -423,7 +424,15 @@ func UpdateOption(c *gin.Context) {
 		common.ApiSuccess(c, change)
 		return
 	}
-	err = model.UpdateOption(option.Key, option.Value.(string))
+	if option.ExpectedValue != nil {
+		err = model.UpdateSupplierGroupOption(option.Key, option.Value.(string), option.ExpectedValue)
+	} else {
+		err = model.UpdateOption(option.Key, option.Value.(string))
+	}
+	if errors.Is(err, model.ErrSupplierOptionChanged) {
+		common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage("Supplier option changed"), gin.H{"code": "SUPPLIER_OPTION_CHANGED"})
+		return
+	}
 	if err != nil {
 		if errors.Is(err, system_setting.ErrPasskeyRPIDInvalid) {
 			writeSecurityOperationError(c, err)
