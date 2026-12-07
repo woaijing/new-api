@@ -22,6 +22,7 @@ type SupplierSummary struct {
 	AvgTtftMs    int64
 	AvgLatencyMs int64
 	AvgTps       float64
+	CacheHitRate *float64
 }
 
 type liveSupplierBucket struct {
@@ -149,6 +150,8 @@ func QuerySupplierSummaries(ctx context.Context, startTs, endTs int64) (map[Supp
 		value.totalLatencyMs += row.TotalLatencyMs
 		value.ttftSumMs += row.TtftSumMs
 		value.ttftCount += row.TtftCount
+		value.promptTokens += row.PromptTokens
+		value.cachedTokens += row.CachedTokens
 		value.outputTokens += row.OutputTokens
 		value.generationMs += row.GenerationMs
 		if bucket.redis.requestCount > 0 && bucket.redis.requestCount >= value.requestCount {
@@ -184,6 +187,7 @@ func QuerySupplierSummaries(ctx context.Context, startTs, endTs int64) (map[Supp
 			AvgTtftMs:    avg(total.ttftSumMs, total.ttftCount),
 			AvgLatencyMs: avg(total.totalLatencyMs, total.requestCount),
 			AvgTps:       avgTps(total),
+			CacheHitRate: sampleRatio(total.cachedTokens, total.promptTokens),
 		}
 	}
 	return result, nil

@@ -124,6 +124,7 @@ type pricingSupplierStats struct {
 	AvgLatencyMs int64   `json:"avg_latency_ms"`
 	AvgTps       float64 `json:"avg_tps"`
 	WindowSec    int64   `json:"window_sec"`
+	CacheHitRate *float64 `json:"cache_hit_rate,omitempty"`
 }
 
 func GetPricingSupplierStats(c *gin.Context) {

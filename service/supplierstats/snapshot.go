@@ -21,6 +21,7 @@ type Stats struct {
 	AvgLatencyMs int64
 	AvgTps       float64
 	WindowSec    int64
+	CacheHitRate *float64 // read-only; owned by the published snapshot
 }
 
 type snapshot struct {
@@ -50,6 +51,7 @@ func Get(model, group string) (Stats, bool) {
 		AvgLatencyMs: value.AvgLatencyMs,
 		AvgTps:       value.AvgTps,
 		WindowSec:    saved.windowSec,
+		CacheHitRate: value.CacheHitRate,
 	}, true
 }
 

@@ -5,16 +5,21 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
 )
 
 func TestClassifyRelayOutcome(t *testing.T) {
@@ -386,4 +391,197 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestPostgresDailyUptimeAndCacheHitRate(t *testing.T) {
+	dsn := os.Getenv("TEST_PERF_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("TEST_PERF_POSTGRES_DSN is not configured")
+	}
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	oldDB := model.DB
+	oldType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	model.DB = db
+	common.SetDatabaseTypes(common.DatabaseTypePostgreSQL, oldLogType)
+	t.Cleanup(func() {
+		model.DB = oldDB
+		common.SetDatabaseTypes(oldType, oldLogType)
+		hotBuckets.Clear()
+		require.NoError(t, sqlDB.Close())
+	})
+	ctx := context.Background()
+	var version string
+	require.NoError(t, db.Raw("SELECT version()").Scan(&version).Error)
+	t.Log(version)
+	require.NoError(t, db.AutoMigrate(&model.PerfMetric{}, &model.PerfMetricDaily{}))
+	upgrade := db.Begin()
+	require.NoError(t, upgrade.Error)
+	require.NoError(t, upgrade.Migrator().DropColumn(&model.PerfMetric{}, "CachedTokens"))
+	require.NoError(t, upgrade.Migrator().DropColumn(&model.PerfMetric{}, "PromptTokens"))
+	require.NoError(t, upgrade.Exec("INSERT INTO perf_metrics (model_name, \"group\", bucket_ts, request_count) VALUES (?, ?, ?, ?)", "t38-legacy", "a", -38, 21).Error)
+	for range 2 {
+		require.NoError(t, upgrade.AutoMigrate(&model.PerfMetric{}, &model.PerfMetricDaily{}))
+	}
+	var legacy model.PerfMetric
+	require.NoError(t, upgrade.Where("model_name = ?", "t38-legacy").Take(&legacy).Error)
+	assert.EqualValues(t, 21, legacy.RequestCount)
+	assert.Zero(t, legacy.PromptTokens)
+	assert.Zero(t, legacy.CachedTokens)
+	assert.True(t, upgrade.Migrator().HasIndex(&model.PerfMetric{}, "idx_perf_model_group_bucket"))
+	require.NoError(t, upgrade.Rollback().Error)
+
+	t.Run("three protocol usage fixtures reach supplier query", func(t *testing.T) {
+		hotBuckets.Clear()
+		hour := bucketStart(time.Now().Unix())
+		for _, tc := range []struct {
+			group string
+			usage *dto.BillingUsage
+			want  float64
+		}{
+			{"openai", dto.NewOpenAIChatBillingUsage(&dto.Usage{PromptTokens: 100, PromptTokensDetails: dto.InputTokenDetails{CachedTokens: 25}}), 0.25},
+			{"claude", dto.NewClaudeMessagesBillingUsage(&dto.ClaudeUsage{InputTokens: 40, CacheReadInputTokens: 40, CacheCreationInputTokens: 20}), 0.4},
+			{"gemini", dto.NewGeminiChatBillingUsage(&dto.GeminiUsageMetadata{PromptTokenCount: 100, CachedContentTokenCount: 60}), 0.6},
+		} {
+			usage, ok := tc.usage.CanonicalUsage()
+			require.True(t, ok)
+			info := &relaycommon.RelayInfo{OriginModelName: "t38-cache", UsingGroup: tc.group, StartTime: time.Now()}
+			info.SetPerformanceInputUsage(usage, usage.UsageSemantic == dto.BillingUsageSemanticAnthropic)
+			RecordRelayResult(ctx, info, nil)
+		}
+		Record(Sample{Model: "t38-cache", Group: "missing", Success: true})
+		// Move the live buckets to a completed hour to exercise the actual flush.
+		completed := make(map[bucketKey]*atomicBucket)
+		hotBuckets.Range(func(key, val any) bool {
+			k := key.(bucketKey)
+			k.bucketTs = hour - 3600
+			completed[k] = val.(*atomicBucket)
+			return true
+		})
+		hotBuckets.Clear()
+		for key, bucket := range completed {
+			hotBuckets.Store(key, bucket)
+		}
+		flushCompletedBuckets()
+		summaries, err := QuerySupplierSummaries(ctx, hour-3600, hour)
+		require.NoError(t, err)
+		for group, want := range map[string]float64{"openai": 0.25, "claude": 0.4, "gemini": 0.6} {
+			summary := summaries[SupplierKey{Model: "t38-cache", Group: group}]
+			require.NotNil(t, summary.CacheHitRate, "group %s", group)
+			assert.Equal(t, want, *summary.CacheHitRate)
+		}
+		assert.Nil(t, summaries[SupplierKey{Model: "t38-cache", Group: "missing"}].CacheHitRate)
+	})
+
+	today := siteDay(time.Now())
+	yesterday := today.AddDate(0, 0, -1)
+	date := yesterday.Format(time.DateOnly)
+	first := today.AddDate(0, 0, -30).Format(time.DateOnly)
+	require.NoError(t, db.Where("date >= ? AND date < ?", first, today.Format(time.DateOnly)).Delete(&model.PerfMetricDaily{}).Error)
+	t.Cleanup(func() {
+		assert.NoError(t, db.Where("date >= ? AND date < ?", first, today.Format(time.DateOnly)).Delete(&model.PerfMetricDaily{}).Error)
+		assert.NoError(t, db.Where("model_name LIKE ?", "t38-%").Delete(&model.PerfMetric{}).Error)
+	})
+	assert.Equal(t, 16, yesterday.UTC().Hour())
+	hotBuckets.Clear()
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	info := &relaycommon.RelayInfo{OriginModelName: "t38-uptime", UsingGroup: "t38-supplier", StartTime: time.Now()}
+	RecordRelayResult(canceled, info, types.NewError(context.Canceled, types.ErrorCodeDoRequestFailed))
+	RecordRelayResult(ctx, info, types.NewErrorWithStatusCode(errors.New("rate limited"), types.ErrorCodeInvalidRequest, 429))
+	RecordRelayResult(ctx, info, types.NewError(errors.New("quota"), types.ErrorCodeInsufficientUserQuota))
+	RecordRelayResult(ctx, info, types.NewErrorWithStatusCode(context.DeadlineExceeded, types.ErrorCodeChannelTimeout, 504))
+	recorded := mergedHotBuckets()[bucketKey{model: info.OriginModelName, group: "t38-supplier"}]
+	assert.EqualValues(t, 1, recorded.requestCount)
+	assert.Zero(t, recorded.successCount)
+	for _, entry := range []struct {
+		bucket         time.Time
+		count, success int64
+	}{
+		{yesterday.Add(-time.Hour), 200, 200},
+		{yesterday, 19, 19},
+		{today.Add(-time.Hour), recorded.requestCount, recorded.successCount},
+		{today, 200, 0},
+	} {
+		require.NoError(t, model.UpsertPerfMetric(&model.PerfMetric{
+			ModelName: info.OriginModelName, Group: "t38-supplier", BucketTs: entry.bucket.Unix(), RequestCount: entry.count, SuccessCount: entry.success,
+		}))
+	}
+
+	lock := db.Begin()
+	require.NoError(t, lock.Error)
+	t.Cleanup(func() { _ = lock.Rollback() })
+	lockDate := yesterday.Year()*10000 + int(yesterday.Month())*100 + yesterday.Day()
+	require.NoError(t, lock.Exec("SELECT pg_advisory_xact_lock(?, ?)", 0x504d4431, lockDate).Error)
+	type attempt struct {
+		done bool
+		err  error
+	}
+	outcomes := make(chan attempt, 2)
+	for range 2 {
+		go func() {
+			done, err := model.RollupPerfMetricDate(ctx, yesterday)
+			outcomes <- attempt{done, err}
+		}()
+	}
+	for range 2 {
+		outcome := <-outcomes
+		require.NoError(t, outcome.err)
+		assert.False(t, outcome.done)
+	}
+	require.NoError(t, lock.Rollback().Error)
+	done, err := model.RollupPerfMetricDate(ctx, yesterday)
+	require.NoError(t, err)
+	assert.True(t, done)
+	// New hourly writes cannot change an already completed day's totals.
+	require.NoError(t, model.UpsertPerfMetric(&model.PerfMetric{ModelName: info.OriginModelName, Group: "t38-supplier", BucketTs: yesterday.Unix(), RequestCount: 10}))
+	done, err = rollupCompletedDays(ctx, today.Add(time.Hour), today, true, 3600, 5*time.Minute)
+	require.NoError(t, err)
+	assert.True(t, done)
+	dates, err := model.CompletedPerfMetricDates(ctx, today.Location().String(), first, today.Format(time.DateOnly))
+	require.NoError(t, err)
+	assert.Len(t, dates, 30)
+	var daily model.PerfMetricDaily
+	require.NoError(t, db.Where("date = ? AND model_name = ?", date, info.OriginModelName).Take(&daily).Error)
+	assert.EqualValues(t, 19, daily.SuccessCount)
+	assert.EqualValues(t, 1, daily.FailureCount)
+	assert.EqualValues(t, 20, daily.SampleCount)
+	result, err := QueryUptime(ctx, info.OriginModelName, 1, []string{"t38-supplier", "missing"})
+	require.NoError(t, err)
+	require.NotNil(t, result.Overall[0].UptimeRate)
+	assert.Equal(t, 0.95, *result.Overall[0].UptimeRate)
+	assert.True(t, result.Groups["missing"][0].Insufficient)
+	assert.Nil(t, result.Groups["missing"][0].UptimeRate)
+	rate, err := SupplierUptime7Days(ctx, "t38-supplier")
+	require.NoError(t, err)
+	require.NotNil(t, rate)
+	assert.Equal(t, 219.0/220, *rate)
+
+	oldDate := today.AddDate(0, 0, -401)
+	require.NoError(t, db.Create(&model.PerfMetricDaily{Date: oldDate.Format(time.DateOnly), Timezone: today.Location().String(), ModelName: "t38-expired", Group: "a"}).Error)
+	require.NoError(t, model.UpsertPerfMetric(&model.PerfMetric{ModelName: "t38-expired", Group: "a", BucketTs: oldDate.Unix(), RequestCount: 1}))
+	cleanupExpiredDailyMetrics(today)
+	cleanupExpiredMetrics(35)
+	for _, table := range []any{&model.PerfMetric{}, &model.PerfMetricDaily{}} {
+		var rows int64
+		require.NoError(t, db.Model(table).Where("model_name = ?", "t38-expired").Count(&rows).Error)
+		assert.Zero(t, rows)
+	}
+	assert.EqualValues(t, 35, perf_metrics_setting.GetSetting().RetentionDays)
+
+	explain := db.Begin()
+	require.NoError(t, explain.Error)
+	defer explain.Rollback()
+	start := today.AddDate(0, 0, -2).Unix()
+	require.NoError(t, explain.Exec(`INSERT INTO perf_metrics (model_name, "group", bucket_ts, request_count, success_count)
+		SELECT 't38-explain-' || pair, 'a', ? + hour * 3600, 20, 19
+		FROM generate_series(1, 1000) AS pair CROSS JOIN generate_series(0, 23) AS hour`, start).Error)
+	require.NoError(t, explain.Exec("ANALYZE perf_metrics").Error)
+	var plan []string
+	require.NoError(t, explain.Raw(`EXPLAIN (ANALYZE, BUFFERS)
+		SELECT model_name, "group", SUM(success_count), SUM(request_count) FROM perf_metrics
+		WHERE bucket_ts >= ? AND bucket_ts < ? GROUP BY model_name, "group"`, start, start+86400).Scan(&plan).Error)
+	t.Logf("rollup EXPLAIN:\n%s", strings.Join(plan, "\n"))
 }
