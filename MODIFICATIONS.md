@@ -33,3 +33,20 @@
 | 2026-12-06 | T24、T24b | 固定价格模型的语音、转写、翻译和 Realtime 按固定价 × 组倍率扣费（上游此处按零单价结算）；预扣决策与固定价 Chat 一致 | `types/price_data.go`、`relay/helper/price.go`、`relay/request_billing.go`、`relay/audio_handler.go`、`service/quota.go`、`e2e/hotpath/` |
 | 2026-12-06 | T25 | 数据库不可用导致无法确认密钥时返回 503、`Retry-After: 1`、`auth_unavailable`，响应不含数据库细节 | `middleware/auth.go` |
 | 2026-12-06 | T26 | Redis 不可用时站点、管理接口和邮件限流改用本节点内存限流，阈值不变（上游此处返回 500） | `middleware/rate-limit.go`、`middleware/email-verification-rate-limit.go`、`middleware/model-rate-limit.go` |
+| 2026-12-07 | T27 | 供应商入驻：申请、站方审核（一个供应商对应一个分组和一个账号）、暂停与恢复；供应商资料；路由排除暂停的供应商 | `model/supplier*.go`、`controller/supplier*.go`、`router/supplier-router.go`、`middleware/supplier_auth.go`、`middleware/access_token_routes.go`、`setting/supplier_setting/` |
+| 2026-12-07 | T28 | 供应商自管渠道：字段白名单、密钥只写不读、自动测试通过后才能启用、站方停用、防内网探测的专用传输；渠道归属记录 | `model/channel*.go`、`model/supplier_channel*.go`、`controller/supplier_channel*.go`、`service/supplier_channel_http.go`、`relay/` |
+| 2026-12-07 | T29 | 供应商自助定价：只改本分组各模型倍率，限制在站方上下限内，立即生效并留改价历史；报价函数统一 | `model/supplier_pricing.go`、`model/pricing.go`、`controller/supplier_pricing.go` |
+| 2026-12-07 | T30、T30b | 供应商结算：按日汇总、周账单、7 天冻结、提现与标记已付、只追加的流水；供应商流量记消费日志不受开关影响 | `model/supplier_usage_daily.go`、`model/supplier_finance.go`、`model/log.go`、`model/option.go` |
+| 2026-12-07 | T31 | 供应商数据：本渠道的请求记录与统计（不含用户名、密钥名和 IP） | `controller/supplier_stats.go`、`model/supplier_logs.go` |
+| 2026-12-07 | T35 | 供应商按用户 ID 拉黑，路由排除 | `model/supplier_user_block.go`、`service/group.go` |
+| 2026-12-07 | T36 | 模型元数据：上下文长度、最大输出、输入输出模态、能力、发布时间 | `model/model_meta.go`、`controller/model_meta.go`、`web/src/features/models/` |
+| 2026-12-07 | T37、T37b、T44 | 供应商公开资料与概览（模型数、起步价、最大上下文、近 7 天可用率）；各策略首选供应商；概览读取不加全局锁 | `controller/pricing*.go`、`model/pricing.go`、`setting/` |
+| 2026-12-07 | T38 | 缓存命中率指标；按天可用率汇总与查询接口；站点时区设置 | `pkg/perf_metrics/`、`controller/pricing_uptime.go`、`setting/operation_setting/` |
+| 2026-12-07 | T43 | 站点时区统一用于结算和统计；收入按渠道所有者归属；供应商资料新增长介绍和官网 | `model/supplier*.go`、`controller/supplier*.go` |
+| 2026-12-07 | T45 | 计费表达式为空的模型在定价目录中不显示计费模式（与实际计价一致） | `model/pricing.go` |
+| 2026-12-07 | T46 | 按模型和供应商返回近 7 天可用率；标记已付时备注可选；模型目录抽成可复用组件 | `pkg/perf_metrics/daily.go`、`model/supplier_finance.go`、`web/src/features/pricing/` |
+| 2026-12-07 | T47 | 状态接口返回入驻开关和站点时区；供应商接口返回允许的渠道类型 | `controller/misc.go`、`controller/supplier.go` |
+| 2026-12-07 | T48 | 插件保留路径加入 `/supplier`、`/suppliers-admin`、`/suppliers`、`/legal` | `pkg/jsplugin/host.go` |
+| 2026-12-07 | T32、T33 | 供应商控制台前端；管理端供应商审核、结算、打款和设置，站方渠道列表显示所属供应商 | `web/src/features/supplier-console/`、`web/src/features/suppliers-admin/`、`web/src/features/channels/`、`web/src/routes/`、`web/src/i18n/` |
+| 2026-12-07 | T39、T40、T41、T42 | 模型目录筛选与排序、模型详情增强、供应商列表页与供应商页、模型对比 | `web/src/features/pricing/`、`web/src/features/suppliers/`、`web/src/stores/model-comparison-store.ts`、`web/src/routes/`、`web/src/i18n/` |
+| 2026-12-07 | T34 | 服务器验证清单 SV17–SV25；升级时先起主节点；测试工具包加入供应商测试数据和假上游新模式 | `deploy/server-checklist.md`、`deploy/README.md`、`deploy/testkit/` |
