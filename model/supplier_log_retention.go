@@ -52,6 +52,12 @@ func supplierLogCleanup(ctx context.Context, targetTimestamp int64, limit int) (
 	if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 		return 0, err
 	}
+	calendar, _, err := loadSupplierCalendar(DB.WithContext(ctx), clock, SupplierSettlementLocation())
+	if err != nil {
+		return 0, err
+	}
+	lastDay, _ := time.Parse(time.DateOnly, clock.LastRunDay)
+	sealedDay, _ := time.Parse(time.DateOnly, clock.SealedBefore)
 	var count int64
 	var rows []Log
 	var deletable []int
@@ -61,13 +67,12 @@ func supplierLogCleanup(ctx context.Context, targetTimestamp int64, limit int) (
 			var billing []int
 			eligible := make(map[int]bool, len(rows))
 			for _, row := range rows {
-				day := supplierDay(time.Unix(row.CreatedAt, 0)).Format(time.DateOnly)
-				if day >= clock.LastRunDay {
+				if clock.LastRunDay == "" || row.CreatedAt >= calendar.start(lastDay) {
 					continue
 				}
 				if row.Type != LogTypeConsume && row.Type != LogTypeRefund {
 					eligible[row.Id] = true
-				} else if day < clock.SealedBefore {
+				} else if clock.SealedBefore != "" && row.CreatedAt < calendar.start(sealedDay) {
 					billing = append(billing, row.Id)
 				}
 			}

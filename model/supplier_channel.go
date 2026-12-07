@@ -105,6 +105,11 @@ func MutateSupplierChannel(supplierID, channelID int, admin bool, mutate func(*C
 		if err := tx.Save(channel).Error; err != nil {
 			return err
 		}
+		if channelID == 0 {
+			if err := recordSupplierChannelOwners(tx, []Channel{*channel}); err != nil {
+				return err
+			}
+		}
 		return channel.UpdateAbilities(tx)
 	})
 	if err == nil {

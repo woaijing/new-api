@@ -1895,11 +1895,13 @@ func CopyChannel(c *gin.Context) {
 	}
 
 	// insert
-	if err := clone.Insert(); err != nil {
+	clones := []model.Channel{clone}
+	if err := model.BatchInsertChannels(clones); err != nil {
 		common.SysError(common.LogText("failed to clone channel: %s", err.Error()))
 		common.ApiErrorT(c, "Failed to copy channel. Please try again later")
 		return
 	}
+	clone = clones[0]
 	model.InitChannelCache()
 	recordManageAudit(c, "channel.copy", map[string]any{
 		"sourceId": id,

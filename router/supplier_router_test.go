@@ -237,7 +237,13 @@ func TestSupplierOnboardingPostgreSQL(t *testing.T) {
 	check(http.MethodGet, bPath, a, "", http.StatusForbidden)
 	check(http.MethodPut, profile, a, fmt.Sprintf(`{"id":%d,"group_name":%q,"display_name":"Stolen"}`, supplierB.ID, bGroup), http.StatusBadRequest)
 	check(http.MethodPut, profile, a, `{"sort":999,"hidden":true}`, http.StatusBadRequest)
-	check(http.MethodPut, profile, a, `{"display_name":"A Updated","tags":["live"]}`, http.StatusOK)
+	joined := supplier_setting.GetProfile(aGroup).JoinedAt
+	require.NotNil(t, joined)
+	require.NotNil(t, supplierA.ReviewedAt)
+	assert.Equal(t, supplierA.ReviewedAt.Unix(), *joined)
+	check(http.MethodPut, profile, a, `{"joined_at":1}`, http.StatusBadRequest)
+	check(http.MethodPut, profile, a, `{"website":"http://supplier.example"}`, http.StatusBadRequest)
+	check(http.MethodPut, profile, a, `{"display_name":"A Updated","tags":["live"],"long_description":"About A","website":"https://supplier.example"}`, http.StatusOK)
 	assert.Equal(t, "A Updated", supplier_setting.GetProfile(aGroup).DisplayName)
 	assert.Equal(t, "Supplier B", supplier_setting.GetProfile(bGroup).DisplayName)
 	require.NoError(t, model.UpdateOption(supplier_setting.ProfilesOption, fmt.Sprintf(`{%q:{"display_name":"Supplier A","sort":20,"hidden":true}}`, aGroup)))
@@ -245,6 +251,9 @@ func TestSupplierOnboardingPostgreSQL(t *testing.T) {
 	aProfile := supplier_setting.GetProfile(aGroup)
 	assert.Equal(t, "A Updated", aProfile.DisplayName)
 	assert.Equal(t, "Owner profile", aProfile.Description)
+	assert.Equal(t, "About A", aProfile.LongDescription)
+	assert.Equal(t, "https://supplier.example", aProfile.Website)
+	assert.Equal(t, joined, aProfile.JoinedAt)
 	assert.Equal(t, []string{"live"}, aProfile.Tags)
 	assert.Equal(t, 20, aProfile.Sort)
 	assert.True(t, aProfile.Hidden)
@@ -535,7 +544,8 @@ func TestSupplierDataPostgreSQL(t *testing.T) {
 	require.NotEmpty(t, schema)
 	require.NoError(t, db.Raw("SHOW server_version").Scan(&version).Error)
 	t.Logf("PostgreSQL %s, schema %s", version, schema)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.Supplier{}, &model.Channel{}, &model.Log{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.Supplier{}, &model.Channel{}, &model.Log{}, &model.SupplierUsageDaily{}))
+	require.NoError(t, model.MigrateSupplierAccounting(db))
 
 	main := db.Begin()
 	require.NoError(t, main.Error)
@@ -559,11 +569,14 @@ func TestSupplierDataPostgreSQL(t *testing.T) {
 
 	run := fmt.Sprintf("%x", time.Now().UnixNano())
 	groupA, groupB, house := "t31-a-"+run, "t31-b-"+run, "default"
+	supplierIDs := make(map[string]int)
 	createToken := func(prefix, group string) string {
 		user := model.User{Username: prefix + run, AffCode: common.GetUUID()[:8], Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: house, AuthVersion: 1}
 		require.NoError(t, main.Create(&user).Error)
 		if group != "" {
-			require.NoError(t, main.Create(&model.Supplier{UserID: user.Id, GroupName: &group, Status: model.SupplierActive}).Error)
+			supplier := model.Supplier{UserID: user.Id, GroupName: &group, Status: model.SupplierActive}
+			require.NoError(t, main.Create(&supplier).Error)
+			supplierIDs[group] = supplier.ID
 		}
 		session, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "t31-test")
 		require.NoError(t, err)
@@ -571,12 +584,22 @@ func TestSupplierDataPostgreSQL(t *testing.T) {
 	}
 	tokenA, tokenB, outsider := createToken("a", groupA), createToken("b", groupB), createToken("x", "")
 	channels := []model.Channel{
-		{Name: "owned-a", Group: groupA}, {Name: "owned-b", Group: groupB},
-		{Name: "house-private", Group: house}, {Name: "shared-private", Group: groupA + "," + house},
+		{Name: "owned-a", Group: groupA, SupplierID: new(supplierIDs[groupA])}, {Name: "owned-b", Group: groupB, SupplierID: new(supplierIDs[groupB])},
+		{Name: "house-private", Group: groupA}, {Name: "shared-private", Group: groupA + "," + house},
 	}
 	require.NoError(t, main.Create(&channels).Error)
+	require.NoError(t, model.MigrateSupplierAccounting(main))
+	require.NoError(t, main.Delete(&channels[1]).Error)
+	require.NoError(t, main.Delete(&channels[2]).Error)
 
-	const day int64 = 1767225600
+	oldZone := operation_setting.GetGeneralSetting().SiteTimezone
+	operation_setting.GetGeneralSetting().SiteTimezone = "America/New_York"
+	t.Cleanup(func() { operation_setting.GetGeneralSetting().SiteTimezone = oldZone })
+	loc := model.SupplierSettlementLocation()
+	day := time.Date(2026, 1, 1, 0, 0, 0, 0, loc).Unix()
+	require.NoError(t, main.Create(&model.SupplierUsageDaily{
+		SupplierID: supplierIDs[groupA], Day: "2026-01-01", ChannelID: channels[0].Id, ModelName: "one", IncomeQuota: 6,
+	}).Error)
 	const sensitive = `{"cache_tokens":7,"cache_creation_tokens":3,"CACHE_TOKENS":99,"admin_info":{"secret":"private-admin"},"root_info":{"secret":"private-root"},"audit_info":{"secret":"private-audit"},"channel_id":999,"channel_conversion":"private-conversion","content_parts":["private-content"],"username":"private-other-user","ip":"private-other-ip"}`
 	fixtures := []model.Log{
 		{Group: groupA, ChannelId: channels[0].Id, Type: model.LogTypeConsume, CreatedAt: day, RequestId: "a-consume", UserId: 101, ModelName: "one", PromptTokens: 11, CompletionTokens: 5, Quota: 7, UseTime: 2, IsStream: true, Username: "private-username", TokenName: "private-token", TokenId: 20, Ip: "192.0.2.10", Content: "private-error", UpstreamRequestId: "private-upstream", Other: sensitive},
@@ -643,11 +666,11 @@ func TestSupplierDataPostgreSQL(t *testing.T) {
 		return payload
 	}
 	all := readLogs("&group="+groupB+"&supplier_id=999", tokenA)
-	require.Len(t, all.Data.Items, 3)
-	assert.Equal(t, 3, all.Data.Total)
+	require.Len(t, all.Data.Items, 4)
+	assert.Equal(t, 4, all.Data.Total)
 	assert.Equal(t, "a-next-day", all.Data.Items[0]["request_id"])
 	assert.Equal(t, "a-error", all.Data.Items[1]["request_id"])
-	item := all.Data.Items[2]
+	item := all.Data.Items[3]
 	assert.Equal(t, map[string]any{
 		"created_at": float64(day), "request_id": "a-consume", "user_id": float64(101),
 		"model_name": "one", "prompt_tokens": float64(11), "completion_tokens": float64(5),
@@ -655,8 +678,8 @@ func TestSupplierDataPostgreSQL(t *testing.T) {
 		"channel_id": float64(channels[0].Id), "channel_name": "owned-a",
 		"other": map[string]any{"cache_tokens": float64(7), "cache_creation_tokens": float64(3)},
 	}, item)
-	require.Len(t, logQueries, 2)
-	for _, query := range logQueries {
+	require.Len(t, logQueries, 3)
+	for _, query := range logQueries[1:] {
 		var plan []string
 		require.NoError(t, logs.Raw("EXPLAIN "+query).Scan(&plan).Error)
 		output := strings.Join(plan, "\n")
@@ -666,7 +689,7 @@ func TestSupplierDataPostgreSQL(t *testing.T) {
 	}
 
 	assert.Zero(t, readLogs("&user_id=200", tokenA).Data.Total)
-	assert.Zero(t, readLogs("&user_id=300", tokenA).Data.Total)
+	assert.Equal(t, 1, readLogs("&user_id=300", tokenA).Data.Total)
 	assert.Zero(t, readLogs("&request_id=b-consume", tokenA).Data.Total)
 	assert.Zero(t, readLogs(fmt.Sprintf("&channel_id=%d", channels[1].Id), tokenA).Data.Total)
 	assert.Zero(t, readLogs("&user_id=300", tokenB).Data.Total)
@@ -697,7 +720,8 @@ func TestSupplierDataPostgreSQL(t *testing.T) {
 	expected := make(map[statsKey]model.SupplierUsageStat)
 	for _, row := range all.Data.Items {
 		at := int64(row["created_at"].(float64))
-		key := statsKey{at - at%86400, row["model_name"].(string)}
+		local := time.Unix(at, 0).In(loc)
+		key := statsKey{time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, loc).Unix(), row["model_name"].(string)}
 		stat := expected[key]
 		stat.Day, stat.ModelName = key.day, key.model
 		stat.RequestCount++
@@ -719,11 +743,14 @@ func TestSupplierDataPostgreSQL(t *testing.T) {
 		delete(expected, key)
 		want.SuccessRate = float64(want.SuccessCount) / float64(want.RequestCount)
 		want.AvgUseTime /= float64(want.RequestCount)
+		if want.Day == day && want.ModelName == "one" {
+			want.Revenue = new(int64(6))
+		}
 		assert.Equal(t, want, stat)
 	}
 	queryCount := len(logQueries)
 	assert.Equal(t, stats, readStats(tokenA))
-	assert.Len(t, logQueries, queryCount)
+	assert.Len(t, logQueries, queryCount+1)
 	bStats := readStats(tokenB)
 	require.Len(t, bStats, 1)
 	assert.EqualValues(t, 500, bStats[0].Quota)
@@ -787,6 +814,7 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 			&model.CasbinRule{}, &model.AuthzRole{}, &model.Channel{}, &model.Ability{}, &model.AuditLog{},
 			&model.SystemTask{}, &model.Supplier{}))
 	}
+	require.NoError(t, model.MigrateSupplierAccounting(db))
 	require.True(t, db.Migrator().HasIndex(&model.Channel{}, "SupplierID"))
 	// Use a separate table in the same assigned schema for an additive upgrade.
 	type oldChannel struct {

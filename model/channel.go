@@ -541,6 +541,10 @@ func BatchInsertChannels(channels []Channel) error {
 			tx.Rollback()
 			return err
 		}
+		if err := recordSupplierChannelOwners(tx, chunk); err != nil {
+			tx.Rollback()
+			return err
+		}
 		for _, channel_ := range chunk {
 			if err := channel_.AddAbilities(tx); err != nil {
 				tx.Rollback()
