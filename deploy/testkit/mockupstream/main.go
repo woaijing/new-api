@@ -18,6 +18,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -25,21 +26,27 @@ import (
 
 type object = map[string]any
 
+var mockIdentityName = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+
 type behavior struct {
-	HeaderDelayMS     int `json:"header_delay_ms"`
-	FirstChunkDelayMS int `json:"first_chunk_delay_ms"`
-	ChunkDelayMS      int `json:"chunk_delay_ms"`
-	StallAfter        int `json:"stall_after"`
-	Status            int `json:"status"`
-	StatusCount       int `json:"status_count"`
-	PromptTokens      int `json:"prompt_tokens"`
-	CompletionTokens  int `json:"completion_tokens"`
+	HeaderDelayMS      int    `json:"header_delay_ms"`
+	FirstChunkDelayMS  int    `json:"first_chunk_delay_ms"`
+	ChunkDelayMS       int    `json:"chunk_delay_ms"`
+	StallAfter         int    `json:"stall_after"`
+	Status             int    `json:"status"`
+	StatusCount        int    `json:"status_count"`
+	FailEvery          int    `json:"fail_every"`
+	RedirectToIdentity string `json:"redirect_to_identity"`
+	PromptTokens       int    `json:"prompt_tokens"`
+	CompletionTokens   int    `json:"completion_tokens"`
+	CachedPromptTokens int    `json:"cached_prompt_tokens"`
 }
 
 type identity struct {
-	mu     sync.Mutex
-	config behavior
-	counts map[string]int64
+	mu           sync.Mutex
+	config       behavior
+	counts       map[string]int64
+	httpAttempts int64
 }
 
 type upstream struct {
@@ -71,8 +78,12 @@ func (u *upstream) configure(w http.ResponseWriter, r *http.Request) {
 		config.HeaderDelayMS < 0 || config.HeaderDelayMS > 300000 ||
 		config.FirstChunkDelayMS < 0 || config.FirstChunkDelayMS > 300000 ||
 		config.ChunkDelayMS < 0 || config.ChunkDelayMS > 300000 ||
-		config.StallAfter < 0 || config.StatusCount < 0 ||
+		config.StallAfter < 0 || config.StatusCount < 0 || config.FailEvery < 0 ||
+		(config.FailEvery > 0 && (config.Status == 0 || config.StatusCount > 0)) ||
+		(config.RedirectToIdentity != "" && (!mockIdentityName.MatchString(config.RedirectToIdentity) ||
+			config.RedirectToIdentity == r.PathValue("name") || config.Status != 0)) ||
 		config.PromptTokens < 0 || config.PromptTokens > 1000000 ||
+		config.CachedPromptTokens < 0 || config.CachedPromptTokens > config.PromptTokens ||
 		config.CompletionTokens < 0 || config.CompletionTokens > 1000000 ||
 		(config.StatusCount > 0 && config.Status == 0) ||
 		(config.Status != 0 && config.Status != 429 && config.Status != 500 && config.Status != 503) {
@@ -82,6 +93,7 @@ func (u *upstream) configure(w http.ResponseWriter, r *http.Request) {
 	s := u.identity(r.PathValue("name"))
 	s.mu.Lock()
 	s.config = config
+	s.httpAttempts = 0
 	s.mu.Unlock()
 	writeJSON(w, http.StatusOK, config)
 }
@@ -142,6 +154,8 @@ func (u *upstream) serve(w http.ResponseWriter, r *http.Request) {
 	s := u.identity(r.PathValue("name"))
 	s.mu.Lock()
 	s.counts[path]++
+	s.httpAttempts++
+	attempt := s.httpAttempts
 	config := s.config
 	if config.StatusCount > 0 {
 		s.config.StatusCount--
@@ -151,8 +165,12 @@ func (u *upstream) serve(w http.ResponseWriter, r *http.Request) {
 	if !delay(r.Context(), config.HeaderDelayMS) {
 		return
 	}
-	if config.StatusCount > 0 {
+	if config.StatusCount > 0 || (config.FailEvery > 0 && attempt%int64(config.FailEvery) == 0) {
 		writeJSON(w, config.Status, object{"error": object{"message": "configured mock error", "type": "mock_error", "code": config.Status}})
+		return
+	}
+	if config.RedirectToIdentity != "" {
+		http.Redirect(w, r, "/s/"+config.RedirectToIdentity+"/v1/models", http.StatusFound)
 		return
 	}
 	if path == "/v1/models" {
@@ -168,6 +186,9 @@ func (u *upstream) serve(w http.ResponseWriter, r *http.Request) {
 
 	total := config.PromptTokens + config.CompletionTokens
 	usage := object{"prompt_tokens": config.PromptTokens, "completion_tokens": config.CompletionTokens, "total_tokens": total}
+	if config.CachedPromptTokens > 0 {
+		usage["prompt_tokens_details"] = object{"cached_tokens": config.CachedPromptTokens}
+	}
 	response := mockResponse(req.Model, "resp_mock", config)
 	responseUsage := response["usage"]
 	var frames []any
@@ -250,16 +271,16 @@ func (u *upstream) serve(w http.ResponseWriter, r *http.Request) {
 func mockResponse(model, id string, config behavior) object {
 	message := object{"id": "msg_mock", "type": "message", "status": "completed", "role": "assistant",
 		"content": []object{{"type": "output_text", "text": "mock OK", "annotations": []any{}}}}
+	usage := object{"input_tokens": config.PromptTokens, "output_tokens": config.CompletionTokens,
+		"total_tokens": config.PromptTokens + config.CompletionTokens}
+	if config.CachedPromptTokens > 0 {
+		usage["input_tokens_details"] = object{"cached_tokens": config.CachedPromptTokens}
+	}
 	return object{"id": id, "object": "response", "created_at": time.Now().Unix(), "status": "completed",
-		"model": model, "output": []object{message}, "usage": object{"input_tokens": config.PromptTokens,
-			"output_tokens": config.CompletionTokens, "total_tokens": config.PromptTokens + config.CompletionTokens}}
+		"model": model, "output": []object{message}, "usage": usage}
 }
 
-func main() {
-	addr := os.Getenv("MOCK_LISTEN")
-	if addr == "" {
-		addr = "127.0.0.1:9000"
-	}
+func newHandler() http.Handler {
 	u := new(upstream)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) })
@@ -274,6 +295,14 @@ func main() {
 			u.serve(w, r)
 		})
 	}
-	server := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	return mux
+}
+
+func main() {
+	addr := os.Getenv("MOCK_LISTEN")
+	if addr == "" {
+		addr = "127.0.0.1:9000"
+	}
+	server := &http.Server{Addr: addr, Handler: newHandler(), ReadHeaderTimeout: 5 * time.Second}
 	log.Fatal(server.ListenAndServe())
 }
