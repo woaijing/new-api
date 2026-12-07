@@ -40,3 +40,18 @@
 ## 路由约定
 
 `service.supplierDisabled(c, modelName, group)` 是按请求排除分组的入口，后续用户拉黑过滤可在这里加入。暂停集合由 `model.SupplierGroupSuspended(group)` 提供原子快照。固定分组、自动分组和亲和选择经过该过滤，显式渠道绑定另外核对渠道分组。暂停后本节点在写接口返回前发布快照，其他节点走现有选项同步通知及周期刷新。刷新失败时继续使用上次成功加载的快照。已有上游任务由后台轮询继续收尾。
+
+## 供应商请求明细与统计
+
+以下接口允许已启用或暂停的供应商读取，个人访问令牌需要 `profile:read`。查询范围从登录账号对应的供应商取出。T28 接入前，日志分组和渠道当前唯一分组均须与供应商分组一致。渠道已删除、改组或同时属于多个分组时，对应记录暂不显示。分开的日志库用于读日志，主库用于确认渠道归属和读取当前渠道名称。
+
+两个接口都必填 `start_timestamp` 和 `end_timestamp`，使用 Unix 秒，起点包含、终点排除，最多跨 31 天。无效参数返回 HTTP 400 和 `SUPPLIER_INVALID`。
+
+| 方法 | 路径 | 查询及响应 |
+| --- | --- | --- |
+| GET | `/api/supplier/logs` | 可选 `model_name`、`channel_id`、`user_id`、`request_id`，均为精确匹配。默认返回消费和错误日志，传 `include_refunds=true` 可包含退款。使用 `p`、`page_size` 分页，每页最多 100 条，返回 `data: {page, page_size, total, items}`。时间较新的记录排在前面。 |
+| GET | `/api/supplier/stats` | 按 UTC 日期、模型汇总，返回 `data: {items}`。相同查询的统计结果按节点缓存一分钟，读取时重新校验渠道归属。 |
+
+明细行包含 `created_at`、`request_id`、`user_id`、`model_name`、`prompt_tokens`、`completion_tokens`、`quota`、`use_time`、`is_stream`、`type`、`channel_id`、`channel_name` 和 `other`。`type` 的值为消费 2、错误 5、退款 6。`use_time` 沿用日志的秒单位。`other` 只可能包含数值型 `cache_tokens`、`cache_creation_tokens`，零值省略。
+
+统计行包含 `day`（UTC 午夜的 Unix 秒）、`model_name`、`request_count`、`success_count`、`prompt_tokens`、`completion_tokens`、`quota`、`success_rate`、`avg_use_time`（秒）和 `revenue`。统计按消费和错误日志行计数，消费行算成功，退款不参与统计。同一请求如留下多条消费或错误日志，会逐行计数。收入暂为 `null`，由 T30 汇总表后续接入。

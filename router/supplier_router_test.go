@@ -308,3 +308,212 @@ func TestSupplierOnboardingPostgreSQL(t *testing.T) {
 	require.NoError(t, db.Model(&model.AuditLog{}).Where("user_id = ? AND route LIKE ? AND success = ?", rootID, list+"%", true).Count(&auditCount).Error)
 	assert.GreaterOrEqual(t, auditCount, int64(6))
 }
+
+func TestSupplierDataPostgreSQL(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN is not configured")
+	}
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, sqlDB.Close()) })
+	var schema, version string
+	require.NoError(t, db.Raw("SELECT current_schema()").Scan(&schema).Error)
+	require.Equal(t, "t31", schema)
+	require.NoError(t, db.Raw("SHOW server_version").Scan(&version).Error)
+	t.Logf("PostgreSQL %s, schema %s", version, schema)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.Supplier{}, &model.Channel{}, &model.Log{}))
+
+	main := db.Begin()
+	require.NoError(t, main.Error)
+	t.Cleanup(func() { assert.NoError(t, main.Rollback().Error) })
+	logs := db.Begin()
+	require.NoError(t, logs.Error)
+	t.Cleanup(func() { assert.NoError(t, logs.Rollback().Error) })
+	require.NoError(t, logs.Exec("CREATE TEMP TABLE logs (LIKE t31.logs INCLUDING ALL) ON COMMIT DROP").Error)
+
+	oldDB, oldLogDB := model.DB, model.LOG_DB
+	oldMemory, oldRedis := common.MemoryCacheEnabled, common.RedisEnabled
+	oldMainType, oldLogType := common.MainDatabaseType(), common.LogDatabaseType()
+	model.DB, model.LOG_DB = main, logs
+	common.MemoryCacheEnabled, common.RedisEnabled = false, false
+	common.SetDatabaseTypes(common.DatabaseTypePostgreSQL, common.DatabaseTypePostgreSQL)
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = oldDB, oldLogDB
+		common.MemoryCacheEnabled, common.RedisEnabled = oldMemory, oldRedis
+		common.SetDatabaseTypes(oldMainType, oldLogType)
+	})
+
+	run := fmt.Sprintf("%x", time.Now().UnixNano())
+	groupA, groupB, house := "t31-a-"+run, "t31-b-"+run, "default"
+	createToken := func(prefix, group string) string {
+		user := model.User{Username: prefix + run, AffCode: common.GetUUID()[:8], Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: house, AuthVersion: 1}
+		require.NoError(t, main.Create(&user).Error)
+		if group != "" {
+			require.NoError(t, main.Create(&model.Supplier{UserID: user.Id, GroupName: &group, Status: model.SupplierActive}).Error)
+		}
+		session, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "t31-test")
+		require.NoError(t, err)
+		return session.AccessToken
+	}
+	tokenA, tokenB, outsider := createToken("a", groupA), createToken("b", groupB), createToken("x", "")
+	channels := []model.Channel{
+		{Name: "owned-a", Group: groupA}, {Name: "owned-b", Group: groupB},
+		{Name: "house-private", Group: house}, {Name: "shared-private", Group: groupA + "," + house},
+	}
+	require.NoError(t, main.Create(&channels).Error)
+
+	const day int64 = 1767225600
+	const sensitive = `{"cache_tokens":7,"cache_creation_tokens":3,"CACHE_TOKENS":99,"admin_info":{"secret":"private-admin"},"root_info":{"secret":"private-root"},"audit_info":{"secret":"private-audit"},"channel_id":999,"channel_conversion":"private-conversion","content_parts":["private-content"],"username":"private-other-user","ip":"private-other-ip"}`
+	fixtures := []model.Log{
+		{Group: groupA, ChannelId: channels[0].Id, Type: model.LogTypeConsume, CreatedAt: day, RequestId: "a-consume", UserId: 101, ModelName: "one", PromptTokens: 11, CompletionTokens: 5, Quota: 7, UseTime: 2, IsStream: true, Username: "private-username", TokenName: "private-token", TokenId: 20, Ip: "192.0.2.10", Content: "private-error", UpstreamRequestId: "private-upstream", Other: sensitive},
+		{Group: groupA, ChannelId: channels[0].Id, Type: model.LogTypeError, CreatedAt: day + 1, RequestId: "a-error", UserId: 101, ModelName: "one", UseTime: 7},
+		{Group: groupA, ChannelId: channels[0].Id, Type: model.LogTypeConsume, CreatedAt: day + 86400, RequestId: "a-next-day", UserId: 102, ModelName: "two", PromptTokens: 2, CompletionTokens: 3, Quota: 4, UseTime: 1},
+		{Group: groupA, ChannelId: channels[0].Id, Type: model.LogTypeRefund, CreatedAt: day + 2, RequestId: "a-refund", UserId: 101, ModelName: "one", Quota: 7},
+		{Group: groupA, ChannelId: channels[0].Id, Type: model.LogTypeManage, CreatedAt: day + 2, RequestId: "a-manage"},
+		{Group: groupA, ChannelId: channels[0].Id, Type: model.LogTypeConsume, CreatedAt: day + 86401, RequestId: "a-end"},
+		{Group: groupB, ChannelId: channels[1].Id, Type: model.LogTypeConsume, CreatedAt: day, RequestId: "b-consume", UserId: 200, ModelName: "one", Quota: 500},
+		{Group: house, ChannelId: channels[2].Id, Type: model.LogTypeConsume, CreatedAt: day, RequestId: "house-consume", UserId: 300},
+		{Group: groupA, ChannelId: channels[2].Id, Type: model.LogTypeError, CreatedAt: day, RequestId: "wrong-channel", UserId: 300},
+		{Group: groupA, ChannelId: channels[3].Id, Type: model.LogTypeError, CreatedAt: day, RequestId: "shared-channel", UserId: 300},
+		{Group: house, ChannelId: channels[0].Id, Type: model.LogTypeError, CreatedAt: day, RequestId: "wrong-group", UserId: 300},
+	}
+	require.NoError(t, logs.Create(&fixtures).Error)
+
+	require.NoError(t, logs.Exec(`INSERT INTO logs ("group", created_at, type, channel_id)
+		SELECT CASE WHEN i % 1000 = 0 THEN ? ELSE 'bulk-' || (i % 137) END,
+		       ? + i, 2, ?
+		FROM generate_series(1, 300000) AS i`, groupA, day-400000, channels[0].Id).Error)
+	require.NoError(t, logs.Exec("ANALYZE pg_temp.logs").Error)
+	var logQueries []string
+	require.NoError(t, logs.Callback().Query().After("gorm:query").Register("t31:capture_logs", func(tx *gorm.DB) {
+		if tx.Statement.Table == "logs" {
+			logQueries = append(logQueries, tx.Dialector.Explain(tx.Statement.SQL.String(), tx.Statement.Vars...))
+		}
+	}))
+	t.Cleanup(func() { assert.NoError(t, logs.Callback().Query().Remove("t31:capture_logs")) })
+
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	SetApiRouter(engine)
+	const logsPath = "/api/supplier/logs"
+	const statsPath = "/api/supplier/stats"
+	window := fmt.Sprintf("?start_timestamp=%d&end_timestamp=%d", day, day+86401)
+	get := func(path, credential string, status int) []byte {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		if credential != "" {
+			req.Header.Set("Authorization", "Bearer "+credential)
+		}
+		response := httptest.NewRecorder()
+		engine.ServeHTTP(response, req)
+		require.Equal(t, status, response.Code, "%s: %s", path, response.Body.String())
+		return response.Body.Bytes()
+	}
+
+	for _, path := range []string{logsPath, statsPath} {
+		get(path+window, "", http.StatusUnauthorized)
+		get(path+window, outsider, http.StatusForbidden)
+		get(path, tokenA, http.StatusBadRequest)
+		get(fmt.Sprintf("%s?start_timestamp=%d&end_timestamp=%d", path, day, day+31*86400+1), tokenA, http.StatusBadRequest)
+	}
+	type logPage struct {
+		Data struct {
+			Page     int              `json:"page"`
+			PageSize int              `json:"page_size"`
+			Total    int              `json:"total"`
+			Items    []map[string]any `json:"items"`
+		}
+	}
+	readLogs := func(query, credential string) logPage {
+		var payload logPage
+		require.NoError(t, common.Unmarshal(get(logsPath+window+query, credential, http.StatusOK), &payload))
+		return payload
+	}
+	all := readLogs("&group="+groupB+"&supplier_id=999", tokenA)
+	require.Len(t, all.Data.Items, 3)
+	assert.Equal(t, 3, all.Data.Total)
+	assert.Equal(t, "a-next-day", all.Data.Items[0]["request_id"])
+	assert.Equal(t, "a-error", all.Data.Items[1]["request_id"])
+	item := all.Data.Items[2]
+	assert.Equal(t, map[string]any{
+		"created_at": float64(day), "request_id": "a-consume", "user_id": float64(101),
+		"model_name": "one", "prompt_tokens": float64(11), "completion_tokens": float64(5),
+		"quota": float64(7), "use_time": float64(2), "is_stream": true, "type": float64(2),
+		"channel_id": float64(channels[0].Id), "channel_name": "owned-a",
+		"other": map[string]any{"cache_tokens": float64(7), "cache_creation_tokens": float64(3)},
+	}, item)
+	require.Len(t, logQueries, 2)
+	for _, query := range logQueries {
+		var plan []string
+		require.NoError(t, logs.Raw("EXPLAIN "+query).Scan(&plan).Error)
+		output := strings.Join(plan, "\n")
+		t.Logf("EXPLAIN %s\n%s", query, output)
+		assert.Contains(t, output, "Index")
+		assert.NotContains(t, output, "Seq Scan")
+	}
+
+	assert.Zero(t, readLogs("&user_id=200", tokenA).Data.Total)
+	assert.Zero(t, readLogs("&user_id=300", tokenA).Data.Total)
+	assert.Zero(t, readLogs("&request_id=b-consume", tokenA).Data.Total)
+	assert.Zero(t, readLogs(fmt.Sprintf("&channel_id=%d", channels[1].Id), tokenA).Data.Total)
+	assert.Zero(t, readLogs("&user_id=300", tokenB).Data.Total)
+	b := readLogs("", tokenB)
+	require.Len(t, b.Data.Items, 1)
+	assert.Equal(t, "b-consume", b.Data.Items[0]["request_id"])
+	page := readLogs(fmt.Sprintf("&include_refunds=true&model_name=one&user_id=101&channel_id=%d&p=2&page_size=1", channels[0].Id), tokenA)
+	require.Len(t, page.Data.Items, 1)
+	assert.Equal(t, "a-error", page.Data.Items[0]["request_id"])
+	assert.Equal(t, 3, page.Data.Total)
+	assert.Equal(t, 2, page.Data.Page)
+	assert.Equal(t, 1, page.Data.PageSize)
+
+	readStats := func(credential string) []model.SupplierUsageStat {
+		var payload struct {
+			Data struct{ Items []model.SupplierUsageStat }
+		}
+		body := get(statsPath+window, credential, http.StatusOK)
+		assert.Contains(t, string(body), `"revenue":null`)
+		require.NoError(t, common.Unmarshal(body, &payload))
+		return payload.Data.Items
+	}
+
+	type statsKey struct {
+		day   int64
+		model string
+	}
+	expected := make(map[statsKey]model.SupplierUsageStat)
+	for _, row := range all.Data.Items {
+		at := int64(row["created_at"].(float64))
+		key := statsKey{at - at%86400, row["model_name"].(string)}
+		stat := expected[key]
+		stat.Day, stat.ModelName = key.day, key.model
+		stat.RequestCount++
+		if int(row["type"].(float64)) == model.LogTypeConsume {
+			stat.SuccessCount++
+		}
+		stat.PromptTokens += int64(row["prompt_tokens"].(float64))
+		stat.CompletionTokens += int64(row["completion_tokens"].(float64))
+		stat.Quota += int64(row["quota"].(float64))
+		stat.AvgUseTime += row["use_time"].(float64)
+		expected[key] = stat
+	}
+	stats := readStats(tokenA)
+	require.Len(t, stats, len(expected))
+	for _, stat := range stats {
+		key := statsKey{stat.Day, stat.ModelName}
+		want, found := expected[key]
+		require.True(t, found)
+		delete(expected, key)
+		want.SuccessRate = float64(want.SuccessCount) / float64(want.RequestCount)
+		want.AvgUseTime /= float64(want.RequestCount)
+		assert.Equal(t, want, stat)
+	}
+	queryCount := len(logQueries)
+	assert.Equal(t, stats, readStats(tokenA))
+	assert.Len(t, logQueries, queryCount)
+	bStats := readStats(tokenB)
+	require.Len(t, bStats, 1)
+	assert.EqualValues(t, 500, bStats[0].Quota)
+}
