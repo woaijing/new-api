@@ -145,3 +145,46 @@ test.each([
     }
   }
 )
+
+test('hides edit, copy and key management for a supplier channel', async () => {
+  const channel = channelSchema.parse({
+    id: 3,
+    name: 'Supplier channel',
+    type: 1,
+    key: '',
+    status: 2,
+    created_time: 1,
+    test_time: 0,
+    response_time: 0,
+    balance_updated_time: 0,
+    supplier_id: 42,
+    channel_info: {
+      is_multi_key: true,
+      multi_key_size: 2,
+      multi_key_polling_index: 0,
+      multi_key_mode: 'random',
+    },
+  })
+  const user = userEvent.setup()
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ChannelsProvider>
+        <TooltipProvider>
+          <DataTableRowActions row={{ original: channel } as Row<Channel>} />
+        </TooltipProvider>
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+
+  expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument()
+  await user.click(screen.getByRole('button', { name: 'Open menu' }))
+  expect(
+    await screen.findByRole('menuitem', { name: 'Test Connection' })
+  ).toBeVisible()
+  expect(
+    screen.queryByRole('menuitem', { name: 'Copy Channel' })
+  ).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('menuitem', { name: 'Manage Keys' })
+  ).not.toBeInTheDocument()
+})
