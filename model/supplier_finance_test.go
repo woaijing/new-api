@@ -10,11 +10,30 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
 )
+
+func TestSupplierIncome(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		net  int64
+		bps  int
+		want int64
+	}{
+		{"positive fraction", 7, 2000, 5},
+		{"negative fraction", -7, 2000, -5},
+		{"full share at wallet limit", common.MaxWalletQuota, 0, common.MaxWalletQuota},
+		{"zero share", common.MaxWalletQuota, 10000, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, supplierIncome(tc.net, tc.bps))
+		})
+	}
+}
 
 func TestSupplierSettlementPostgreSQL(t *testing.T) {
 	dsn := os.Getenv("TEST_POSTGRES_DSN")
@@ -83,15 +102,18 @@ func TestSupplierSettlementPostgreSQL(t *testing.T) {
 		}
 	})
 
-	channels := []Channel{{Name: groupA, Group: groupA}, {Name: groupA + "-2", Group: groupA},
-		{Name: groupB, Group: groupB}, {Name: "house", Group: groupA + ",default"}}
+	channels := []Channel{{Name: groupA, Group: groupA, SupplierID: &a.ID},
+		{Name: groupA + "-2", Group: groupA, SupplierID: &a.ID},
+		{Name: groupB, Group: groupB, SupplierID: &b.ID},
+		{Name: "house", Group: groupA + ",default"}}
 	require.NoError(t, db.Create(&channels).Error)
 	t.Cleanup(func() {
 		for _, channel := range channels {
 			assert.NoError(t, db.Delete(&channel).Error)
 		}
 	})
-	loc := SupplierSettlementLocation()
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	require.NoError(t, err)
 	sunday := time.Date(2026, 10, 4, 23, 59, 0, 0, loc)
 	monday := time.Date(2026, 10, 5, 0, 0, 0, 0, loc)
 	insert := func(at time.Time, typ, channel, uid, quota int, group string) {
@@ -119,6 +141,22 @@ func TestSupplierSettlementPostgreSQL(t *testing.T) {
 	deleted, err := DeleteOldLogBatch(t.Context(), monday.Unix(), 100)
 	require.NoError(t, err)
 	assert.Zero(t, deleted)
+
+	// Exercise nodes contending on an existing clock row.
+	require.NoError(t, db.Create(&supplierSettlementClock{ID: 1}).Error)
+	assertLocked := func(query string, id int) {
+		t.Helper()
+		var heldID int
+		err := logDB.WithContext(t.Context()).Raw(query, id).Row().Scan(&heldID)
+		var pgErr *pgconn.PgError
+		if assert.ErrorAs(t, err, &pgErr, "another connection acquired the row lock") {
+			assert.Equal(t, "55P03", pgErr.Code)
+		}
+	}
+	const clockProbe = "r30:verify_settlement_lock"
+	require.NoError(t, logDB.Callback().Query().Before("gorm:query").Register(clockProbe, func(_ *gorm.DB) {
+		assertLocked("SELECT id FROM supplier_settlement_clocks WHERE id = ? FOR UPDATE NOWAIT", 1)
+	}))
 
 	// Two nodes request the same run concurrently. Exactly one commits.
 	var jobs sync.WaitGroup
@@ -150,10 +188,32 @@ func TestSupplierSettlementPostgreSQL(t *testing.T) {
 	assert.EqualValues(t, 1, first.OwnRequests)
 	assert.EqualValues(t, 900, first.OwnPaidQuota)
 	assert.EqualValues(t, 200, first.OwnRefundQuota)
+	assert.Equal(t, 2000, first.CommissionBPS)
 	assert.EqualValues(t, 560, first.IncomeQuota)
 	assert.EqualValues(t, 100, daily[1].IncomeQuota)
 	assert.EqualValues(t, 150, daily[2].IncomeQuota)
-	require.ErrorIs(t, UpdateOption(supplierConsumeLogOption, "false"), ErrSupplierConsumeLogsRequired)
+	t.Run("active supplier protects consumption logs", func(t *testing.T) {
+		var previous []Option
+		require.NoError(t, db.Where("key = ?", supplierConsumeLogOption).Find(&previous).Error)
+		option := Option{Key: supplierConsumeLogOption, Value: "true"}
+		require.NoError(t, db.Save(&option).Error)
+		oldOptions, oldEnabled := common.OptionMap, common.LogConsumeEnabled
+		common.OptionMap = map[string]string{supplierConsumeLogOption: "true"}
+		common.LogConsumeEnabled = true
+		t.Cleanup(func() {
+			common.OptionMap, common.LogConsumeEnabled = oldOptions, oldEnabled
+			if len(previous) == 0 {
+				assert.NoError(t, db.Delete(&option).Error)
+				return
+			}
+			assert.NoError(t, db.Save(&previous[0]).Error)
+		})
+
+		assert.ErrorIs(t, UpdateOption(supplierConsumeLogOption, "false"), ErrSupplierConsumeLogsRequired)
+		assert.True(t, common.LogConsumeEnabled)
+		require.NoError(t, db.Take(&option, "key = ?", supplierConsumeLogOption).Error)
+		assert.Equal(t, "true", option.Value)
+	})
 
 	require.NoError(t, db.Model(&a).Update("commission_bps", 5000).Error)
 	require.NoError(t, RecalculateSupplierDay(t.Context(), first.Day, monday))
@@ -176,12 +236,26 @@ func TestSupplierSettlementPostgreSQL(t *testing.T) {
 	assert.Equal(t, 5000, next.CommissionBPS)
 	assert.EqualValues(t, 500, next.IncomeQuota)
 
-	_, err = RunSupplierSettlement(t.Context(), boundary)
-	require.NoError(t, err)
+	start = make(chan struct{})
+	for i := range results {
+		jobs.Go(func() {
+			<-start
+			results[i], jobErrs[i] = RunSupplierSettlement(t.Context(), boundary)
+		})
+	}
+	close(start)
+	jobs.Wait()
+	require.NoError(t, jobErrs[0])
+	require.NoError(t, jobErrs[1])
+	assert.ElementsMatch(t, []bool{true, false}, results)
+	var firstStatement SupplierSettlement
+	require.NoError(t, db.Where("supplier_id = ? AND week = ?", a.ID, "2026-09-28").Take(&firstStatement).Error)
+	assert.EqualValues(t, 660, firstStatement.TotalQuota)
 	balance, err := GetSupplierBalance(db, a.ID)
 	require.NoError(t, err)
 	assert.Equal(t, SupplierBalance{Available: 660}, balance)
 	require.ErrorIs(t, RecalculateSupplierDay(t.Context(), first.Day, boundary), ErrSupplierConflict)
+	require.NoError(t, logDB.Callback().Query().Remove(clockProbe))
 
 	// Logs replayed after the bill was issued must survive cleanup and are
 	// recognized as a delta at the original day's commission in the next bill.
@@ -204,6 +278,12 @@ func TestSupplierSettlementPostgreSQL(t *testing.T) {
 	require.NoError(t, err)
 	_, err = CreateSupplierWithdrawal(db, a.ID, 661, "too-much")
 	require.ErrorIs(t, err, ErrSupplierConflict)
+	const withdrawalProbe = "r30:verify_withdrawal_lock"
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register(withdrawalProbe, func(tx *gorm.DB) {
+		if _, ok := tx.Statement.Dest.(*SupplierPayout); ok {
+			assertLocked("SELECT id FROM suppliers WHERE id = ? FOR UPDATE NOWAIT", a.ID)
+		}
+	}))
 	start = make(chan struct{})
 	withdrawals := make([]SupplierWithdrawal, 2)
 	for i := range withdrawals {
@@ -214,6 +294,7 @@ func TestSupplierSettlementPostgreSQL(t *testing.T) {
 	}
 	close(start)
 	jobs.Wait()
+	require.NoError(t, db.Callback().Query().Remove(withdrawalProbe))
 	var winner SupplierWithdrawal
 	for i, err := range jobErrs {
 		if err == nil {
@@ -232,7 +313,14 @@ func TestSupplierSettlementPostgreSQL(t *testing.T) {
 	balance, err = GetSupplierBalance(db, a.ID)
 	require.NoError(t, err)
 	assert.Equal(t, SupplierBalance{Available: 60, Frozen: 600}, balance)
+	_, err = CreateSupplierWithdrawal(db, a.ID, 61, "would-spend-frozen")
+	require.ErrorIs(t, err, ErrSupplierConflict)
+	var originalEntries []SupplierLedger
+	require.NoError(t, db.Where("supplier_id = ?", a.ID).Find(&originalEntries).Error)
+	require.Len(t, originalEntries, 2)
 
+	_, err = ReviewSupplierWithdrawal(db, winner.ID, 123, false, "", "account mismatch")
+	require.NoError(t, err)
 	_, err = ReviewSupplierWithdrawal(db, winner.ID, 123, false, "", "account mismatch")
 	require.NoError(t, err)
 	balance, err = GetSupplierBalance(db, a.ID)
@@ -253,6 +341,20 @@ func TestSupplierSettlementPostgreSQL(t *testing.T) {
 	jobs.Wait()
 	require.NoError(t, jobErrs[0])
 	require.NoError(t, jobErrs[1])
+	replay, err = CreateSupplierWithdrawal(db, a.ID, 100, "pay-this")
+	require.NoError(t, err)
+	assert.Equal(t, withdrawals[0].ID, replay.ID)
+	var statements []SupplierSettlement
+	require.NoError(t, db.Where("supplier_id = ?", a.ID).Order("week").Find(&statements).Error)
+	require.Len(t, statements, 2)
+	assert.Equal(t, firstStatement, statements[0])
+	assert.Equal(t, "2026-10-05", statements[1].Week)
+	assert.EqualValues(t, 500, statements[1].UsageQuota)
+	assert.EqualValues(t, -40, statements[1].AdjustmentQuota)
+	assert.EqualValues(t, 460, statements[1].TotalQuota)
+	require.NoError(t, db.First(&late, late.ID).Error)
+	require.NotNil(t, late.SettlementID)
+	assert.Equal(t, statements[1].ID, *late.SettlementID)
 	paid, err := ReviewSupplierWithdrawal(db, withdrawals[0].ID, 123, true, "t30-transfer", "confirmed")
 	require.NoError(t, err)
 	assert.Equal(t, "paid", paid.Status)
@@ -269,6 +371,9 @@ func TestSupplierSettlementPostgreSQL(t *testing.T) {
 	var entries []SupplierLedger
 	require.NoError(t, db.Where("supplier_id = ?", a.ID).Find(&entries).Error)
 	require.Len(t, entries, 8)
+	for _, original := range originalEntries {
+		assert.Contains(t, entries, original, "posted ledger entry %d must remain intact", original.ID)
+	}
 	var total SupplierBalance
 	for _, entry := range entries {
 		total.Available += entry.AvailableDelta
