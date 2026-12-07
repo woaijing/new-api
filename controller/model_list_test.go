@@ -6,13 +6,16 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -781,6 +784,9 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 	require.NoError(t, supplier_setting.LoadProfiles("{}"))
 
 	const modelName = "t10-pricing-model"
+	savedModelRatios := ratio_setting.ModelRatio2JSONString()
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(savedModelRatios)) })
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"t10-pricing-model":37.5}`))
 	var abilities []model.Ability
 	for _, group := range []string{"t10-special", "t10-model", "t10-base", "t10-hidden", "t10-private"} {
 		abilities = append(abilities, model.Ability{Group: group, Model: modelName, ChannelId: 100010, Enabled: true})
@@ -863,8 +869,8 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 	assert.Contains(t, anonymous["suppliers"], "t10-private")
 	assert.NotContains(t, anonymous["suppliers"], "t10-hidden")
 	assert.Equal(t, map[string]any{modelName: 1.5}, anonymous["group_model_ratio"].(map[string]any)["t10-special"])
-	sqlCalls := 0
-	countSQL := func(*gorm.DB) { sqlCalls++ }
+	var sqlCalls atomic.Int64
+	countSQL := func(*gorm.DB) { sqlCalls.Add(1) }
 	const callback = "t10:count_sql"
 	require.NoError(t, tx.Callback().Query().Before("gorm:query").Register(callback, countSQL))
 	require.NoError(t, tx.Callback().Row().Before("gorm:row").Register(callback, countSQL))
@@ -911,11 +917,11 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 			router.ServeHTTP(recorder, req)
 			return recorder
 		}
-		coldSQLStart := sqlCalls
+		coldSQLStart := sqlCalls.Load()
 		list := fetch("/suppliers", "")
 		require.Equal(t, http.StatusOK, list.Code)
-		t.Logf("cold overview SQL=%d", sqlCalls-coldSQLStart)
-		sqlCalls = 0
+		t.Logf("cold overview SQL=%d", sqlCalls.Load()-coldSQLStart)
+		sqlCalls.Store(0)
 		assert.NotContains(t, list.Body.String(), "t10-hidden")
 		assert.NotContains(t, list.Body.String(), "t10-private")
 		var priceRow map[string]any
@@ -976,8 +982,8 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 		_, unknownFirst := measure404("/suppliers/no-supplier")
 		_, hiddenSecond := measure404("/suppliers/t10-hidden")
 		t.Logf("warm 404 hidden=%s/%s unknown=%s/%s, warm overview SQL=%d",
-			hiddenElapsed, hiddenSecond, unknownElapsed, unknownFirst, sqlCalls)
-		assert.Zero(t, sqlCalls)
+			hiddenElapsed, hiddenSecond, unknownElapsed, unknownFirst, sqlCalls.Load())
+		assert.Zero(t, sqlCalls.Load())
 		assert.Equal(t, http.StatusNotFound, hidden.Code)
 		assert.Equal(t, hidden.Code, unknown.Code)
 		assert.Equal(t, hidden.Body.String(), unknown.Body.String())
@@ -992,7 +998,7 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 
 	// Invalidate the pricing TTL to catch any implicit cache refresh in the stats handler.
 	model.InvalidatePricingCache()
-	sqlCalls = 0
+	sqlCalls.Store(0)
 
 	const statsPath = "/api/pricing/supplier-stats?model="
 	cacheHitRate := 0.5
@@ -1042,7 +1048,7 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 			assert.Contains(t, response.Body.String(), `"data":{}`)
 		}
 	}
-	assert.Zero(t, sqlCalls)
+	assert.Zero(t, sqlCalls.Load())
 
 	t.Run("uptime filters hidden and unavailable groups before totaling", func(t *testing.T) {
 		require.NoError(t, tx.AutoMigrate(&model.PerfMetricDaily{}))
@@ -1073,7 +1079,7 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 	})
 
 	t.Run("supplier stats preferences", func(t *testing.T) {
-		sqlCalls = 0
+		sqlCalls.Store(0)
 		originalAutoGroups := setting.AutoGroups2JsonString()
 		t.Cleanup(func() { require.NoError(t, setting.UpdateAutoGroupsByJsonString(originalAutoGroups)) })
 		require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["t10-model","t10-base","t10-special"]`))
@@ -1094,7 +1100,7 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 		assert.Equal(t, "t10-base", body.Preferred["speed"])
 		assert.NotEmpty(t, body.Preferred["balanced"])
 		assert.Empty(t, body.Basis)
-		assert.Zero(t, sqlCalls)
+		assert.Zero(t, sqlCalls.Load())
 		t.Run("suspended supplier excluded even with enabled abilities", func(t *testing.T) {
 			suspended := model.Supplier{UserID: 100037, GroupName: new("t10-special"), Status: model.SupplierSuspended}
 			require.NoError(t, tx.Create(&suspended).Error)
@@ -1103,13 +1109,13 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 				require.NoError(t, model.RefreshSupplierRouting())
 			})
 			require.NoError(t, model.RefreshSupplierRouting())
-			sqlCalls = 0
+			sqlCalls.Store(0)
 			response := request(GetPricingSupplierStats, statsPath+modelName, "t10-tier")
 			require.Equal(t, http.StatusOK, response.Code)
 			var result struct{ Preferred map[string]string }
 			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
 			assert.Equal(t, "t10-model", result.Preferred["price"])
-			assert.Zero(t, sqlCalls)
+			assert.Zero(t, sqlCalls.Load())
 		})
 
 	})
@@ -1178,7 +1184,7 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 		assert.True(t, foundAliasSupplier)
 		groupModels := quotes["group_model_ratio"].(map[string]any)
 		assert.NotContains(t, groupModels, fallback)
-		sqlCalls = 0
+		sqlCalls.Store(0)
 		for _, tc := range []struct{ name, model string }{
 			{"reasoning suffix", low},
 			{"ordinary model", base},
@@ -1215,6 +1221,240 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 				}
 			})
 		}
-		assert.Zero(t, sqlCalls)
+		assert.Zero(t, sqlCalls.Load())
+	})
+
+	t.Run("unconfigured and configured aliases", func(t *testing.T) {
+		require.NoError(t, i18n.Init())
+		withSelfUseModeDisabled(t)
+		const group = "t37b-quotes"
+		const alias = "t37b-quote@effort:high"
+		const base = "t37b-quote"
+		const userID = 103710
+		require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{"t37b-quotes":"Quotes"}`))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"t37b-quotes":2}`))
+		supplier := model.Supplier{UserID: userID, GroupName: new(group), Status: model.SupplierActive}
+		require.NoError(t, tx.Create(&supplier).Error)
+		channel := model.Channel{Id: 103710, Name: group, Group: group, Type: constant.ChannelTypeOpenAI,
+			Key: "test", Status: common.ChannelStatusEnabled, Models: alias}
+		require.NoError(t, tx.Create(&channel).Error)
+		require.NoError(t, tx.Create(&model.Ability{Group: group, Model: alias, ChannelId: channel.Id, Enabled: true}).Error)
+
+		previousPrices := ratio_setting.ModelPrice2JSONString()
+		previousModelRatios := ratio_setting.ModelRatio2JSONString()
+		t.Cleanup(func() {
+			require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrices))
+			require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(previousModelRatios))
+		})
+		for _, tc := range []struct {
+			name, prices, modelRatios, mode, expression string
+			wantPrice, wantRatio                        float64
+			rejected, selfUse                           bool
+		}{
+			{name: "unconfigured alias", rejected: true},
+			{name: "site-wide fallback accepted", selfUse: true, wantRatio: 37.5},
+			{name: "zero ratio alias", modelRatios: `{"t37b-quote":0}`},
+			{name: "fixed alias", prices: `{"t37b-quote":0.125}`, wantPrice: 0.125},
+			{name: "token alias", modelRatios: `{"t37b-quote":2}`, wantRatio: 2},
+			{name: "expression alias", mode: "tiered_expr", expression: `tier("base", p * 2)`},
+			{name: "expression without formula overrides fixed price", prices: `{"t37b-quote":0.125}`, mode: "tiered_expr", rejected: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.selfUse {
+					withSelfUseModeEnabled(t)
+				}
+				if tc.prices == "" {
+					tc.prices = "{}"
+				}
+				if tc.modelRatios == "" {
+					tc.modelRatios = "{}"
+				}
+				modes, expressions := map[string]string{}, map[string]string{}
+				if tc.mode != "" {
+					modes[base] = tc.mode
+				}
+				if tc.expression != "" {
+					expressions[base] = tc.expression
+				}
+				withTieredBillingConfig(t, modes, expressions)
+				require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(tc.prices))
+				require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(tc.modelRatios))
+				model.InvalidatePricingCache()
+				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+				ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				info := &relaycommon.RelayInfo{OriginModelName: alias, UsingGroup: group}
+				actual, err := helper.ModelPriceHelper(ctx, info, 1000, &relaytypes.TokenCountMeta{})
+				assert.Equal(t, base, info.GetBillingModelName())
+
+				supplierResponse := request(func(c *gin.Context) {
+					c.Set("id", userID)
+					c.Set("supplier_identity", middleware.SupplierIdentity{ID: supplier.ID, GroupName: group, Status: supplier.Status})
+					GetSupplierPricing(c)
+				}, "/api/supplier/pricing", "")
+				require.Equal(t, http.StatusOK, supplierResponse.Code, supplierResponse.Body.String())
+				var supplierBody struct{ Data []supplierModelPrice }
+				require.NoError(t, common.Unmarshal(supplierResponse.Body.Bytes(), &supplierBody))
+				overviewResponse := request(GetPricingSuppliers, "/api/pricing/suppliers", t.Name())
+				require.Equal(t, http.StatusOK, overviewResponse.Code)
+				var overviewBody struct{ Data []supplierOverview }
+				require.NoError(t, common.Unmarshal(overviewResponse.Body.Bytes(), &overviewBody))
+				var overview *supplierOverview
+				for _, row := range overviewBody.Data {
+					if row.Name == group {
+						overview = &row
+					}
+				}
+				require.NotNil(t, overview)
+				assert.Equal(t, 1, overview.ModelCount)
+				if tc.rejected {
+					assert.Error(t, err)
+					assert.Empty(t, supplierBody.Data)
+					assert.Nil(t, overview.MinInputPrice)
+					assert.Nil(t, overview.MinRequestPrice)
+					return
+				}
+				require.NoError(t, err)
+				require.Len(t, supplierBody.Data, 1)
+				quote := supplierBody.Data[0]
+				assert.Equal(t, actual.GroupRatioInfo.GroupRatio, quote.CurrentRatio)
+				var marketRow map[string]any
+				for _, row := range readPricing("")["data"].([]any) {
+					if row.(map[string]any)["model_name"] == alias {
+						marketRow = row.(map[string]any)
+					}
+				}
+				require.NotNil(t, marketRow)
+				assert.Equal(t, float64(quote.BasePrice.QuotaType), marketRow["quota_type"])
+				assert.Equal(t, quote.BasePrice.ModelPrice, marketRow["model_price"])
+				assert.Equal(t, quote.BasePrice.ModelRatio, marketRow["model_ratio"])
+				if tc.mode == "tiered_expr" {
+					require.NotNil(t, info.TieredBillingSnapshot)
+					assert.Equal(t, info.TieredBillingSnapshot.ExprString, quote.BasePrice.BillingExpr)
+					assert.Equal(t, quote.BasePrice.BillingExpr, marketRow["billing_expr"])
+					assert.Nil(t, overview.MinInputPrice)
+					assert.Nil(t, overview.MinRequestPrice)
+				} else if actual.UsePrice {
+					assert.Equal(t, tc.wantPrice, actual.ModelPrice)
+					require.NotNil(t, overview.MinRequestPrice)
+					assert.Equal(t, quote.BasePrice.ModelPrice*quote.CurrentRatio, *overview.MinRequestPrice)
+					assert.Equal(t, float64(actual.QuotaToPreConsume)/common.QuotaPerUnit, *overview.MinRequestPrice)
+				} else {
+					assert.Equal(t, tc.wantRatio, actual.ModelRatio)
+					assert.Equal(t, actual.ModelRatio, quote.BasePrice.ModelRatio)
+					require.NotNil(t, overview.MinInputPrice)
+					assert.Equal(t, quote.BasePrice.ModelRatio*quote.CurrentRatio*1_000_000/common.QuotaPerUnit, *overview.MinInputPrice)
+				}
+			})
+		}
+	})
+
+	t.Run("plugin quote paths", func(t *testing.T) {
+		const base = "t37b-plugin"
+		const alias = base + "@effort:high"
+		previousPrices := ratio_setting.ModelPrice2JSONString()
+		t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(previousPrices)) })
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"t37b-plugin":0.125,"t37b-plugin@effort:high":0.25}`))
+
+		for _, tc := range []struct {
+			name     string
+			usage    map[string]jsplugin.UsageFieldSchema
+			variants []model.PricingPluginVariant
+			ordinary bool
+		}{
+			{name: "task usage schema", usage: map[string]jsplugin.UsageFieldSchema{}},
+			{name: "task provider variants", variants: []model.PricingPluginVariant{{PluginKey: "fixture"}}},
+			{name: "HTTP price alongside task variants", variants: []model.PricingPluginVariant{{PluginKey: "fixture"}}, ordinary: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				row := model.Pricing{ModelName: alias, QuotaType: 1, ModelPrice: 0.25,
+					BillingUsageSchema: tc.usage, BillingPluginVariants: tc.variants, OrdinaryPricing: tc.ordinary}
+				effective, priced := row.SetBaseModelPricing(service.ResolveBillingModelName(alias))
+				require.True(t, priced)
+				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+				ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+				info := &relaycommon.RelayInfo{OriginModelName: alias, UsingGroup: "t37b-quotes"}
+				if tc.ordinary {
+					actual, err := helper.ModelPriceHelper(ctx, info, 1000, &relaytypes.TokenCountMeta{})
+					require.NoError(t, err)
+					assert.Equal(t, base, effective)
+					assert.Equal(t, actual.ModelPrice, row.ModelPrice)
+				} else {
+					actual, err := helper.ModelPriceHelperPerCall(ctx, info)
+					require.NoError(t, err)
+					assert.Equal(t, alias, effective)
+					assert.Equal(t, actual.ModelPrice, row.ModelPrice)
+				}
+				assert.Equal(t, tc.usage, row.BillingUsageSchema)
+				assert.Equal(t, tc.variants, row.BillingPluginVariants)
+			})
+		}
+	})
+
+	t.Run("warm requests while the database query is blocked", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			coldOverview bool
+		}{
+			{"cold overview and warm overview", true},
+			{"forced refresh and warm market", false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				const warmGroup = "t37b-warm"
+				warm := request(GetPricingSuppliers, "/api/pricing/suppliers", warmGroup)
+				require.Equal(t, http.StatusOK, warm.Code)
+				if tc.coldOverview {
+					model.InvalidatePricingCache()
+				}
+
+				entered, release := make(chan struct{}), make(chan struct{})
+				const blockCallback = "t37b:block_pricing_directory"
+				var blockOnce atomic.Bool
+				require.NoError(t, tx.Callback().Row().Before("gorm:row").Register(blockCallback, func(db *gorm.DB) {
+					if db.Statement.Table == "abilities" && blockOnce.CompareAndSwap(false, true) {
+						close(entered)
+						<-release
+					}
+				}))
+				defer func() { assert.NoError(t, tx.Callback().Row().Remove(blockCallback)) }()
+
+				refreshDone := make(chan struct{})
+				go func() {
+					defer close(refreshDone)
+					if tc.coldOverview {
+						request(GetPricingSuppliers, "/api/pricing/suppliers", "t37b-cold")
+					} else {
+						model.RefreshPricing()
+					}
+				}()
+				var done chan *httptest.ResponseRecorder
+				defer func() {
+					close(release)
+					<-refreshDone
+					if done != nil {
+						<-done
+					}
+				}()
+				select {
+				case <-entered:
+				case <-time.After(5 * time.Second):
+					t.Fatal("pricing refresh did not reach the PostgreSQL query")
+				}
+				handler := GetPricing
+				if tc.coldOverview {
+					handler = GetPricingSuppliers
+				}
+				done = make(chan *httptest.ResponseRecorder, 1)
+				go func(result chan<- *httptest.ResponseRecorder) {
+					result <- request(handler, "/api/pricing", warmGroup)
+				}(done)
+				select {
+				case response := <-done:
+					done = nil
+					assert.Equal(t, http.StatusOK, response.Code)
+				case <-time.After(5 * time.Second):
+					t.Error("cached request blocked by the PostgreSQL refresh")
+				}
+			})
+		}
 	})
 }

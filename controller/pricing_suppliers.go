@@ -32,9 +32,9 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
-	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/supplier_setting"
 	"github.com/gin-gonic/gin"
+	"golang.org/x/sync/singleflight"
 )
 
 type supplierOverview struct {
@@ -59,32 +59,53 @@ type supplierOverviewSnapshot struct {
 }
 
 var supplierOverviewCache = struct {
-	sync.Mutex
+	sync.RWMutex
+	refresh singleflight.Group
 	byGroup map[string]supplierOverviewSnapshot
 }{byGroup: make(map[string]supplierOverviewSnapshot)}
 
 // Only group-level aggregates are cached. Authorization, profile visibility and
 // account preferences are applied to each response.
 func cachedSupplierOverview(userGroup string) map[string]supplierOverviewNumbers {
-	const ttl = 15 * time.Second
-	supplierOverviewCache.Lock()
-	defer supplierOverviewCache.Unlock()
-
-	if snapshot := supplierOverviewCache.byGroup[userGroup]; time.Now().Before(snapshot.expires) {
+	supplierOverviewCache.RLock()
+	snapshot := supplierOverviewCache.byGroup[userGroup]
+	supplierOverviewCache.RUnlock()
+	if time.Now().Before(snapshot.expires) {
 		return snapshot.numbers
 	}
+	value, _, _ := supplierOverviewCache.refresh.Do(userGroup, func() (any, error) {
+		supplierOverviewCache.RLock()
+		snapshot := supplierOverviewCache.byGroup[userGroup]
+		supplierOverviewCache.RUnlock()
+		if time.Now().Before(snapshot.expires) {
+			return snapshot.numbers, nil
+		}
+		numbers := buildSupplierOverview(userGroup)
+		supplierOverviewCache.Lock()
+		if len(supplierOverviewCache.byGroup) >= 128 {
+			clear(supplierOverviewCache.byGroup)
+		}
+		supplierOverviewCache.byGroup[userGroup] = supplierOverviewSnapshot{
+			expires: time.Now().Add(15 * time.Second), numbers: numbers,
+		}
+		supplierOverviewCache.Unlock()
+		return numbers, nil
+	})
+	return value.(map[string]supplierOverviewNumbers)
+}
+
+func buildSupplierOverview(userGroup string) map[string]supplierOverviewNumbers {
 	numbers := make(map[string]supplierOverviewNumbers)
 	families := make(map[string]map[int]struct{})
 	for _, item := range model.GetPricing() {
-		billingModel := service.ResolveBillingModelName(item.ModelName)
-		item = publicPricingModel(item, billingModel)
+		billingModel, priced := item.SetBaseModelPricing(service.ResolveBillingModelName(item.ModelName))
 		expressionPriced := item.BillingMode == billing_setting.BillingModeTieredExpr ||
-			slices.ContainsFunc(item.BillingPluginVariants, func(variant model.PricingPluginVariant) bool {
+			!item.OrdinaryPricing && slices.ContainsFunc(item.BillingPluginVariants, func(variant model.PricingPluginVariant) bool {
 				return variant.BillingMode == billing_setting.BillingModeTieredExpr
 			})
 		// A legacy task ratio without an explicit per-call price does not
 		// represent a public input-token price for a task-only model.
-		hasBasePrice := !expressionPriced && (item.QuotaType == 1 || item.BillingUsageSchema == nil || item.OrdinaryPricing)
+		hasBasePrice := priced && !expressionPriced && (item.QuotaType == 1 || item.BillingUsageSchema == nil || item.OrdinaryPricing)
 		for _, group := range item.EnableGroup {
 			row := numbers[group]
 			row.ModelCount++
@@ -110,54 +131,7 @@ func cachedSupplierOverview(userGroup string) map[string]supplierOverviewNumbers
 			numbers[group] = row
 		}
 	}
-	if len(supplierOverviewCache.byGroup) >= 128 {
-		clear(supplierOverviewCache.byGroup)
-	}
-	supplierOverviewCache.byGroup[userGroup] = supplierOverviewSnapshot{expires: time.Now().Add(ttl), numbers: numbers}
 	return numbers
-}
-
-// Resolve legacy aliases and expression modes the same way as HTTP billing.
-// Plugin models already carry their provider-specific display pricing.
-func publicPricingModel(item model.Pricing, billingModel string) model.Pricing {
-	if billingModel == item.ModelName || item.BillingUsageSchema != nil || len(item.BillingPluginVariants) > 0 {
-		return item
-	}
-	item.BillingMode, item.BillingExpr = "", ""
-	if billing_setting.GetBillingMode(billingModel) == billing_setting.BillingModeTieredExpr {
-		item.BillingMode = billing_setting.BillingModeTieredExpr
-		item.BillingExpr, _ = billing_setting.GetBillingExpr(billingModel)
-	}
-	item.QuotaType = 0
-	item.ModelPrice = 0
-	if price, ok := ratio_setting.GetModelPrice(billingModel, false); ok {
-		item.QuotaType = 1
-		item.ModelPrice, item.ModelRatio, item.CompletionRatio = price, 0, 0
-	} else {
-		item.ModelRatio, _, _ = ratio_setting.GetModelRatio(billingModel)
-		item.CompletionRatio = ratio_setting.GetCompletionRatio(billingModel)
-	}
-	for _, entry := range []struct {
-		dst    **float64
-		lookup func(string) (float64, bool)
-	}{
-		{&item.CacheRatio, ratio_setting.GetCacheRatio},
-		{&item.CreateCacheRatio, ratio_setting.GetCreateCacheRatio},
-		{&item.ImageRatio, ratio_setting.GetImageRatio},
-	} {
-		*entry.dst = nil
-		if ratio, ok := entry.lookup(billingModel); ok {
-			*entry.dst = &ratio
-		}
-	}
-	item.AudioRatio, item.AudioCompletionRatio = nil, nil
-	if ratio_setting.ContainsAudioRatio(billingModel) {
-		item.AudioRatio = new(ratio_setting.GetAudioRatio(billingModel))
-	}
-	if ratio_setting.ContainsAudioCompletionRatio(billingModel) {
-		item.AudioCompletionRatio = new(ratio_setting.GetAudioCompletionRatio(billingModel))
-	}
-	return item
 }
 
 func pricingSupplierOverviews(c *gin.Context) map[string]supplierOverview {
