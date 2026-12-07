@@ -7924,6 +7924,18 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom"
+    "Zoom": "Zoom",
+    "7-day availability uses the request counts from days with sufficient data.": "Tỷ lệ khả dụng trong 7 ngày được tính theo số yêu cầu của những ngày có đủ dữ liệu.",
+    "Availability data is unavailable": "Không thể tải dữ liệu khả dụng",
+    "Availability excludes user cancellations, rate limits, and insufficient balance, and includes upstream failures and timeouts.": "Tỷ lệ khả dụng loại trừ yêu cầu bị người dùng hủy, bị giới hạn tốc độ hoặc thiếu số dư, đồng thời tính các lỗi và lượt quá thời gian chờ ở thượng nguồn.",
+    "By supplier": "Theo nhà cung cấp",
+    "Cache hit rate": "Tỷ lệ trúng bộ nhớ đệm",
+    "Insufficient data": "Không đủ dữ liệu",
+    "Overall": "Tổng thể",
+    "Price details": "Chi tiết giá",
+    "Quick start": "Bắt đầu nhanh",
+    "Usually tried first with balanced routing": "Thường được thử trước khi định tuyến cân bằng",
+    "Usually tried first with price priority": "Thường được thử trước khi ưu tiên giá",
+    "Usually tried first with speed priority": "Thường được thử trước khi ưu tiên tốc độ"
   }
 }

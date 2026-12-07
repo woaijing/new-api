@@ -49,6 +49,7 @@ const model: PricingModel = {
   model_name: 'test-model',
   model_ratio: 2,
   completion_ratio: 3,
+  cache_ratio: 0.25,
   quota_type: 0,
   enable_groups: ['alpha', 'beta', 'hidden', 'auto'],
 }
@@ -60,7 +61,10 @@ const pricing: PricingData = {
   usable_group: {},
   supported_endpoint: {},
   group_ratio: { alpha: 4, beta: 2 },
-  suppliers: { alpha: profile('Alpha'), beta: profile('Beta') },
+  suppliers: {
+    alpha: { ...profile('Alpha'), tags: ['Regional'] },
+    beta: profile('Beta'),
+  },
   group_model_ratio: { alpha: { [model.model_name]: 0.5 } },
 }
 const suppliers = getModelSuppliers(model, pricing)
@@ -73,7 +77,12 @@ beforeEach(() => {
 afterEach(() => useAuthStore.getState().auth.reset())
 
 function renderPanel(
-  options: { signedIn?: boolean; setting?: object; age?: number } = {}
+  options: {
+    signedIn?: boolean
+    setting?: object
+    age?: number
+    preferred?: { price?: string; speed?: string; balanced?: string }
+  } = {}
 ) {
   if (options.signedIn) {
     useAuthStore.getState().auth.setUser({ id: 1, username: 'test', role: 1 })
@@ -87,11 +96,31 @@ function renderPanel(
         },
       }
     }
+    if (url === '/api/pricing/uptime') {
+      return {
+        data: {
+          success: true,
+          data: {
+            overall: [],
+            groups: {
+              alpha: [
+                { date: '2026-12-05', uptime_rate: 0, sample_count: 20 },
+                { date: '2026-12-06', uptime_rate: 1, sample_count: 60 },
+              ],
+              beta: [
+                { date: '2026-12-06', insufficient: true, sample_count: 1 },
+              ],
+            },
+          },
+        },
+      }
+    }
     if (url === '/api/pricing/supplier-stats') {
       return {
         data: {
           success: true,
           snapshot_age_sec: options.age ?? 12,
+          preferred: options.preferred,
           data: {
             alpha: {
               request_count: 2,
@@ -187,7 +216,7 @@ it('sorts suppliers by price, first token time and success rate, in either direc
   const table = await screen.findByRole('table', { name: 'Suppliers' })
   const firstSupplier = () =>
     within(within(table).getAllByRole('row')[1]).getAllByRole('cell')[0]
-  const price = within(table).getByRole('button', { name: 'Price' })
+  const price = within(table).getByRole('button', { name: 'Input price' })
   expect(firstSupplier()).toHaveTextContent('Alpha')
   await user.click(price)
   expect(firstSupplier()).toHaveTextContent('Beta')
@@ -209,8 +238,9 @@ it('disables switches for guests and skips the self endpoint', async () => {
     'aria-disabled',
     'true'
   )
-  expect(get.mock.calls.map(([url]) => url)).toEqual([
+  expect(get.mock.calls.map(([url]) => url).sort()).toEqual([
     '/api/pricing/supplier-stats',
+    '/api/pricing/uptime',
   ])
 })
 
@@ -297,4 +327,82 @@ it('shows an unavailable snapshot and no numeric metrics for any supplier before
   ).toBeVisible()
   expect(screen.getAllByText('No data')).toHaveLength(6)
   expect(screen.queryByText(/Snapshot age/)).not.toBeInTheDocument()
+})
+
+it('labels only the suppliers returned as preferred by the server', async () => {
+  renderPanel({
+    preferred: { price: 'alpha', speed: 'beta', balanced: 'beta' },
+  })
+  const alpha = await screen.findByRole('row', { name: /Alpha/ })
+  const beta = screen.getByRole('row', { name: /Beta/ })
+  expect(
+    await within(alpha).findByText('Usually tried first with price priority')
+  ).toBeVisible()
+  expect(
+    within(beta).getByText('Usually tried first with speed priority')
+  ).toBeVisible()
+  expect(
+    within(beta).getByText('Usually tried first with balanced routing')
+  ).toBeVisible()
+})
+
+it('omits a strategy badge when no visible supplier was returned as preferred', async () => {
+  renderPanel({ preferred: { price: 'alpha' } })
+  await screen.findByText('Usually tried first with price priority')
+  expect(
+    screen.queryByText('Usually tried first with speed priority')
+  ).not.toBeInTheDocument()
+})
+
+it('shows a sample-weighted weekly rate and marks missing rates as insufficient', async () => {
+  const { get } = renderPanel()
+  const table = await screen.findByRole('table', { name: 'Suppliers' })
+  const headers = within(table).getAllByRole('columnheader')
+  const column = headers.indexOf(
+    within(table).getByRole('columnheader', { name: '7-day availability' })
+  )
+  const alpha = within(table).getByRole('row', { name: /Alpha/ })
+  const beta = within(table).getByRole('row', { name: /Beta/ })
+  await waitFor(() =>
+    expect(within(alpha).getAllByRole('cell')[column]).toHaveTextContent('75%')
+  )
+  expect(within(beta).getAllByRole('cell')[column]).toHaveTextContent(
+    'Insufficient data'
+  )
+  expect(get).toHaveBeenCalledWith(
+    '/api/pricing/uptime',
+    expect.objectContaining({
+      params: { model: model.model_name, days: 30 },
+    })
+  )
+})
+
+it('displays separate input, output and cache read prices for the supplier', async () => {
+  renderPanel()
+  const table = await screen.findByRole('table', { name: 'Suppliers' })
+  const headers = within(table).getAllByRole('columnheader')
+  const cells = within(
+    within(table).getByRole('row', { name: /Alpha/ })
+  ).getAllByRole('cell')
+  for (const [header, price] of [
+    ['Input price', '$2'],
+    ['Output price', '$6'],
+    ['Cache read price', '$0.5'],
+  ]) {
+    const index = headers.indexOf(
+      within(table).getByRole('columnheader', { name: header })
+    )
+    expect(cells[index]).toHaveTextContent(price)
+  }
+})
+
+it('identifies a supplier tag as a declaration the site has not verified', async () => {
+  renderPanel()
+  const supplier = await screen.findByRole('row', { name: /Alpha/ })
+  expect(within(supplier).getByText('Regional')).toBeVisible()
+  expect(
+    within(supplier).getByText(
+      'Declared by the supplier and unverified by this site'
+    )
+  ).toBeVisible()
 })

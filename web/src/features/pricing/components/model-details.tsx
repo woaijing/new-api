@@ -16,21 +16,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery } from '@tanstack/react-query'
 import { useNavigate, useParams, useSearch } from '@tanstack/react-router'
-import {
-  ArrowLeft,
-  CalendarClock,
-  Code2,
-  FileText,
-  HeartPulse,
-  Info,
-  Layers,
-  Maximize2,
-  Sparkles,
-  Timer,
-} from 'lucide-react'
-import { useMemo } from 'react'
+import { ArrowLeft, CalendarClock, Sparkles } from 'lucide-react'
+import { useId, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { CopyButton } from '@/components/copy-button'
@@ -38,7 +26,7 @@ import { StaticDataTable } from '@/components/data-table'
 import { sideDrawerContentClassName } from '@/components/drawer-layout'
 import { GroupBadge } from '@/components/group-badge'
 import { PublicLayout } from '@/components/layout'
-import { Button } from '@/components/ui/button'
+import { Button, buttonVariants } from '@/components/ui/button'
 import {
   Sheet,
   SheetContent,
@@ -48,18 +36,10 @@ import {
 } from '@/components/ui/sheet'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { getPerfMetrics } from '@/features/performance-metrics/api'
-import {
-  formatLatency,
-  formatThroughput,
-  formatUptimePct,
-  getSuccessRateTextClass,
-} from '@/features/performance-metrics/lib/format'
 import { PluginIcon } from '@/features/task-plugins/components/plugin-icon'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 import { getLobeIcon } from '@/lib/lobe-icon'
-import { requireServerSuccess } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
@@ -114,6 +94,7 @@ import type {
 import { DynamicPricingBreakdown } from './dynamic-pricing-breakdown'
 import { ModelBillingModeBadge } from './model-billing-mode-badge'
 import { ModelDetailsApi } from './model-details-api'
+import { ModelDetailsAvailability } from './model-details-availability'
 import { ModelDetailsPerformance } from './model-details-performance'
 import { SupplierPanel } from './supplier-panel'
 
@@ -218,21 +199,7 @@ const MODALITY_LABEL_KEYS: Record<string, string> = {
   file: 'File',
 }
 
-const TOKEN_FORMAT = new Intl.NumberFormat(undefined, {
-  maximumFractionDigits: 1,
-})
 const MODEL_DETAILS_SKELETON_KEYS = ['first', 'second', 'third', 'fourth']
-
-function formatCatalogTokenCount(tokens: number): string {
-  if (!Number.isFinite(tokens) || tokens <= 0) return ''
-  if (tokens >= 1_000_000) {
-    return `${TOKEN_FORMAT.format(tokens / 1_000_000)}M`
-  }
-  if (tokens >= 1_000) {
-    return `${TOKEN_FORMAT.format(tokens / 1_000)}K`
-  }
-  return TOKEN_FORMAT.format(tokens)
-}
 
 function formatCatalogYearMonth(value?: string): string {
   if (!value) return ''
@@ -247,70 +214,6 @@ function formatCatalogYearMonth(value?: string): string {
 function normalizeCatalogItems(items?: readonly string[]): string[] {
   if (!items) return []
   return items.filter((item) => item.trim().length > 0)
-}
-
-function OverviewMetric(props: {
-  icon: React.ComponentType<{ className?: string }>
-  label: string
-  value: React.ReactNode
-  valueClassName?: string
-}) {
-  const Icon = props.icon
-
-  return (
-    <div className='flex min-w-0 items-center gap-2 px-3 py-2'>
-      <Icon className='text-muted-foreground/70 size-3.5 shrink-0' />
-      <div className='min-w-0 flex-1'>
-        <div className='text-muted-foreground truncate text-[10px] font-medium tracking-wider uppercase'>
-          {props.label}
-        </div>
-        <div
-          className={cn(
-            'text-foreground truncate font-mono text-sm font-semibold tabular-nums',
-            props.valueClassName
-          )}
-        >
-          {props.value}
-        </div>
-      </div>
-    </div>
-  )
-}
-
-function OverviewSummaryGrid(props: { model: PricingModel }) {
-  const { t } = useTranslation()
-  const metricsQuery = useQuery({
-    queryKey: ['perf-metrics', props.model.model_name],
-    queryFn: async () =>
-      requireServerSuccess(await getPerfMetrics(props.model.model_name, 24)),
-    staleTime: 60 * 1000,
-  })
-
-  const summary = metricsQuery.data?.data.summary
-  const successRate = summary?.success_rate ?? Number.NaN
-  const avgTps = summary?.avg_tps ?? 0
-  const avgLatency = summary?.avg_latency_ms ?? 0
-
-  return (
-    <div className='bg-muted/20 grid overflow-hidden rounded-lg border sm:grid-cols-3 sm:divide-x'>
-      <OverviewMetric
-        icon={Timer}
-        label='TPS'
-        value={formatThroughput(avgTps)}
-      />
-      <OverviewMetric
-        icon={Timer}
-        label={t('Average latency')}
-        value={formatLatency(avgLatency)}
-      />
-      <OverviewMetric
-        icon={HeartPulse}
-        label={t('Success rate')}
-        value={formatUptimePct(successRate)}
-        valueClassName={getSuccessRateTextClass(successRate)}
-      />
-    </div>
-  )
 }
 
 function CatalogPillList(props: { items: string[] }) {
@@ -365,10 +268,6 @@ function ModalityLabels(props: { items: string[] }) {
 function ModelBackendQuickStats(props: { model: PricingModel }) {
   const { t } = useTranslation()
   const model = props.model
-  const inputModalities = normalizeCatalogItems(model.input_modalities)
-  const outputModalities = normalizeCatalogItems(model.output_modalities)
-  const contextLength = model.context_length ?? 0
-  const maxOutput = model.max_output_tokens ?? 0
   const knowledgeCutoff = formatCatalogYearMonth(model.knowledge_cutoff)
   const releaseDate = formatCatalogYearMonth(model.release_date)
 
@@ -379,43 +278,6 @@ function ModelBackendQuickStats(props: { model: PricingModel }) {
     value: React.ReactNode
     hint?: string
   }[] = []
-
-  if (contextLength > 0) {
-    stats.push({
-      key: 'context',
-      icon: Layers,
-      label: t('Context'),
-      value: formatCatalogTokenCount(contextLength),
-      hint: t('Maximum input window'),
-    })
-  }
-
-  if (maxOutput > 0) {
-    stats.push({
-      key: 'max-output',
-      icon: Maximize2,
-      label: t('Max output'),
-      value: formatCatalogTokenCount(maxOutput),
-      hint: t('Maximum tokens per response'),
-    })
-  }
-
-  if (inputModalities.length > 0 || outputModalities.length > 0) {
-    stats.push({
-      key: 'modalities',
-      icon: FileText,
-      label: t('Modalities'),
-      value: (
-        <span className='inline-flex items-center gap-1'>
-          <ModalityLabels items={inputModalities} />
-          {inputModalities.length > 0 && outputModalities.length > 0 && (
-            <span className='text-muted-foreground/40'>→</span>
-          )}
-          <ModalityLabels items={outputModalities} />
-        </span>
-      ),
-    })
-  }
 
   if (knowledgeCutoff) {
     stats.push({
@@ -465,64 +327,70 @@ function ModelBackendQuickStats(props: { model: PricingModel }) {
   )
 }
 
-function ModelBackendSignalsSection(props: { model: PricingModel }) {
-  const { t } = useTranslation()
-  const capabilities = normalizeCatalogItems(props.model.capabilities)
-  const inputModalities = normalizeCatalogItems(props.model.input_modalities)
-  const outputModalities = normalizeCatalogItems(props.model.output_modalities)
+function hasModelCapabilities(model: PricingModel): boolean {
+  return (
+    (model.context_length ?? 0) > 0 ||
+    (model.max_output_tokens ?? 0) > 0 ||
+    [model.capabilities, model.input_modalities, model.output_modalities].some(
+      (items) => normalizeCatalogItems(items).length > 0
+    )
+  )
+}
 
-  if (
-    capabilities.length === 0 &&
-    inputModalities.length === 0 &&
-    outputModalities.length === 0
-  ) {
-    return null
-  }
+export function ModelDetailsCapabilities(props: { model: PricingModel }) {
+  const { t, i18n } = useTranslation()
+  const model = props.model
+  if (!hasModelCapabilities(model)) return null
+
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const capabilities = normalizeCatalogItems(model.capabilities)
+  const inputModalities = normalizeCatalogItems(model.input_modalities)
+  const outputModalities = normalizeCatalogItems(model.output_modalities)
+  const contextLength = model.context_length ?? 0
+  const maxOutput = model.max_output_tokens ?? 0
 
   return (
-    <section>
-      <SectionTitle>
-        {t('Capabilities')} / {t('Supported modalities')}
-      </SectionTitle>
-      <div className='grid gap-3 rounded-xl border p-3 @2xl/details:grid-cols-[minmax(0,1.5fr)_minmax(260px,1fr)]'>
-        {capabilities.length > 0 ? (
-          <CatalogPillList
-            items={capabilities.map((capability) =>
-              t(
-                CAPABILITY_LABEL_KEYS[capability as ModelCapability] ??
-                  capability
-              )
-            )}
-          />
-        ) : (
-          <div />
+    <>
+      <SectionTitle>{t('Capabilities')}</SectionTitle>
+      <div className='grid gap-2 overflow-hidden rounded-lg border sm:grid-cols-2'>
+        {contextLength > 0 && (
+          <CatalogInfoCell label={t('Context length')}>
+            <CatalogTextValue>
+              {formatNumber(contextLength, locale)}
+            </CatalogTextValue>
+          </CatalogInfoCell>
         )}
-        {(inputModalities.length > 0 || outputModalities.length > 0) && (
-          <div className='grid gap-2 sm:grid-cols-2'>
-            {inputModalities.length > 0 && (
-              <div className='flex items-center justify-between gap-3 rounded-lg border px-3 py-2'>
-                <span className='text-muted-foreground text-xs font-medium'>
-                  {t('Input')}
-                </span>
-                <CatalogTextValue>
-                  <ModalityLabels items={inputModalities} />
-                </CatalogTextValue>
-              </div>
-            )}
-            {outputModalities.length > 0 && (
-              <div className='flex items-center justify-between gap-3 rounded-lg border px-3 py-2'>
-                <span className='text-muted-foreground text-xs font-medium'>
-                  {t('Output')}
-                </span>
-                <CatalogTextValue>
-                  <ModalityLabels items={outputModalities} />
-                </CatalogTextValue>
-              </div>
-            )}
+        {maxOutput > 0 && (
+          <CatalogInfoCell label={t('Max output')}>
+            <CatalogTextValue>
+              {formatNumber(maxOutput, locale)}
+            </CatalogTextValue>
+          </CatalogInfoCell>
+        )}
+        {inputModalities.length > 0 && (
+          <CatalogInfoCell label={t('Input modalities')}>
+            <ModalityLabels items={inputModalities} />
+          </CatalogInfoCell>
+        )}
+        {outputModalities.length > 0 && (
+          <CatalogInfoCell label={t('Output modalities')}>
+            <ModalityLabels items={outputModalities} />
+          </CatalogInfoCell>
+        )}
+        {capabilities.length > 0 && (
+          <div className='p-3 sm:col-span-2'>
+            <CatalogPillList
+              items={capabilities.map((capability) =>
+                t(
+                  CAPABILITY_LABEL_KEYS[capability as ModelCapability] ??
+                    capability
+                )
+              )}
+            />
           </div>
         )}
       </div>
-    </section>
+    </>
   )
 }
 
@@ -580,16 +448,6 @@ function ModelBackendProviderSection(props: { model: PricingModel }) {
         {cells}
       </div>
     </section>
-  )
-}
-
-function ModelBackendDetailsSection(props: { model: PricingModel }) {
-  return (
-    <>
-      <ModelBackendQuickStats model={props.model} />
-      <ModelBackendSignalsSection model={props.model} />
-      <ModelBackendProviderSection model={props.model} />
-    </>
   )
 }
 
@@ -1479,18 +1337,6 @@ function ProviderGroupPricingSection(
   )
 }
 
-const TAB_VALUES = ['overview', 'performance', 'api'] as const
-type TabValue = (typeof TAB_VALUES)[number]
-
-const TAB_META: Record<
-  TabValue,
-  { icon: React.ComponentType<{ className?: string }>; labelKey: string }
-> = {
-  overview: { icon: Info, labelKey: 'Overview' },
-  performance: { icon: HeartPulse, labelKey: 'Performance' },
-  api: { icon: Code2, labelKey: 'API' },
-}
-
 export interface ModelDetailsContentProps {
   model: PricingModel
   groupRatio: Record<string, number>
@@ -1527,93 +1373,123 @@ export function ModelDetailsContent(props: ModelDetailsContentProps) {
     (props.model.suppliers.length > 0 &&
       (isDynamic || Boolean(props.model.billing_plugin_variants?.length)))
 
+  const id = useId()
+  const showCapabilities = hasModelCapabilities(props.model)
+  const sections = [
+    ...(props.model.suppliers
+      ? [{ key: 'suppliers', label: t('Suppliers') }]
+      : []),
+    ...(showCapabilities
+      ? [{ key: 'capabilities', label: t('Capabilities') }]
+      : []),
+    { key: 'pricing', label: t('Pricing') },
+    { key: 'performance', label: t('Performance') },
+    { key: 'availability', label: t('Last 30 days uptime') },
+    { key: 'quick-start', label: t('Quick start') },
+  ]
+
   return (
-    <div className='@container/details space-y-4'>
+    <div className='@container/details space-y-6'>
       <ModelHeader model={props.model} />
+      <nav
+        aria-label={t('Model details')}
+        className='flex flex-wrap gap-1 rounded-lg border p-1'
+      >
+        {sections.map((section) => (
+          <a
+            key={section.key}
+            className={buttonVariants({ variant: 'ghost', size: 'sm' })}
+            href={`#${id}-${section.key}`}
+          >
+            {section.label}
+          </a>
+        ))}
+      </nav>
 
-      <Tabs defaultValue='overview' className='gap-4'>
-        <TabsList className='bg-muted/60 grid w-full grid-cols-3 gap-1 rounded-lg p-1 group-data-horizontal/tabs:h-auto'>
-          {TAB_VALUES.map((value) => {
-            const Icon = TAB_META[value].icon
-            return (
-              <TabsTrigger
-                key={value}
-                value={value}
-                className='h-8 min-w-0 gap-1.5 rounded-md px-3 text-xs sm:text-sm'
-              >
-                <Icon className='size-3.5' />
-                <span className='truncate'>{t(TAB_META[value].labelKey)}</span>
-              </TabsTrigger>
-            )
-          })}
-        </TabsList>
-
-        <TabsContent value='overview' className='space-y-6 outline-none'>
-          <OverviewSummaryGrid model={props.model} />
-
-          <section className='bg-card/60 space-y-5 rounded-xl border p-4 shadow-sm'>
-            <SectionTitle>{t('Pricing')}</SectionTitle>
-            {showBasePrices && (
-              <PriceSection
-                model={baseModel}
-                priceRate={props.priceRate}
-                usdExchangeRate={props.usdExchangeRate}
-                tokenUnit={props.tokenUnit}
-                showRechargePrice={showRechargePrice}
-              />
-            )}
-            {isDynamic && !simpleTaskPricing && (
-              <DynamicPricingBreakdown
-                modelName={baseModel.model_name}
-                billingExpr={baseModel.billing_expr}
-                usageSchema={baseModel.billing_usage_schema}
-                taskPriceOptions={{
-                  showRechargePrice,
-                  priceRate: props.priceRate,
-                  usdExchangeRate: props.usdExchangeRate,
-                }}
-              />
-            )}
-            {props.model.suppliers && (
-              <SupplierPanel
-                key={props.model.model_name}
-                model={props.model}
-                options={{
-                  priceRate: props.priceRate,
-                  usdExchangeRate: props.usdExchangeRate,
-                  tokenUnit: props.tokenUnit,
-                  showRechargePrice,
-                }}
-              />
-            )}
-            <AutoGroupChain model={props.model} autoGroups={props.autoGroups} />
-            {showGroupPrices && (
-              <GroupPricingSection
-                model={props.model}
-                groupRatio={props.groupRatio}
-                usableGroup={props.usableGroup}
-                priceRate={props.priceRate}
-                usdExchangeRate={props.usdExchangeRate}
-                tokenUnit={props.tokenUnit}
-                showRechargePrice={showRechargePrice}
-              />
-            )}
-          </section>
-
-          <ModelBackendDetailsSection model={props.model} />
-        </TabsContent>
-
-        <TabsContent value='performance' className='outline-none'>
-          <ModelDetailsPerformance model={props.model} />
-        </TabsContent>
-
-        <TabsContent value='api' className='outline-none'>
-          <ModelDetailsApi
+      {props.model.suppliers && (
+        <section id={`${id}-suppliers`} tabIndex={-1} className='scroll-mt-20'>
+          <SupplierPanel
+            key={props.model.model_name}
             model={props.model}
-            endpointMap={props.endpointMap}
+            options={{
+              priceRate: props.priceRate,
+              usdExchangeRate: props.usdExchangeRate,
+              tokenUnit: props.tokenUnit,
+              showRechargePrice,
+            }}
           />
-        </TabsContent>
-      </Tabs>
+        </section>
+      )}
+      {showCapabilities && (
+        <section
+          id={`${id}-capabilities`}
+          tabIndex={-1}
+          className='scroll-mt-20'
+        >
+          <ModelDetailsCapabilities model={props.model} />
+        </section>
+      )}
+      <ModelBackendQuickStats model={props.model} />
+      <section
+        id={`${id}-pricing`}
+        tabIndex={-1}
+        className='bg-card/60 scroll-mt-20 space-y-5 rounded-xl border p-4 shadow-sm'
+      >
+        <SectionTitle>{t('Pricing')}</SectionTitle>
+        {showBasePrices && (
+          <PriceSection
+            model={baseModel}
+            priceRate={props.priceRate}
+            usdExchangeRate={props.usdExchangeRate}
+            tokenUnit={props.tokenUnit}
+            showRechargePrice={showRechargePrice}
+          />
+        )}
+        {isDynamic && !simpleTaskPricing && (
+          <DynamicPricingBreakdown
+            modelName={baseModel.model_name}
+            billingExpr={baseModel.billing_expr}
+            usageSchema={baseModel.billing_usage_schema}
+            taskPriceOptions={{
+              showRechargePrice,
+              priceRate: props.priceRate,
+              usdExchangeRate: props.usdExchangeRate,
+            }}
+          />
+        )}
+        <AutoGroupChain model={props.model} autoGroups={props.autoGroups} />
+        {showGroupPrices && (
+          <GroupPricingSection
+            model={props.model}
+            groupRatio={props.groupRatio}
+            usableGroup={props.usableGroup}
+            priceRate={props.priceRate}
+            usdExchangeRate={props.usdExchangeRate}
+            tokenUnit={props.tokenUnit}
+            showRechargePrice={showRechargePrice}
+          />
+        )}
+      </section>
+
+      <ModelBackendProviderSection model={props.model} />
+
+      <section id={`${id}-performance`} tabIndex={-1} className='scroll-mt-20'>
+        <SectionTitle>{t('Performance')}</SectionTitle>
+        <ModelDetailsPerformance model={props.model} />
+      </section>
+
+      <section id={`${id}-availability`} tabIndex={-1} className='scroll-mt-20'>
+        <SectionTitle>{t('Last 30 days uptime')}</SectionTitle>
+        <ModelDetailsAvailability
+          key={props.model.model_name}
+          model={props.model}
+        />
+      </section>
+
+      <section id={`${id}-quick-start`} tabIndex={-1} className='scroll-mt-20'>
+        <SectionTitle>{t('Quick start')}</SectionTitle>
+        <ModelDetailsApi model={props.model} endpointMap={props.endpointMap} />
+      </section>
     </div>
   )
 }

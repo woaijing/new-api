@@ -37,12 +37,15 @@ import type {
   PerformanceGroup,
   PerformanceSeriesPoint,
 } from '@/features/performance-metrics/types'
+import { toIntlLocale } from '@/i18n/languages'
+import { formatNumber } from '@/lib/format'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 
 import type { UptimeDayPoint } from '../lib/mock-stats'
 import type { PricingModel } from '../types'
 import { LatencyTrendChart, UptimeTrendChart } from './model-details-charts'
+import { useModelSupplierStats } from './model-details-data'
 import { UptimeSparkline } from './model-details-uptime-sparkline'
 
 function StatCard(props: {
@@ -121,6 +124,41 @@ function toGroupUptimeSeries(group: PerformanceGroup): UptimeDayPoint[] {
   })
 }
 
+export function ModelDetailsCacheHitRates(props: { model: PricingModel }) {
+  const { t, i18n } = useTranslation()
+  const suppliers = props.model.suppliers ?? []
+  const stats = useModelSupplierStats(
+    props.model.model_name,
+    suppliers.length > 0
+  )
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  if (!stats.data || stats.data.snapshot_age_sec < 0) return null
+
+  const rows = suppliers.flatMap((supplier) => {
+    const rate = stats.data?.data[supplier.group]?.cache_hit_rate
+    return typeof rate === 'number'
+      ? [{ group: supplier.group, name: supplier.display_name, rate }]
+      : []
+  })
+  if (rows.length === 0) return null
+
+  return (
+    <StaticDataTable
+      data={rows}
+      getRowKey={(row) => row.group}
+      columns={[
+        { id: 'supplier', header: t('Supplier'), cell: (row) => row.name },
+        {
+          id: 'cache-hit-rate',
+          header: t('Cache hit rate'),
+          cell: (row) =>
+            t('{{value}}%', { value: formatNumber(row.rate * 100, locale) }),
+        },
+      ]}
+    />
+  )
+}
+
 export function ModelDetailsPerformance(props: { model: PricingModel }) {
   const { t } = useTranslation()
   const metricsQuery = useQuery({
@@ -161,8 +199,11 @@ export function ModelDetailsPerformance(props: { model: PricingModel }) {
 
   if (metricsQuery.isLoading || performances.length === 0) {
     return (
-      <div className='text-muted-foreground rounded-lg border p-6 text-center text-sm'>
-        {t('Performance data is not yet available for this model.')}
+      <div className='space-y-4'>
+        <ModelDetailsCacheHitRates model={props.model} />
+        <div className='text-muted-foreground rounded-lg border p-6 text-center text-sm'>
+          {t('Performance data is not yet available for this model.')}
+        </div>
       </div>
     )
   }
@@ -200,6 +241,8 @@ export function ModelDetailsPerformance(props: { model: PricingModel }) {
           valueClassName={getSuccessRateTextClass(successRate)}
         />
       </div>
+
+      <ModelDetailsCacheHitRates model={props.model} />
 
       <section>
         <SectionHeader

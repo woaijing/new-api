@@ -16,13 +16,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { ArrowDown, ArrowUp } from 'lucide-react'
 import { useId, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { StaticDataTable } from '@/components/data-table'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import {
@@ -35,18 +35,34 @@ import {
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 import { getLobeIcon } from '@/lib/lobe-icon'
-import { useAuthStore } from '@/stores/auth-store'
 
-import { getSupplierStats } from '../api'
 import { DEFAULT_TOKEN_UNIT } from '../constants'
 import { useBillingTime } from '../hooks/use-billing-time'
 import { useSupplierPreference } from '../hooks/use-supplier-preference'
+import {
+  getDynamicPricingSummary,
+  isDynamicPricingModel,
+  isUnconfiguredTaskUsageModel,
+} from '../lib/dynamic-price'
+import { isTokenBasedModel } from '../lib/model-helpers'
+import { withBasePricing } from '../lib/plugin-pricing'
+import { formatGroupPrice } from '../lib/price'
 import {
   getSupplierPrice,
   sortSuppliers,
   type SupplierSort,
 } from '../lib/suppliers'
-import type { PricingModel, SupplierStats } from '../types'
+import type {
+  ModelSupplier,
+  PriceType,
+  PricingModel,
+  SupplierStats,
+} from '../types'
+import {
+  useModelSupplierStats,
+  useModelUptime,
+  type DailyUptime,
+} from './model-details-data'
 import { ModelPriceCell, type ModelPriceCellOptions } from './model-price-cell'
 
 const NO_STATS: Record<string, SupplierStats> = {}
@@ -59,7 +75,6 @@ export function SupplierPanel(props: {
   const heading = useId()
   const hint = useId()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
-  const userId = useAuthStore((state) => state.auth.user?.id)
   const modelName = props.model.model_name
   const suppliers = props.model.suppliers ?? []
   const [order, setOrder] = useState<{
@@ -69,21 +84,22 @@ export function SupplierPanel(props: {
     sort: 'price',
     descending: false,
   })
-  const stats = useQuery({
-    queryKey: ['pricing', 'supplier-stats', userId, modelName],
-    queryFn: ({ signal }) => getSupplierStats(modelName, signal),
-    enabled: suppliers.length > 0,
-    staleTime: 60_000,
-    retry: false,
-    meta: { errorToast: false },
-  })
+  const stats = useModelSupplierStats(modelName, suppliers.length > 0)
+  const uptime = useModelUptime(modelName)
   const preference = useSupplierPreference(modelName, suppliers.length > 0)
   const billingTime = useBillingTime(props.model.billing_expr)
-  const price = getSupplierPrice(props.model, {
+  const pricingOptions = {
     ...props.options,
     tokenUnit: props.options.tokenUnit ?? DEFAULT_TOKEN_UNIT,
     now: billingTime === undefined ? undefined : new Date(billingTime),
-  })
+  }
+  const price = getSupplierPrice(props.model, pricingOptions)
+  const base = withBasePricing(props.model)
+  const dynamicPricing = isDynamicPricingModel(base)
+  const showTokenPrices =
+    (isTokenBasedModel(base) || dynamicPricing) &&
+    !isUnconfiguredTaskUsageModel(base)
+  const showPriceSummary = !showTokenPrices || dynamicPricing
   const snapshotAge = stats.data?.snapshot_age_sec
   const metrics =
     snapshotAge !== undefined && snapshotAge >= 0
@@ -193,10 +209,23 @@ export function SupplierPanel(props: {
             <TableHeader>
               <TableRow>
                 <TableHead>{t('Supplier')}</TableHead>
-                {sortHeader('price', t('Price'))}
+                {showTokenPrices && (
+                  <>
+                    {sortHeader('price', t('Input price'))}
+                    <TableHead>{t('Output price')}</TableHead>
+                    <TableHead>{t('Cache read price')}</TableHead>
+                  </>
+                )}
+                {showPriceSummary &&
+                  (showTokenPrices ? (
+                    <TableHead>{t('Price details')}</TableHead>
+                  ) : (
+                    sortHeader('price', t('Price'))
+                  ))}
                 {sortHeader('ttft', t('Average time to first token'))}
                 <TableHead>{t('Output speed')}</TableHead>
                 {sortHeader('success', t('Success rate'))}
+                <TableHead>{t('7-day availability')}</TableHead>
                 <TableHead>{t('Enabled')}</TableHead>
               </TableRow>
             </TableHeader>
@@ -230,22 +259,68 @@ export function SupplierPanel(props: {
                           {supplier.description}
                         </p>
                       )}
-                    </TableCell>
-                    <TableCell className='min-w-36 whitespace-normal'>
-                      <ModelPriceCell
-                        model={{
-                          ...props.model,
-                          group_ratio: { [supplier.group]: supplier.ratio },
-                        }}
-                        options={{
-                          ...props.options,
-                          selectedGroup: supplier.group,
-                        }}
-                      />
                       <span className='text-muted-foreground text-xs'>
                         {t('Ratio')} {formatNumber(supplier.ratio, locale)}×
                       </span>
+                      {supplier.tags?.length > 0 && (
+                        <div className='mt-1 space-y-1'>
+                          <div className='flex flex-wrap gap-1'>
+                            {supplier.tags.map((tag) => (
+                              <Badge key={tag} variant='outline'>
+                                {tag}
+                              </Badge>
+                            ))}
+                          </div>
+                          <p className='text-muted-foreground text-xs'>
+                            {t(
+                              'Declared by the supplier and unverified by this site'
+                            )}
+                          </p>
+                        </div>
+                      )}
+                      <div className='flex flex-wrap gap-1'>
+                        {stats.data?.preferred?.price === supplier.group &&
+                          !preference.saving && (
+                            <Badge variant='secondary'>
+                              {t('Usually tried first with price priority')}
+                            </Badge>
+                          )}
+                        {stats.data?.preferred?.speed === supplier.group &&
+                          !preference.saving && (
+                            <Badge variant='secondary'>
+                              {t('Usually tried first with speed priority')}
+                            </Badge>
+                          )}
+                        {stats.data?.preferred?.balanced === supplier.group &&
+                          !preference.saving && (
+                            <Badge variant='secondary'>
+                              {t('Usually tried first with balanced routing')}
+                            </Badge>
+                          )}
+                      </div>
                     </TableCell>
+                    {showTokenPrices && (
+                      <SupplierTokenPriceCells
+                        model={base}
+                        supplier={supplier}
+                        options={pricingOptions}
+                        dynamic={dynamicPricing}
+                      />
+                    )}
+                    {showPriceSummary && (
+                      <TableCell className='min-w-36 whitespace-normal'>
+                        <ModelPriceCell
+                          model={{
+                            ...props.model,
+                            group_ratio: { [supplier.group]: supplier.ratio },
+                          }}
+                          options={{
+                            ...props.options,
+                            selectedGroup: supplier.group,
+                          }}
+                        />
+                      </TableCell>
+                    )}
                     <TableCell>
                       {metric?.avg_ttft_ms > 0
                         ? t('{{value}} ms', {
@@ -269,6 +344,13 @@ export function SupplierPanel(props: {
                             ),
                           })
                         : unavailable}
+                    </TableCell>
+                    <TableCell>
+                      <SupplierWeeklyUptime
+                        days={uptime.data?.groups?.[supplier.group]}
+                        unavailable={unavailable}
+                        locale={locale}
+                      />
                     </TableCell>
                     <TableCell>
                       <Switch
@@ -296,8 +378,89 @@ export function SupplierPanel(props: {
               })}
             </TableBody>
           </StaticDataTable>
+          {showTokenPrices && (
+            <p className='text-muted-foreground text-xs'>
+              {t('Prices shown per {{unit}} tokens', {
+                unit: pricingOptions.tokenUnit === 'K' ? '1K' : '1M',
+              })}
+            </p>
+          )}
+          {uptime.data && (
+            <p className='text-muted-foreground text-xs'>
+              {t(
+                '7-day availability uses the request counts from days with sufficient data.'
+              )}
+            </p>
+          )}
         </>
       )}
     </section>
   )
+}
+
+const TOKEN_PRICES = [
+  { type: 'input', variable: 'p' },
+  { type: 'output', variable: 'c' },
+  { type: 'cache', variable: 'cr' },
+] as const satisfies readonly { type: PriceType; variable: string }[]
+
+function SupplierTokenPriceCells(props: {
+  model: PricingModel
+  supplier: ModelSupplier
+  options: Parameters<typeof getSupplierPrice>[1]
+  dynamic: boolean
+}) {
+  const summary = props.dynamic
+    ? getDynamicPricingSummary(props.model, {
+        ...props.options,
+        groupRatioMultiplier: props.supplier.ratio,
+      })
+    : undefined
+
+  return TOKEN_PRICES.map(({ type, variable }) => {
+    let price: string | undefined
+    if (props.dynamic) {
+      const entry = summary?.entries.find(
+        (item) => item.variable?.key === variable
+      )
+      price = entry?.formattedRange ?? entry?.formatted
+    } else {
+      price = formatGroupPrice(
+        props.model,
+        props.supplier.group,
+        type,
+        props.options.tokenUnit,
+        props.options.showRechargePrice,
+        props.options.priceRate,
+        props.options.usdExchangeRate,
+        { [props.supplier.group]: props.supplier.ratio }
+      )
+    }
+    return (
+      <TableCell key={type} className='font-mono'>
+        {price ?? '—'}
+      </TableCell>
+    )
+  })
+}
+
+function SupplierWeeklyUptime(props: {
+  days?: DailyUptime[]
+  unavailable: string
+  locale?: string
+}) {
+  const { t } = useTranslation()
+  if (!props.days) return props.unavailable
+
+  let samples = 0
+  let successes = 0
+  for (const day of props.days.slice(-7)) {
+    if (day.insufficient || day.uptime_rate == null) continue
+    samples += day.sample_count
+    successes += day.uptime_rate * day.sample_count
+  }
+  if (samples === 0) return t('Insufficient data')
+  return t('{{value}}%', {
+    value: formatNumber((successes / samples) * 100, props.locale),
+  })
 }

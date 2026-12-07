@@ -7924,6 +7924,18 @@
     "Zhipu": "智谱",
     "Zhipu GLM": "智谱GLM",
     "Zhipu V4": "智谱 V4",
-    "Zoom": "缩放"
+    "Zoom": "缩放",
+    "7-day availability uses the request counts from days with sufficient data.": "近 7 天可用率按样本充足日期的请求数加权计算。",
+    "Availability data is unavailable": "暂时无法获取可用率数据",
+    "Availability excludes user cancellations, rate limits, and insufficient balance, and includes upstream failures and timeouts.": "可用率不计入用户取消、限流和余额不足，计入上游失败和超时。",
+    "By supplier": "按供应商",
+    "Cache hit rate": "缓存命中率",
+    "Insufficient data": "数据不足",
+    "Overall": "总体",
+    "Price details": "价格明细",
+    "Quick start": "快速开始",
+    "Usually tried first with balanced routing": "均衡策略时通常先用",
+    "Usually tried first with price priority": "价格优先时通常先用",
+    "Usually tried first with speed priority": "速度优先时通常先用"
   }
 }

@@ -7924,6 +7924,18 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V 4",
-    "Zoom": "ズーム"
+    "Zoom": "ズーム",
+    "7-day availability uses the request counts from days with sufficient data.": "過去7日間の可用性は、データが十分な日のリクエスト数で加重平均します。",
+    "Availability data is unavailable": "可用性データを取得できません",
+    "Availability excludes user cancellations, rate limits, and insufficient balance, and includes upstream failures and timeouts.": "可用性の集計には上流のエラーとタイムアウトを含み、ユーザーによるキャンセル、レート制限、残高不足を除外します。",
+    "By supplier": "サプライヤー別",
+    "Cache hit rate": "キャッシュヒット率",
+    "Insufficient data": "データ不足",
+    "Overall": "全体",
+    "Price details": "価格の詳細",
+    "Quick start": "クイックスタート",
+    "Usually tried first with balanced routing": "バランス重視では通常最初に試行",
+    "Usually tried first with price priority": "価格優先では通常最初に試行",
+    "Usually tried first with speed priority": "速度優先では通常最初に試行"
   }
 }

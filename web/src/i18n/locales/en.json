@@ -7924,6 +7924,18 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom"
+    "Zoom": "Zoom",
+    "7-day availability uses the request counts from days with sufficient data.": "7-day availability uses the request counts from days with sufficient data.",
+    "Availability data is unavailable": "Availability data is unavailable",
+    "Availability excludes user cancellations, rate limits, and insufficient balance, and includes upstream failures and timeouts.": "Availability excludes user cancellations, rate limits, and insufficient balance, and includes upstream failures and timeouts.",
+    "By supplier": "By supplier",
+    "Cache hit rate": "Cache hit rate",
+    "Insufficient data": "Insufficient data",
+    "Overall": "Overall",
+    "Price details": "Price details",
+    "Quick start": "Quick start",
+    "Usually tried first with balanced routing": "Usually tried first with balanced routing",
+    "Usually tried first with price priority": "Usually tried first with price priority",
+    "Usually tried first with speed priority": "Usually tried first with speed priority"
   }
 }
