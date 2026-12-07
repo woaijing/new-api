@@ -70,12 +70,18 @@ export type SupplierPriceOptions = Pick<
 
 export function getSupplierPrice(
   model: PricingModel,
-  options: SupplierPriceOptions
+  options: SupplierPriceOptions,
+  kind?: 'input'
 ) {
   const base = withBasePricing(model)
   const dynamic = getDynamicPricingSummary(base, options)
   if (dynamic) {
-    const entry = dynamic.primaryEntries[0]
+    const entry =
+      kind === 'input'
+        ? dynamic.primaryEntries.find(
+            (price) => price.field === 'inputPrice' && price.unit === 'token'
+          )
+        : dynamic.primaryEntries[0]
     if (!entry) return undefined
     const value = entry.minValue ?? entry.value
     return {
@@ -98,6 +104,7 @@ export function getSupplierPrice(
 
   if (isUnconfiguredTaskUsageModel(base)) return undefined
   const tokenBased = isTokenBasedModel(base)
+  if (kind === 'input' && !tokenBased) return undefined
   const value = tokenBased
     ? calculateTokenPrice(base, 'input', 1)
     : base.model_price

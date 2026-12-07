@@ -26,10 +26,13 @@ import {
   within,
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { createInstance } from 'i18next'
+import { I18nextProvider } from 'react-i18next'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createJSONStorage } from 'zustand/middleware'
 
 import { api } from '@/lib/api'
+import { formatNumber } from '@/lib/format'
 import {
   DEFAULT_CURRENCY_CONFIG,
   useSystemConfigStore,
@@ -38,6 +41,7 @@ import {
 import { CachedPriceCell } from '../components/cached-price-cell'
 import { ModelCard } from '../components/model-card'
 import { ModelCardGrid } from '../components/model-card-grid'
+import { PricingTable } from '../components/pricing-table'
 import type { PricingModel } from '../types'
 
 function pricingModel(overrides: Partial<PricingModel> = {}): PricingModel {
@@ -154,6 +158,74 @@ describe('model cards', () => {
     await user.click(screen.getByRole('button', { name: 'Details' }))
     expect(onClick).toHaveBeenCalledOnce()
     expect(onClick).toHaveBeenCalledWith(name)
+  })
+
+  it('shows supplier minimum and context in both views and copies the table ID without opening details', async () => {
+    const user = userEvent.setup()
+    const onClick = vi.fn()
+    const model = pricingModel({
+      context_length: 32768,
+      suppliers: [
+        {
+          group: 'default',
+          ratio: 0.5,
+          display_name: 'Supplier',
+          description: '',
+          icon: '',
+          tags: [],
+          sort: 0,
+        },
+      ],
+    })
+    const { rerender } = render(<ModelCard model={model} onClick={onClick} />)
+    expect(screen.getByText(/32,768 tokens/)).toBeVisible()
+    expect(screen.getByText(/lowest price \$1/)).toBeVisible()
+    rerender(<PricingTable models={[model]} onModelClick={onClick} />)
+    expect(screen.getByText('32,768 tokens')).toBeVisible()
+    expect(screen.getByText(/lowest price \$1/)).toBeVisible()
+    await user.click(screen.getByRole('button', { name: 'Copy model name' }))
+    expect(await navigator.clipboard.readText()).toBe(model.model_name)
+    expect(onClick).not.toHaveBeenCalled()
+    await user.click(screen.getByText(model.model_name))
+    expect(onClick).toHaveBeenCalledWith(model.model_name)
+  })
+
+  it('updates the context number when the interface language changes', async () => {
+    const languages = {
+      en: '32,768',
+      zhCN: '32,768',
+      zhTW: '32,768',
+      fr: '32\u202f768',
+      ja: '32,768',
+      ru: '32\u00a0768',
+      vi: '32.768',
+      'invalid_locale!': formatNumber(32768),
+    }
+    const i18n = createInstance()
+    await i18n.init({
+      lng: 'en',
+      resources: Object.fromEntries(
+        Object.keys(languages).map((language) => [
+          language,
+          { translation: { '{{unit}} tokens': '{{unit}} tokens' } },
+        ])
+      ),
+    })
+    render(
+      <I18nextProvider i18n={i18n}>
+        <PricingTable models={[pricingModel({ context_length: 32768 })]} />
+      </I18nextProvider>
+    )
+    for (const [language, amount] of Object.entries(languages)) {
+      await act(async () => {
+        await i18n.changeLanguage(language)
+      })
+      expect(
+        screen.getByText(
+          (_, element) => element?.textContent === `${amount} tokens`
+        )
+      ).toBeVisible()
+    }
   })
 
   it('shows missing values without placeholder bars when metrics are unavailable', () => {

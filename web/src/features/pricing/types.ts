@@ -137,14 +137,22 @@ export type PricingModel = {
   max_output_tokens?: number
   knowledge_cutoff?: string
   release_date?: string
+  created_time?: number
+  released_at?: number
   parameter_count?: string
   input_modalities?: Modality[]
   output_modalities?: Modality[]
-  capabilities?: ModelCapability[]
+  capabilities?: string[]
 }
 
 /** Input/output modalities supported by a model. */
-export type Modality = 'text' | 'image' | 'audio' | 'video' | 'file'
+export type Modality =
+  | 'text'
+  | 'image'
+  | 'audio'
+  | 'video'
+  | 'file'
+  | 'embedding'
 
 /** Functional capabilities a model exposes. */
 export type ModelCapability =

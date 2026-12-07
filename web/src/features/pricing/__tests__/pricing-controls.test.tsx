@@ -16,8 +16,9 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { render, screen, within } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { useState } from 'react'
 import { describe, expect, it, vi } from 'vitest'
 
 import { PricingSidebar } from '../components/pricing-sidebar'
@@ -25,7 +26,11 @@ import {
   PricingToolbar,
   type PricingToolbarProps,
 } from '../components/pricing-toolbar'
-import { filterByQuotaType } from '../lib/filters'
+import {
+  filterByQuotaType,
+  getCatalogSupplierPrices,
+  type CatalogFilters,
+} from '../lib/filters'
 import type { PricingModel } from '../types'
 
 function toolbarProps(): PricingToolbarProps {
@@ -51,8 +56,15 @@ function toolbarProps(): PricingToolbarProps {
     onGroupChange: vi.fn(),
     onTagChange: vi.fn(),
     vendors: [],
-    groups: ['default', 'premium'],
-    groupRatios: { default: 1, premium: 3 },
+    suppliers: {
+      premium: {
+        display_name: 'Priority service',
+        description: '',
+        icon: '',
+        tags: [],
+        sort: 1,
+      },
+    },
     tags: [],
     models: [],
     hasActiveFilters: false,
@@ -304,6 +316,102 @@ describe('pricing controls', () => {
     ).toBeVisible()
   })
 
+  it('counts supplier, modality, capability, context and input-price choices from loaded models', async () => {
+    const user = userEvent.setup()
+    const props = toolbarProps()
+    const supplier = {
+      display_name: 'Priority service',
+      description: '',
+      icon: 'https://example.com/supplier.svg',
+      tags: [],
+      sort: 0,
+    }
+    const known: PricingModel = {
+      id: 1,
+      model_name: 'known',
+      quota_type: 0,
+      model_ratio: 1,
+      completion_ratio: 1,
+      enable_groups: ['premium', 'auto', 'hidden'],
+      suppliers: [{ ...supplier, group: 'premium', ratio: 0.25 }],
+      input_modalities: ['image', 'image'],
+      output_modalities: ['embedding'],
+      capabilities: ['prompt_cache'],
+      context_length: 32768,
+    }
+    const models: PricingModel[] = [
+      known,
+      {
+        ...known,
+        id: 2,
+        model_name: 'legacy',
+        suppliers: [],
+        input_modalities: undefined,
+        output_modalities: undefined,
+        capabilities: undefined,
+        context_length: undefined,
+      },
+    ]
+
+    function Sidebar() {
+      const [filters, setFilters] = useState<CatalogFilters>({})
+      return (
+        <PricingSidebar
+          {...props}
+          models={models}
+          suppliers={{
+            premium: supplier,
+            auto: { ...supplier, display_name: 'Auto routing' },
+          }}
+          catalog={{
+            filters,
+            onChange: setFilters,
+            inputPrice: (model) =>
+              getCatalogSupplierPrices(model, []).availableInput,
+          }}
+        />
+      )
+    }
+
+    render(<Sidebar />)
+    for (const name of [
+      /^All Suppliers\s*2$/,
+      /^Priority service\s*1$/,
+      /^Image\s*1$/,
+      /^Embedding\s*1$/,
+      /^Prompt cache\s*1$/,
+    ]) {
+      expect(screen.getByRole('button', { name })).toBeVisible()
+    }
+    expect(screen.getByRole('button', { name: /^Chat\s*0$/ })).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: /auto routing|hidden/i })
+    ).toBeNull()
+    expect(
+      screen
+        .getByRole('button', { name: /^Priority service\s*1$/ })
+        .querySelector('img')
+    ).toHaveAttribute('src', supplier.icon)
+    await user.click(screen.getByRole('button', { name: /^Image\s*1$/ }))
+    expect(screen.getByRole('button', { name: /^Image\s*1$/ })).toHaveAttribute(
+      'aria-pressed',
+      'true'
+    )
+    const context = screen.getByRole('spinbutton', {
+      name: 'Minimum context (tokens)',
+    })
+    fireEvent.change(context, { target: { value: '32768' } })
+    expect(context.closest('label')).toHaveTextContent('1')
+    const price = screen.getByRole('spinbutton', {
+      name: 'Maximum input price (USD per 1M tokens)',
+    })
+    await user.type(price, '0.49')
+    expect(price.closest('label')).toHaveTextContent('0')
+    await user.clear(price)
+    await user.type(price, '0.5')
+    expect(price.closest('label')).toHaveTextContent('1')
+  })
+
   it('changes the token unit and keeps the selected unit pressed when clicked again', async () => {
     const props = toolbarProps()
     const user = userEvent.setup()
@@ -379,12 +487,12 @@ describe('pricing controls', () => {
       'Name'
     )
     await user.click(
-      within(orderGroup).getByRole('menuitem', { name: 'Most requests' })
+      within(otherGroup).getByRole('menuitem', { name: 'Latest' })
     )
-    expect(props.onSortChange).toHaveBeenCalledWith('requests')
+    expect(props.onSortChange).toHaveBeenCalledWith('latest')
   })
 
-  it('opens mobile filters from the left, selects a group, and restores focus on close', async () => {
+  it('opens mobile filters from the left, selects a supplier, and restores focus on close', async () => {
     const props = toolbarProps()
     const user = userEvent.setup()
     const { rerender } = render(<PricingToolbar {...props} />)
@@ -392,7 +500,9 @@ describe('pricing controls', () => {
     const dialog = await screen.findByRole('dialog', { name: 'Filter' })
     expect(dialog).toHaveAttribute('data-side', 'left')
     expect(within(dialog).getByRole('button', { name: 'Reset' })).toBeDisabled()
-    await user.click(within(dialog).getByRole('button', { name: /premium/ }))
+    await user.click(
+      within(dialog).getByRole('button', { name: /Priority service/ })
+    )
     expect(props.onGroupChange).toHaveBeenCalledWith('premium')
     rerender(
       <PricingToolbar
@@ -403,7 +513,7 @@ describe('pricing controls', () => {
       />
     )
     expect(
-      within(dialog).getByRole('button', { name: /premium/ })
+      within(dialog).getByRole('button', { name: /Priority service/ })
     ).toHaveAttribute('aria-pressed', 'true')
     await user.click(within(dialog).getByRole('button', { name: 'Reset' }))
     expect(props.onClearFilters).toHaveBeenCalledOnce()

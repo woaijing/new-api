@@ -30,8 +30,14 @@ import {
   VIEW_MODES,
   type ViewMode,
 } from '../constants'
-import { filterAndSortModels, extractAllTags } from '../lib/filters'
+import {
+  filterAndSortModels,
+  extractAllTags,
+  getCatalogSupplierPrices,
+  type CatalogFilters,
+} from '../lib/filters'
 import type { ModelOrder, PricingModel, TokenUnit } from '../types'
+import { useBillingTime } from './use-billing-time'
 
 type FilterState = {
   search?: string
@@ -44,6 +50,7 @@ type FilterState = {
   tokenUnit?: TokenUnit
   view?: ViewMode
   rechargePrice?: boolean
+  catalog?: CatalogFilters
 }
 
 function normalizeViewMode(value: unknown): ViewMode {
@@ -53,7 +60,11 @@ function normalizeViewMode(value: unknown): ViewMode {
   return VIEW_MODES.CARD
 }
 
-export function useFilters(models: PricingModel[], modelOrder?: ModelOrder) {
+export function useFilters(
+  models: PricingModel[],
+  modelOrder?: ModelOrder,
+  disabledSuppliers?: Record<string, string[]> | null
+) {
   const search = useSearch({ from: '/pricing/' })
   const [filterState, setFilterState] = useState<FilterState>(() => ({
     search: search.search,
@@ -67,6 +78,40 @@ export function useFilters(models: PricingModel[], modelOrder?: ModelOrder) {
     view: search.view,
     rechargePrice: search.rechargePrice,
   }))
+
+  const catalogFilters = filterState.catalog
+  const setCatalogFilters = useCallback((catalog: CatalogFilters) => {
+    setFilterState((previous) => ({ ...previous, catalog }))
+  }, [])
+
+  const billingExpressions = useMemo(
+    () =>
+      models
+        .map((model) => model.billing_expr)
+        .filter((expression) => expression !== undefined),
+    [models]
+  )
+  const billingTime = useBillingTime(billingExpressions)
+  const supplierPrices = useMemo(() => {
+    const now = billingTime === undefined ? undefined : new Date(billingTime)
+    return new Map(
+      models.map((model) => {
+        const disabled =
+          disabledSuppliers &&
+          Object.hasOwn(disabledSuppliers, model.model_name)
+            ? disabledSuppliers[model.model_name]
+            : []
+        return [
+          model,
+          getCatalogSupplierPrices(
+            model,
+            disabledSuppliers === null ? null : disabled,
+            now
+          ),
+        ]
+      })
+    )
+  }, [models, disabledSuppliers, billingTime])
 
   const searchInput = filterState.search || ''
   const debouncedSearchInput = useDebounce(searchInput, 200)
@@ -158,10 +203,14 @@ export function useFilters(models: PricingModel[], modelOrder?: ModelOrder) {
       tag: tagFilter,
       sortBy,
       modelOrder,
+      catalog: catalogFilters,
+      supplierPrices,
     })
   }, [
     models,
     modelOrder,
+    catalogFilters,
+    supplierPrices,
     debouncedSearchInput,
     vendorFilter,
     groupFilter,
@@ -171,25 +220,18 @@ export function useFilters(models: PricingModel[], modelOrder?: ModelOrder) {
     sortBy,
   ])
 
-  const hasActiveFilters = useMemo(
-    () =>
-      vendorFilter !== FILTER_ALL ||
-      groupFilter !== FILTER_ALL ||
-      quotaTypeFilter !== QUOTA_TYPES.ALL ||
-      endpointTypeFilter !== ENDPOINT_TYPES.ALL ||
-      tagFilter !== FILTER_ALL,
-    [vendorFilter, groupFilter, quotaTypeFilter, endpointTypeFilter, tagFilter]
-  )
+  const catalogFilterCount = Object.values(catalogFilters ?? {}).filter(
+    (value) => value !== undefined
+  ).length
 
-  const activeFilterCount = useMemo(
-    () =>
-      (vendorFilter !== FILTER_ALL ? 1 : 0) +
-      (groupFilter !== FILTER_ALL ? 1 : 0) +
-      (quotaTypeFilter !== QUOTA_TYPES.ALL ? 1 : 0) +
-      (endpointTypeFilter !== ENDPOINT_TYPES.ALL ? 1 : 0) +
-      (tagFilter !== FILTER_ALL ? 1 : 0),
-    [vendorFilter, groupFilter, quotaTypeFilter, endpointTypeFilter, tagFilter]
-  )
+  const activeFilterCount =
+    Number(vendorFilter !== FILTER_ALL) +
+    Number(groupFilter !== FILTER_ALL) +
+    Number(quotaTypeFilter !== QUOTA_TYPES.ALL) +
+    Number(endpointTypeFilter !== ENDPOINT_TYPES.ALL) +
+    Number(tagFilter !== FILTER_ALL) +
+    catalogFilterCount
+  const hasActiveFilters = activeFilterCount > 0
 
   const clearFilters = useCallback(() => {
     updateFilters({
@@ -198,6 +240,7 @@ export function useFilters(models: PricingModel[], modelOrder?: ModelOrder) {
       quotaType: undefined,
       endpointType: undefined,
       tag: undefined,
+      catalog: undefined,
     })
   }, [updateFilters])
 
@@ -227,6 +270,9 @@ export function useFilters(models: PricingModel[], modelOrder?: ModelOrder) {
     setViewMode,
     setShowRechargePrice,
     filteredModels,
+    catalogFilters,
+    setCatalogFilters,
+    supplierPrices,
     hasActiveFilters,
     activeFilterCount,
     availableTags,

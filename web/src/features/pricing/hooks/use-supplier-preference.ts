@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { getUserProfile } from '@/features/profile/api'
@@ -28,7 +29,10 @@ import { useAuthStore } from '@/stores/auth-store'
 import { updateSupplierPreference } from '../api'
 import type { SupplierPreference } from '../types'
 
-export function useSupplierPreference(model: string, enabled: boolean) {
+export function useSupplierPreference(
+  model: string | undefined,
+  enabled: boolean
+) {
   const { t } = useTranslation()
   const client = useQueryClient()
   const userId = useAuthStore((state) => state.auth.user?.id)
@@ -90,18 +94,26 @@ export function useSupplierPreference(model: string, enabled: boolean) {
     },
   })
 
-  const disabled = parseUserSettings(profile.data?.setting)?.disabled_suppliers
+  const disabledSuppliers = useMemo(
+    () => parseUserSettings(profile.data?.setting)?.disabled_suppliers,
+    [profile.data?.setting]
+  )
   const groups =
-    disabled && Object.hasOwn(disabled, model) ? disabled[model] : []
+    model !== undefined &&
+    disabledSuppliers &&
+    Object.hasOwn(disabledSuppliers, model)
+      ? disabledSuppliers[model]
+      : []
   const pending = mutation.isPending ? mutation.variables : undefined
 
   return {
+    disabledSuppliers,
     signedIn: userId !== undefined,
     ready: profile.isSuccess,
     profileUnavailable: profile.isError,
     saving: mutation.isPending,
     isEnabled: (group: string) =>
-      pending?.model === model && pending.group === group
+      pending && pending.model === model && pending.group === group
         ? pending.enabled
         : !groups.includes(group),
     save: (preference: SupplierPreference) => {

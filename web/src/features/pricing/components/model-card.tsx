@@ -23,6 +23,8 @@ import { useTranslation } from 'react-i18next'
 import { CopyButton } from '@/components/copy-button'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardFooter, CardHeader } from '@/components/ui/card'
+import { toIntlLocale } from '@/i18n/languages'
+import { formatNumber } from '@/lib/format'
 import { getLobeIcon } from '@/lib/lobe-icon'
 import { cn } from '@/lib/utils'
 import { useSystemConfigStore } from '@/stores/system-config-store'
@@ -311,6 +313,17 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
           <p className='text-muted-foreground line-clamp-2 text-[13px] leading-5 break-words'>
             {props.model.description || t('No description available.')}
           </p>
+          {props.model.context_length != null && (
+            <p className='text-muted-foreground text-xs'>
+              {t('Context length')} ·{' '}
+              {t('{{unit}} tokens', {
+                unit: formatNumber(
+                  props.model.context_length,
+                  toIntlLocale(i18n.resolvedLanguage || i18n.language)
+                ),
+              })}
+            </p>
+          )}
           {tags.length > 0 && (
             <div
               role='group'
