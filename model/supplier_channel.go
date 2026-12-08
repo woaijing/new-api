@@ -16,6 +16,7 @@ import (
 const SupplierChannelPolicyOption = "supplier_setting.channels"
 
 type SupplierChannelPolicy struct {
+	MaxKeys         int      `json:"max_keys"`
 	MaxChannels     int      `json:"max_channels"`
 	WritesPerMinute int      `json:"writes_per_minute"`
 	Types           []int    `json:"types"`
@@ -25,8 +26,19 @@ type SupplierChannelPolicy struct {
 
 var supplierChannelPolicy atomic.Pointer[SupplierChannelPolicy]
 
+// SupplierChannelCandidateTypes contains adaptors compatible with the protected
+// supplier HTTP transport and address-plus-key configuration.
+func SupplierChannelCandidateTypes() []int {
+	return []int{
+		constant.ChannelTypeOpenAI, constant.ChannelTypeAnthropic, constant.ChannelTypeOpenRouter,
+		constant.ChannelTypeGemini, constant.ChannelTypeMoonshot, constant.ChannelTypeSiliconFlow,
+		constant.ChannelTypeMistral, constant.ChannelTypeDeepSeek, constant.ChannelTypeXai,
+		constant.ChannelTypeSub2API, constant.ChannelTypeNewAPI,
+	}
+}
+
 func defaultSupplierChannelPolicy() SupplierChannelPolicy {
-	return SupplierChannelPolicy{MaxChannels: 50, WritesPerMinute: 30, Types: []int{
+	return SupplierChannelPolicy{MaxKeys: 20, MaxChannels: 50, WritesPerMinute: 30, Types: []int{
 		constant.ChannelTypeOpenAI, constant.ChannelTypeAnthropic, constant.ChannelTypeGemini,
 	}, ExemptHosts: []string{}}
 }
@@ -41,10 +53,10 @@ func GetSupplierChannelPolicy() SupplierChannelPolicy {
 func parseSupplierChannelPolicy(raw string) (SupplierChannelPolicy, error) {
 	policy := defaultSupplierChannelPolicy()
 	if !strings.HasPrefix(strings.TrimSpace(raw), "{") || common.UnmarshalJsonStr(raw, &policy) != nil ||
-		policy.MaxChannels < 1 || policy.WritesPerMinute < 1 {
+		policy.MaxKeys < 1 || policy.MaxKeys > 100 || policy.MaxChannels < 1 || policy.WritesPerMinute < 1 {
 		return policy, ErrSupplierTerms
 	}
-	supported := defaultSupplierChannelPolicy().Types
+	supported := SupplierChannelCandidateTypes()
 	for _, channelType := range policy.Types {
 		if !slices.Contains(supported, channelType) {
 			return policy, ErrSupplierTerms
@@ -64,6 +76,11 @@ func parseSupplierChannelPolicy(raw string) (SupplierChannelPolicy, error) {
 // the supplier state under the same lock used by onboarding.
 func MutateSupplierChannel(supplierID, channelID int, admin bool, mutate func(*Channel) error) (*Channel, error) {
 	channel := &Channel{}
+	if channelID != 0 {
+		lock := GetChannelPollingLock(channelID)
+		lock.Lock()
+		defer lock.Unlock()
+	}
 	err := DB.Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)}).Transaction(func(tx *gorm.DB) error {
 		var supplier Supplier
 		if err := lockForUpdate(tx).First(&supplier, supplierID).Error; err != nil {
@@ -216,4 +233,56 @@ func AllowSupplierChannelWrite(supplierID int, now time.Time) (bool, error) {
 		}).Error
 	})
 	return allowed, err
+}
+
+// MutateChannelTagSelection keeps tag-based writes on site-owned channels.
+// Batch assignment by explicit ID may also set the site's tag on supplier
+// channels. Rebuild abilities using the same transaction as the channel write.
+func MutateChannelTagSelection(tag string, ids []int, updates map[string]any) (changed []int, skipped int, err error) {
+	err = DB.Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)}).Transaction(func(tx *gorm.DB) error {
+		query := tx.Model(&Channel{})
+		if len(ids) > 0 {
+			query = query.Where("id IN ?", ids)
+		} else {
+			query = query.Where("tag = ?", tag)
+		}
+		var channels []Channel
+		if err := lockForUpdate(query).Omit("key").Order("id").Find(&channels).Error; err != nil {
+			return err
+		}
+		for _, channel := range channels {
+			if len(ids) == 0 && channel.SupplierID != nil {
+				skipped++
+				continue
+			}
+			if updates["status"] == common.ChannelStatusManuallyDisabled &&
+				channel.GetOtherInfo()["status_reason"] == ChannelStatusReasonAllKeysDisabled {
+				info := channel.GetOtherInfo()
+				info["status_reason"] = "manual tag operation"
+				info["status_time"] = common.GetTimestamp()
+				channel.SetOtherInfo(info)
+				if err := tx.Model(&channel).Update("other_info", channel.OtherInfo).Error; err != nil {
+					return err
+				}
+			}
+			if len(updates) == 0 {
+				continue
+			}
+			if err := tx.Model(&channel).Updates(updates).Error; err != nil {
+				return err
+			}
+			if err := tx.Omit("key").First(&channel, channel.Id).Error; err != nil {
+				return err
+			}
+			if err := channel.UpdateAbilities(tx); err != nil {
+				return err
+			}
+			changed = append(changed, channel.Id)
+		}
+		return nil
+	})
+	if err == nil && len(changed) > 0 {
+		BumpSyncTopic(SyncTopicChannels)
+	}
+	return changed, skipped, err
 }

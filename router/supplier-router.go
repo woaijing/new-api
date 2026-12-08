@@ -30,6 +30,9 @@ func registerSupplierRoutes(api *gin.RouterGroup) {
 	channels.GET("", append(middleware.SupplierAuth(false), controller.ListSupplierChannels)...)
 	channels.GET("/:id", append(middleware.SupplierAuth(false), controller.GetSupplierChannel)...)
 	channels.GET("/:id/models", append(middleware.SupplierAuth(false), controller.FetchSupplierChannelModels)...)
+	channels.GET("/types", append(middleware.SupplierAuth(false), controller.SupplierChannelTypes)...)
+	channels.POST("/fetch-models", append(middleware.SupplierAuth(true), controller.LimitSupplierChannelWrites, controller.PreviewSupplierChannelModels)...)
+	channels.POST("/check-models", append(middleware.SupplierAuth(true), controller.CheckSupplierChannelModels)...)
 	channels.POST("", append(middleware.SupplierAuth(true), controller.LimitSupplierChannelWrites, controller.SaveSupplierChannel)...)
 	channels.PUT("/:id", append(middleware.SupplierAuth(true), controller.LimitSupplierChannelWrites, controller.SaveSupplierChannel)...)
 	channels.DELETE("/:id", append(middleware.SupplierAuth(true), controller.LimitSupplierChannelWrites, controller.DeleteSupplierChannel)...)
@@ -47,6 +50,7 @@ func registerSupplierRoutes(api *gin.RouterGroup) {
 	self.PUT("/payout", append(middleware.SupplierAuth(false), controller.PutSupplierPayout)...)
 
 	admin := api.Group("/admin/suppliers", middleware.DisableCache(), middleware.AdminAuth())
+	handlePermissionRoute(admin, http.MethodGet, "/channel-types", authz.SupplierRead, controller.SupplierChannelTypes)
 	handlePermissionRoute(admin, http.MethodGet, "", authz.SupplierRead, controller.ListSuppliers)
 	handlePermissionRoute(admin, http.MethodGet, "/:id", authz.SupplierRead, controller.GetSupplier)
 	handlePermissionRoute(admin, http.MethodPost, "/:id/approve", authz.SupplierWrite, controller.ApproveSupplier)

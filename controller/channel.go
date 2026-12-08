@@ -524,6 +524,10 @@ func GetChannel(c *gin.Context) {
 		clearChannelInfo(channel)
 		populateChannelSupplierNames([]*model.Channel{channel})
 	}
+	if channel != nil && channel.SupplierID != nil {
+		common.ApiSuccess(c, supplierAdminChannelData(channel, false))
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -1087,13 +1091,8 @@ func DisableTagChannels(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	channels, err := model.GetChannelsByTag(channelTag.Tag, false, false)
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	ids := channelIDsFromChannels(channels)
-	err = model.DisableChannelByTag(channelTag.Tag)
+	ids, skipped, err := model.MutateChannelTagSelection(channelTag.Tag, nil,
+		map[string]any{"status": common.ChannelStatusManuallyDisabled})
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1104,8 +1103,9 @@ func DisableTagChannels(c *gin.Context) {
 	})
 	closeActiveChannelWebSockets(ids)
 	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
+		"success":                   true,
+		"message":                   "",
+		"skipped_supplier_channels": skipped,
 	})
 	return
 }
@@ -1117,7 +1117,8 @@ func EnableTagChannels(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	err = model.EnableChannelByTag(channelTag.Tag)
+	_, skipped, err := model.MutateChannelTagSelection(channelTag.Tag, nil,
+		map[string]any{"status": common.ChannelStatusEnabled})
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1127,8 +1128,9 @@ func EnableTagChannels(c *gin.Context) {
 		"tag": channelTag.Tag,
 	})
 	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
+		"success":                   true,
+		"message":                   "",
+		"skipped_supplier_channels": skipped,
 	})
 	return
 }
@@ -1165,7 +1167,22 @@ func EditTagChannels(c *gin.Context) {
 		}
 		channelTag.HeaderOverride = common.GetPointer[string](trimmed)
 	}
-	err = model.EditChannelByTag(channelTag.Tag, channelTag.NewTag, channelTag.ModelMapping, channelTag.Models, channelTag.Groups, channelTag.Priority, channelTag.Weight, channelTag.ParamOverride, channelTag.HeaderOverride)
+	updates := make(map[string]any)
+	for column, value := range map[string]*string{
+		"tag": channelTag.NewTag, "model_mapping": channelTag.ModelMapping, "models": channelTag.Models,
+		"group": channelTag.Groups, "param_override": channelTag.ParamOverride, "header_override": channelTag.HeaderOverride,
+	} {
+		if value != nil && (*value != "" || (column != "models" && column != "group")) {
+			updates[column] = *value
+		}
+	}
+	if channelTag.Priority != nil {
+		updates["priority"] = *channelTag.Priority
+	}
+	if channelTag.Weight != nil {
+		updates["weight"] = *channelTag.Weight
+	}
+	_, skipped, err := model.MutateChannelTagSelection(channelTag.Tag, nil, updates)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -1175,8 +1192,9 @@ func EditTagChannels(c *gin.Context) {
 		"tag": channelTag.Tag,
 	})
 	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
+		"success":                   true,
+		"message":                   "",
+		"skipped_supplier_channels": skipped,
 	})
 	return
 }
@@ -1241,6 +1259,21 @@ func UpdateChannel(c *gin.Context) {
 	if err != nil {
 		common.ApiError(c, err)
 		return
+	}
+	var identity struct {
+		ID int `json:"id"`
+	}
+	if common.Unmarshal(rawBody, &identity) == nil && identity.ID > 0 {
+		original, err := model.GetChannelById(identity.ID, false)
+		if err == nil && original.SupplierID != nil {
+			var fields map[string]any
+			if common.Unmarshal(rawBody, &fields) != nil {
+				supplierChannelError(c, model.ErrSupplierTerms)
+				return
+			}
+			updateSupplierChannelAsAdmin(c, original, rawBody, fields)
+			return
+		}
 	}
 	if err := common.Unmarshal(rawBody, &channel); err != nil {
 		common.ApiError(c, err)
@@ -1781,19 +1814,19 @@ func BatchSetChannelTag(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	err = model.BatchSetChannelTag(channelBatch.Ids, channelBatch.Tag)
+	updated, _, err := model.MutateChannelTagSelection("", channelBatch.Ids, map[string]any{"tag": channelBatch.Tag})
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	model.InitChannelCache()
 	recordManageAudit(c, "channel.tag_batch_set", map[string]any{
-		"count": len(channelBatch.Ids),
+		"count": len(updated),
 	})
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    len(channelBatch.Ids),
+		"data":    len(updated),
 	})
 	return
 }
@@ -1961,6 +1994,11 @@ func ManageMultiKeys(c *gin.Context) {
 	channel, err := model.GetChannelById(request.ChannelId, true)
 	if err != nil {
 		common.ApiErrorT(c, "Channel does not exist")
+		return
+	}
+
+	if channel.SupplierID != nil {
+		supplierError(c, model.ErrSupplierForbidden)
 		return
 	}
 
