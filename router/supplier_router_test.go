@@ -17,9 +17,11 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	relaydto "github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting"
@@ -898,7 +900,7 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 	const secret = "supplier-test-credential"
 	const secondSecret = "supplier-t50-second-credential"
 	const badSecret = "supplier-t50-rejected-credential"
-	var probes atomic.Int32
+	var probes, embeddingProbes atomic.Int32
 	var mode atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		authorization := r.Header.Get("Authorization")
@@ -933,6 +935,7 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 			return
 		}
 		if r.URL.Path == "/v1/embeddings" {
+			embeddingProbes.Add(1)
 			fmt.Fprint(w, `{"data":[{"embedding":[0.5]}]}`)
 			return
 		}
@@ -944,6 +947,9 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 				fmt.Fprint(w, secret)
 			case 2:
 				http.Redirect(w, r, "http://localhost:1/private", http.StatusTemporaryRedirect)
+			case 5:
+				w.WriteHeader(http.StatusUnauthorized)
+				fmt.Fprint(w, `{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","code":"invalid_api_key"}}`)
 			default:
 				fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"pong"}}]}`)
 			}
@@ -1255,7 +1261,114 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 		request("GET", adminPath+"search?keyword=Changed", root, "", 200)
 	})
 
+	t.Run("upstream_model_updates", func(t *testing.T) {
+		// Simulate legacy pending settings to ensure neither an explicit
+		// apply nor an apply-all can consume them for a supplier.
+		stored, err := model.GetChannelById(id, true)
+		require.NoError(t, err)
+		settings := stored.GetOtherSettings()
+		settings.UpstreamModelUpdateCheckEnabled = true
+		settings.UpstreamModelUpdateAutoSyncEnabled = true
+		settings.UpstreamModelUpdateLastDetectedModels = []string{"pending-model"}
+		stored.SetOtherSettings(settings)
+		require.NoError(t, db.Model(stored).Update("settings", stored.OtherSettings).Error)
+		var beforeAbilities []model.Ability
+		require.NoError(t, db.Where("channel_id = ?", id).Order("model").Find(&beforeAbilities).Error)
+
+		const endpoint = "/api/channel/upstream_updates"
+		body := fmt.Sprintf(`{"id":%d,"add_models":["pending-model"]}`, id)
+		mode.Store(4)
+		t.Cleanup(func() { mode.Store(0) })
+		assert.Contains(t, request("POST", endpoint+"/detect", root, body, 200), `"success":true`)
+		request("POST", endpoint+"/apply", root, body, 403)
+		assert.Contains(t, request("POST", endpoint+"/apply_all", root, "", 200), `"skipped_supplier_channels":1`)
+		after, err := model.GetChannelById(id, true)
+		require.NoError(t, err)
+		assert.Equal(t, stored, after)
+		var afterAbilities []model.Ability
+		require.NoError(t, db.Where("channel_id = ?", id).Order("model").Find(&afterAbilities).Error)
+		assert.Equal(t, beforeAbilities, afterAbilities)
+	})
+
+	t.Run("admin_test_model", func(t *testing.T) {
+		model.InitChannelCache()
+		before := embeddingProbes.Load()
+		assert.Contains(t, request("GET", fmt.Sprintf("/api/channel/test/%d", id), root, "", 200), `"success":true`)
+		assert.Equal(t, before+2, embeddingProbes.Load())
+		before = probes.Load()
+		assert.Contains(t, request("GET", fmt.Sprintf("/api/channel/test/%d?model=model-a", id), root, "", 200), `"success":true`)
+		assert.Equal(t, before+2, probes.Load())
+	})
+
+	t.Run("automatic_key_disable_and_recovery", func(t *testing.T) {
+		previous := common.AutomaticDisableChannelEnabled
+		common.AutomaticDisableChannelEnabled = true
+		t.Cleanup(func() { common.AutomaticDisableChannelEnabled = previous })
+		require.NoError(t, i18n.Init())
+		model.InitChannelCache()
+		mode.Store(5)
+		t.Cleanup(func() { mode.Store(0) })
+		const relayModel = "model-a"
+		stored, err := model.GetChannelById(id, true)
+		require.NoError(t, err)
+		revision := stored.SupplierRevision
+		keys := []string{secret, secondSecret}
+		disabled := make(map[int]int)
+		for attempt := range keys {
+			selected, err := model.GetRandomSatisfiedChannel(*a.GroupName, relayModel, 0, nil)
+			require.NoError(t, err)
+			require.NotNil(t, selected)
+			key, keyIndex, apiErr := selected.GetNextEnabledKey()
+			require.Nil(t, apiErr)
+			require.True(t, keyIndex >= 0 && keyIndex < len(keys))
+			require.True(t, key == keys[keyIndex])
+			require.NotContains(t, disabled, keyIndex)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, upstream.URL+"/v1/chat/completions", nil)
+			require.NoError(t, err)
+			req.Header.Set("Authorization", "Bearer "+key)
+			response, err := supplierClient.Do(req)
+			require.NoError(t, err)
+			upstreamErr := service.RelayErrorHandler(t.Context(), response, false)
+			require.True(t, service.ShouldDisableChannel(upstreamErr))
+			service.DisableChannel(*types.NewChannelError(id, selected.Type, selected.Name, true, key, selected.GetAutoBan()), "Unauthorized")
+
+			stored, err = model.GetChannelById(id, true)
+			require.NoError(t, err)
+			disabled[keyIndex] = common.ChannelStatusAutoDisabled
+			assert.Equal(t, disabled, stored.ChannelInfo.MultiKeyStatusList)
+			assert.Equal(t, revision+int64(attempt)+1, stored.SupplierRevision)
+			assert.False(t, stored.SupplierAdminDisabled)
+			wantStatus := common.ChannelStatusEnabled
+			if attempt == 1 {
+				wantStatus = common.ChannelStatusAutoDisabled
+			}
+			assert.Equal(t, wantStatus, stored.Status)
+			cached, err := model.CacheGetChannel(id)
+			require.NoError(t, err)
+			assert.Equal(t, stored.ChannelInfo.MultiKeyStatusList, cached.ChannelInfo.MultiKeyStatusList)
+			assert.Equal(t, wantStatus, cached.Status)
+			var ability model.Ability
+			require.NoError(t, db.Where("channel_id = ? AND model = ?", id, relayModel).First(&ability).Error)
+			assert.Equal(t, attempt == 0, ability.Enabled)
+		}
+		assert.Equal(t, model.ChannelStatusReasonAllKeysDisabled, stored.GetOtherInfo()["status_reason"])
+		selected, err := model.GetRandomSatisfiedChannel(*a.GroupName, relayModel, 0, nil)
+		require.NoError(t, err)
+		assert.Nil(t, selected)
+		mode.Store(0)
+		request("POST", item+"/enable", tokenA, "", 409)
+		assert.Contains(t, request("PUT", item, tokenA, fmt.Sprintf(`{"key":%q}`, secret+"\n"+secondSecret), 200), `"status":2`)
+		request("POST", item+"/test", tokenA, "", 200)
+		assert.Contains(t, request("POST", item+"/enable", tokenA, "", 200), `"status":1`)
+		model.InitChannelCache()
+		selected, err = model.GetRandomSatisfiedChannel(*a.GroupName, relayModel, 0, nil)
+		require.NoError(t, err)
+		require.NotNil(t, selected)
+		assert.Empty(t, selected.ChannelInfo.MultiKeyStatusList)
+	})
+
 	request("POST", admin+"/status", root, `{"status":2}`, 200)
+	assert.False(t, model.UpdateChannelStatus(id, secret, common.ChannelStatusAutoDisabled, "Unauthorized"))
 	request("POST", item+"/enable", tokenA, "", 409)
 	assert.Contains(t, request("GET", item, tokenA, "", 200), `"supplier_admin_disabled":true`)
 	enable := request("POST", admin+"/status", root, `{"status":1}`, 200)

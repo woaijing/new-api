@@ -392,7 +392,7 @@ func SetSupplierChannelStatus(c *gin.Context) {
 		return
 	}
 	enable := strings.HasSuffix(c.FullPath(), "/enable")
-	if enable && ch.SupplierAdminDisabled {
+	if enable && (ch.SupplierAdminDisabled || ch.GetOtherInfo()["status_reason"] == model.ChannelStatusReasonAllKeysDisabled) {
 		supplierChannelError(c, model.ErrSupplierConflict)
 		return
 	}
@@ -437,12 +437,7 @@ func TestSupplierChannel(c *gin.Context) {
 }
 
 func probeSupplierChannelResponse(c *gin.Context, ch *model.Channel, name string) bool {
-	if name == "" {
-		name = supplierOptionalText(ch.TestModel)
-	}
-	if name == "" {
-		name, _, _ = strings.Cut(ch.Models, ",")
-	}
+	name = supplierProbeModel(ch, name)
 	if !slices.Contains(ch.GetModels(), name) {
 		supplierChannelError(c, model.ErrSupplierTerms)
 		return false
@@ -455,6 +450,16 @@ func probeSupplierChannelResponse(c *gin.Context, ch *model.Channel, name string
 		return false
 	}
 	return true
+}
+
+func supplierProbeModel(ch *model.Channel, name string) string {
+	if name == "" {
+		name = supplierOptionalText(ch.TestModel)
+	}
+	if name == "" {
+		name, _, _ = strings.Cut(ch.Models, ",")
+	}
+	return name
 }
 
 func probeSupplierChannel(ctx context.Context, ch *model.Channel, name string) error {

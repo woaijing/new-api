@@ -60,6 +60,7 @@ var channelUpstreamModelUpdateSelectFields = []string{
 	"tag",
 	"channel_info",
 	"header_override",
+	"supplier_id",
 }
 
 var channelUpstreamModelUpdateNotifyState = struct {
@@ -382,8 +383,11 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("supplier upstream model list failed")
 	}
+	keys := channel.GetKeys()
 	return slices.DeleteFunc(models, func(name string) bool {
-		return strings.Contains(name, channel.Key) || strings.Contains(name, "[REDACTED]")
+		return strings.Contains(name, "[REDACTED]") || slices.ContainsFunc(keys, func(key string) bool {
+			return key != "" && strings.Contains(name, key)
+		})
 	}), nil
 }
 
@@ -815,7 +819,7 @@ func runChannelUpstreamModelUpdateTaskOnce(ctx context.Context, force bool, allo
 	// Count the enabled channels up front so progress can be reported as a
 	// percentage; a count error is non-fatal (progress just won't show a %).
 	var totalChannels int64
-	if err := model.DB.Model(&model.Channel{}).Where("status = ?", common.ChannelStatusEnabled).Count(&totalChannels).Error; err != nil {
+	if err := model.DB.Model(&model.Channel{}).Where("status = ? AND supplier_id IS NULL", common.ChannelStatusEnabled).Count(&totalChannels).Error; err != nil {
 		totalChannels = 0
 	}
 	processed := 0
@@ -829,7 +833,7 @@ scanLoop:
 		var channels []*model.Channel
 		query := model.DB.
 			Select(channelUpstreamModelUpdateSelectFields).
-			Where("status = ?", common.ChannelStatusEnabled).
+			Where("status = ? AND supplier_id IS NULL", common.ChannelStatusEnabled).
 			Order("id asc").
 			Limit(channelUpstreamModelUpdateTaskBatchSize)
 		if lastID > 0 {
@@ -986,6 +990,10 @@ func ApplyChannelUpstreamModelUpdates(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if channel.SupplierID != nil {
+		supplierError(c, model.ErrSupplierForbidden)
+		return
+	}
 	beforeSettings := channel.GetOtherSettings()
 	ignoredModels := intersectModelNames(req.IgnoreModels, beforeSettings.UpstreamModelUpdateLastDetectedModels)
 
@@ -1044,6 +1052,18 @@ func DetectChannelUpstreamModelUpdates(c *gin.Context) {
 	}
 
 	settings := channel.GetOtherSettings()
+	if channel.SupplierID != nil {
+		add, remove, err := collectPendingUpstreamModelChanges(channel, settings)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		common.ApiSuccess(c, detectChannelUpstreamModelUpdatesResult{
+			ChannelID: channel.Id, ChannelName: channel.Name,
+			AddModels: add, RemoveModels: remove, LastCheckTime: common.GetTimestamp(),
+		})
+		return
+	}
 	modelsChanged, autoAdded, err := checkAndPersistChannelUpstreamModelUpdates(channel, &settings, true, false)
 	if err != nil {
 		common.ApiError(c, err)
@@ -1142,6 +1162,7 @@ func ApplyAllChannelUpstreamModelUpdates(c *gin.Context) {
 	refreshNeeded := false
 	addedModelCount := 0
 	removedModelCount := 0
+	skippedSupplierChannels := 0
 
 	lastID := 0
 	for {
@@ -1157,6 +1178,11 @@ func ApplyAllChannelUpstreamModelUpdates(c *gin.Context) {
 
 		for _, channel := range channels {
 			if channel == nil {
+				continue
+			}
+
+			if channel.SupplierID != nil {
+				skippedSupplierChannels++
 				continue
 			}
 
@@ -1211,11 +1237,12 @@ func ApplyAllChannelUpstreamModelUpdates(c *gin.Context) {
 		"success": true,
 		"message": "",
 		"data": gin.H{
-			"processed_channels": len(results),
-			"added_models":       addedModelCount,
-			"removed_models":     removedModelCount,
-			"failed_channel_ids": failed,
-			"results":            results,
+			"processed_channels":        len(results),
+			"skipped_supplier_channels": skippedSupplierChannels,
+			"added_models":              addedModelCount,
+			"removed_models":            removedModelCount,
+			"failed_channel_ids":        failed,
+			"results":                   results,
 		},
 	})
 }

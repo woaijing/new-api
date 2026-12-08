@@ -105,10 +105,7 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		ctx = context.Background()
 	}
 	if channel.SupplierID != nil {
-		if testModel == "" {
-			testModel, _, _ = strings.Cut(channel.Models, ",")
-		}
-		return testResult{localErr: probeSupplierChannel(ctx, channel, testModel)}
+		return testResult{localErr: probeSupplierChannel(ctx, channel, supplierProbeModel(channel, testModel))}
 	}
 	tik := time.Now()
 	var unsupportedTestChannelTypes = []int{
