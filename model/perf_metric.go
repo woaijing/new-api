@@ -119,16 +119,19 @@ func perfMetricReadBucketSQL(liveStart int64) string {
 
 func GetPerfMetricsSummaryBucketsAll(startTs, endTs, liveStart int64, groups []string) ([]PerfMetricSummaryBucket, error) {
 	var summaries []PerfMetricSummaryBucket
+	query := DB.Model(&PerfMetric{})
+	groupColumn := clause.Column{Name: "group"}
+	quotedGroup := query.Statement.Quote(groupColumn)
 	bucketSQL := perfMetricReadBucketSQL(liveStart)
-	groupSQL := "CASE WHEN bucket_ts >= " + strconv.FormatInt(liveStart, 10) + " THEN " + commonGroupCol + " ELSE '' END"
-	query := DB.Model(&PerfMetric{}).
-		Select("model_name, "+groupSQL+" AS "+commonGroupCol+", "+bucketSQL+" AS bucket_ts, SUM(request_count) as request_count, SUM(success_count) as success_count, SUM(total_latency_ms) as total_latency_ms, SUM(output_tokens) as output_tokens, SUM(generation_ms) as generation_ms").
+	groupSQL := "CASE WHEN bucket_ts >= " + strconv.FormatInt(liveStart, 10) + " THEN " + quotedGroup + " ELSE '' END"
+	query = query.
+		Select("model_name, "+groupSQL+" AS "+quotedGroup+", "+bucketSQL+" AS bucket_ts, SUM(request_count) as request_count, SUM(success_count) as success_count, SUM(total_latency_ms) as total_latency_ms, SUM(output_tokens) as output_tokens, SUM(generation_ms) as generation_ms").
 		Where("bucket_ts >= ? AND bucket_ts <= ?", startTs, endTs)
 	if groups != nil {
 		if len(groups) == 0 {
 			return summaries, nil
 		}
-		query = query.Where(clause.IN{Column: clause.Column{Name: "group"}, Values: lo.ToAnySlice(groups)})
+		query = query.Where(clause.IN{Column: groupColumn, Values: lo.ToAnySlice(groups)})
 	}
 	err := query.
 		Group("model_name, " + groupSQL + ", " + bucketSQL).
