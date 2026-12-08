@@ -26,6 +26,7 @@ import {
   waitFor,
   within,
 } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { AxiosError } from 'axios'
 import type { ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -53,6 +54,10 @@ const channel: Channel = {
   base_url: 'https://example.com',
   models: 'test-model',
   model_mapping: '',
+  key_count: 2,
+  multi_key_mode: 'polling',
+  test_model: 'test-model',
+  remark: 'Visible to administrators',
   status: 2,
   supplier_admin_disabled: true,
   response_header_timeout: 0,
@@ -144,43 +149,340 @@ afterEach(() => {
   useAuthStore.getState().auth.reset()
 })
 
-describe('supplier channel credentials', () => {
+const providers = [
+  { type: 1, name: 'OpenAI', base_url: 'https://api.openai.com' },
+  { type: 14, name: 'Anthropic', base_url: 'https://api.anthropic.com' },
+]
+
+describe('supplier channel editor', () => {
+  beforeEach(() => {
+    vi.spyOn(api, 'post').mockResolvedValue(reply({ unpriced_models: [] }))
+  })
+
+  function openEditor(existing?: Channel) {
+    return render(
+      <ChannelEditor
+        channel={existing}
+        types={providers}
+        disabled={false}
+        onSaved={() => undefined}
+      />,
+      { wrapper: Wrapper }
+    )
+  }
+
+  it('prefills the provider base URL until the user edits it', () => {
+    openEditor()
+    const provider = screen.getByLabelText('Provider')
+    const url = screen.getByLabelText('Base URL')
+    expect(url).toHaveValue(providers[0].base_url)
+    fireEvent.change(provider, { target: { value: '14' } })
+    expect(url).toHaveValue(providers[1].base_url)
+    fireEvent.change(url, { target: { value: 'https://custom.example' } })
+    fireEvent.change(provider, { target: { value: '1' } })
+    expect(url).toHaveValue('https://custom.example')
+  })
+
+  it('counts distinct nonblank keys and blocks saving above the default limit', () => {
+    openEditor()
+    const key = screen.getByLabelText('API Key')
+    fireEvent.change(key, {
+      target: { value: ' first-key  \n \nsecond-key\nfirst-key' },
+    })
+    expect(screen.getByText(/2 \/ 20/)).toBeVisible()
+    expect(screen.getByLabelText('Key Rotation')).toBeVisible()
+    fireEvent.change(key, {
+      target: {
+        value: Array.from({ length: 21 }, (_, i) => `fixture-${i}`).join('\n'),
+      },
+    })
+    expect(screen.getByRole('alert')).toHaveTextContent('Too many API keys')
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+  })
+
+  it('replaces all stored keys with normalized lines and warns before saving', async () => {
+    const send = vi.spyOn(api, 'request').mockResolvedValue(reply(channel))
+    openEditor(channel)
+    fireEvent.change(screen.getByLabelText('API Key'), {
+      target: { value: ' new-one\n\nnew-two\nnew-one ' },
+    })
+    expect(
+      screen.getByText(/Entering keys replaces all stored keys/)
+    ).toBeVisible()
+    expect(screen.getByRole('status')).toHaveTextContent(
+      'Test it again before enabling it'
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() =>
+      expect(send).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            key: 'new-one\nnew-two',
+            multi_key_mode: 'polling',
+          }),
+        })
+      )
+    )
+  })
+
+  it.each(['provider', 'address'])(
+    'warns before saving a changed %s',
+    (field) => {
+      openEditor(channel)
+      expect(screen.queryByRole('status')).not.toBeInTheDocument()
+      if (field === 'provider') {
+        fireEvent.change(screen.getByLabelText('Provider'), {
+          target: { value: '14' },
+        })
+      } else {
+        fireEvent.change(screen.getByLabelText('Base URL'), {
+          target: { value: 'https://changed.example' },
+        })
+      }
+      expect(screen.getByRole('status')).toHaveTextContent(
+        'Test it again before enabling it'
+      )
+    }
+  )
+
+  it('uses the preview endpoint for new channels with the current configuration', async () => {
+    const post = vi.mocked(api.post).mockResolvedValue(reply(['preview-model']))
+    openEditor()
+    fireEvent.change(screen.getByLabelText('API Key'), {
+      target: { value: ' preview-key ' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Fetch Models' }))
+    const model = await screen.findByRole('checkbox', { name: 'preview-model' })
+    fireEvent.click(model)
+    fireEvent.click(screen.getByRole('button', { name: 'Save Models' }))
+    expect(
+      within(screen.getByLabelText('Default Test Model')).getByRole('option', {
+        name: 'preview-model',
+      })
+    ).toBeInTheDocument()
+    expect(post).toHaveBeenCalledWith(
+      '/api/supplier/channels/fetch-models',
+      {
+        type: 1,
+        base_url: providers[0].base_url,
+        key: 'preview-key',
+      },
+      expect.anything()
+    )
+  })
+
+  it('uses the saved endpoint when editing without entering a replacement key', async () => {
+    const get = vi
+      .spyOn(api, 'get')
+      .mockResolvedValue(reply(['upstream-model']))
+    openEditor(channel)
+    fireEvent.click(screen.getByRole('button', { name: 'Fetch Models' }))
+    expect(await screen.findByText('upstream-model')).toBeVisible()
+    expect(get).toHaveBeenCalledWith(
+      '/api/supplier/channels/4/models',
+      expect.anything()
+    )
+  })
+
+  it('shows an empty state when upstream returns no models', async () => {
+    vi.mocked(api.post).mockResolvedValue(reply([]))
+    openEditor()
+    fireEvent.change(screen.getByLabelText('API Key'), {
+      target: { value: 'preview-key' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Fetch Models' }))
+    expect(await screen.findByText('No models fetched yet.')).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: 'Save Models' })
+    ).not.toBeInTheDocument()
+  })
+
+  it('displays the server message when the price check fails and still allows saving', async () => {
+    vi.mocked(api.post).mockRejectedValue(
+      failure(503, 'SUPPLIER_INTERNAL_ERROR', {
+        message: 'Price service is unavailable',
+      })
+    )
+    openEditor(channel)
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'Price service is unavailable'
+    )
+    expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled()
+  })
+
+  it('shows the first five unpriced models and expands the rest on demand', async () => {
+    const post = vi.mocked(api.post).mockResolvedValue(
+      reply({
+        unpriced_models: [
+          'unpriced-1',
+          'unpriced-2',
+          'unpriced-3',
+          'unpriced-4',
+          'unpriced-5',
+          'unpriced-6',
+        ],
+      })
+    )
+    openEditor({
+      ...channel,
+      models:
+        'unpriced-1,unpriced-2,unpriced-3,unpriced-4,unpriced-5,unpriced-6',
+      test_model: '',
+    })
+    expect(
+      await screen.findByRole('button', { name: 'Show more' })
+    ).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.getAllByRole('listitem')).toHaveLength(5)
+    fireEvent.click(screen.getByRole('button', { name: 'Show more' }))
+    expect(screen.getByRole('button', { name: 'Show more' })).toHaveAttribute(
+      'aria-expanded',
+      'true'
+    )
+    expect(screen.getAllByRole('listitem')).toHaveLength(6)
+    expect(post).toHaveBeenCalledWith(
+      '/api/supplier/channels/check-models',
+      expect.objectContaining({
+        models: expect.stringContaining('unpriced-6'),
+      }),
+      expect.anything()
+    )
+    expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled()
+  })
+
+  it('clears the selected test model when it is removed from channel models', async () => {
+    const send = vi.spyOn(api, 'request').mockResolvedValue(reply(channel))
+    openEditor({ ...channel, models: 'test-model,other-model' })
+    const testModel = screen.getByLabelText('Default Test Model')
+    expect(testModel).toHaveValue('test-model')
+    const user = userEvent.setup()
+    const picker = screen.getByRole('combobox', {
+      name: 'Select models or add custom ones',
+    })
+    await user.click(picker)
+    await user.click(await screen.findByRole('option', { name: 'test-model' }))
+    await user.keyboard('{Escape}')
+    expect(testModel).toHaveValue('')
+    expect(
+      within(testModel).queryByRole('option', { name: 'test-model' })
+    ).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() =>
+      expect(send).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            models: 'other-model',
+            test_model: '',
+          }),
+        })
+      )
+    )
+  })
+
+  it('blocks saving an existing provider that has been closed', () => {
+    openEditor({ ...channel, type: 43 })
+    expect(
+      screen.getByRole('option', { name: 'Unavailable (#43)' })
+    ).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+  })
+
+  it('adds models copied as a batch and supports adding one more model with the keyboard', async () => {
+    const user = userEvent.setup()
+    openEditor()
+    const picker = screen.getByRole('combobox', {
+      name: 'Select models or add custom ones',
+    })
+    await user.click(picker)
+    await user.paste('one,two\nthree\none')
+    await user.type(picker, 'four')
+    await user.keyboard('{Enter}')
+    const testModel = screen.getByLabelText('Default Test Model')
+    expect(
+      within(testModel)
+        .getAllByRole('option')
+        .map((option) => option.getAttribute('value'))
+    ).toEqual(['', 'one', 'two', 'three', 'four'])
+  })
+
+  it('shows the create handoff and preserves the failing key number when enabling', async () => {
+    vi.spyOn(api, 'get').mockImplementation(async (url) =>
+      url.endsWith('/channels/types')
+        ? reply({ supplier_channel_types: providers })
+        : reply({ page: 1, page_size: 20, total: 0, items: [] })
+    )
+    const saved = { ...channel, supplier_admin_disabled: false }
+    const send = vi
+      .spyOn(api, 'request')
+      .mockResolvedValueOnce(reply(saved))
+      .mockRejectedValueOnce(
+        failure(502, 'SUPPLIER_UPSTREAM_FAILED', {
+          detail: 'key 2: upstream HTTP 401',
+        })
+      )
+    render(<Channels disabled={false} />, { wrapper: Wrapper })
+    const create = screen.getByRole('button', { name: 'Create Channel' })
+    await waitFor(() => expect(create).toBeEnabled())
+    fireEvent.click(create)
+    fireEvent.change(screen.getByLabelText('Name'), {
+      target: { value: saved.name },
+    })
+    fireEvent.change(screen.getByLabelText('API Key'), {
+      target: { value: 'first-key\nsecond-key' },
+    })
+    const user = userEvent.setup()
+    await user.click(
+      screen.getByRole('combobox', { name: 'Select models or add custom ones' })
+    )
+    await user.paste('test-model,other-model')
+    await user.keyboard('{Escape}')
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    const enable = await screen.findByRole('button', {
+      name: 'Test and Enable',
+    })
+    expect(screen.getByText(/Channel created and disabled/)).toBeVisible()
+    fireEvent.click(enable)
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'key 2: upstream HTTP 401'
+    )
+    expect(send).toHaveBeenLastCalledWith(
+      expect.objectContaining({ url: '/api/supplier/channels/4/enable' })
+    )
+  })
+
   it('opens an existing channel with an empty key and omits the key when it stays empty', async () => {
     const send = vi.spyOn(api, 'request').mockResolvedValue(reply(null))
     const legacyChannel = { ...channel, key: 'redacted-fixture' }
     render(
       <ChannelEditor
         channel={legacyChannel}
-        types={[1]}
+        types={providers}
         disabled={false}
         onSaved={() => undefined}
       />,
       { wrapper: Wrapper }
     )
     const key = screen.getByLabelText('API Key')
-    expect(key).toHaveAttribute('type', 'password')
+    expect(key).toHaveAttribute('autocomplete', 'new-password')
     expect(key).toHaveValue('')
-    expect(key).toHaveAttribute(
-      'placeholder',
-      'Leave blank to keep the current key'
-    )
 
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
     await waitFor(() => expect(send).toHaveBeenCalledOnce())
     expect(send.mock.calls[0][0].data).not.toHaveProperty('key')
   })
 
-  it('lists only the channel types returned by the supplier self endpoint', async () => {
+  it('lists only the channel types returned by the supplier types endpoint', async () => {
     vi.spyOn(api, 'get').mockImplementation(async (url) =>
-      url.endsWith('/self')
-        ? reply({ ...supplier, status: 'active' })
+      url.endsWith('/channels/types')
+        ? reply({ supplier_channel_types: [providers[1]] })
         : reply({ page: 1, page_size: 20, total: 0, items: [] })
     )
     render(<Channels disabled={false} />, { wrapper: Wrapper })
     const create = screen.getByRole('button', { name: 'Create Channel' })
     await waitFor(() => expect(create).toBeEnabled())
     fireEvent.click(create)
-    const select = within(await screen.findByRole('combobox', { name: 'Type' }))
+    const select = within(
+      await screen.findByRole('combobox', { name: 'Provider' })
+    )
     expect(
       select
         .getAllByRole('option')
@@ -188,12 +490,39 @@ describe('supplier channel credentials', () => {
     ).toEqual(['14'])
   })
 
+  it('shows the key count and remark and expands a long model list by keyboard', async () => {
+    const models = 'first-model,second-model,third-model'
+    vi.spyOn(api, 'get').mockImplementation(async (url) =>
+      url.endsWith('/channels/types')
+        ? reply({ supplier_channel_types: providers })
+        : reply({
+            page: 1,
+            page_size: 20,
+            total: 1,
+            items: [{ ...channel, models }],
+          })
+    )
+    render(<Channels disabled={false} />, { wrapper: Wrapper })
+    expect(
+      await screen.findByRole('columnheader', { name: 'API Key Count' })
+    ).toBeVisible()
+    expect(screen.getByRole('cell', { name: '2' })).toBeVisible()
+    expect(screen.getByTitle(channel.remark)).toHaveClass('truncate')
+    const expand = screen.getByRole('button', { name: 'Toggle model list' })
+    expect(expand).toHaveAttribute('aria-expanded', 'false')
+    expand.focus()
+    await userEvent.setup().keyboard('{Enter}')
+    expect(expand).toHaveAttribute('aria-expanded', 'true')
+  })
+
   it('disables enable and displays the reason when the administrator disabled a channel', async () => {
     vi.spyOn(api, 'get').mockResolvedValue(
       reply({ page: 1, page_size: 20, total: 1, items: [channel] })
     )
     render(<Channels disabled={false} />, { wrapper: Wrapper })
-    expect(await screen.findByRole('button', { name: 'Enable' })).toBeDisabled()
+    expect(
+      await screen.findByRole('button', { name: 'Test and Enable' })
+    ).toBeDisabled()
     expect(screen.getByText('Disabled by the site administrator')).toBeVisible()
   })
 })

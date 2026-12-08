@@ -21,29 +21,49 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { Dialog } from '@/components/dialog'
+import {
+  sideDrawerContentClassName,
+  sideDrawerHeaderClassName,
+} from '@/components/drawer-layout'
 import { Button } from '@/components/ui/button'
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@/components/ui/collapsible'
+import {
+  Sheet,
+  SheetContent,
+  SheetHeader,
+  SheetTitle,
+} from '@/components/ui/sheet'
 import {
   CHANNEL_STATUS,
   CHANNEL_TYPE_OPTIONS,
 } from '@/features/channels/constants'
+import { toIntlLocale } from '@/i18n/languages'
+import { formatNumber } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import {
   getServerErrorMessage,
   getServerErrorSources,
 } from '@/lib/server-error-message'
 
-import { useSupplierIdentity, useSupplierPage, useSupplierWrite } from '../api'
-import type { Channel } from '../types'
+import { useSupplierPage, useSupplierQuery, useSupplierWrite } from '../api'
+import type { Channel, SupplierChannelType } from '../types'
 import { ChannelEditor } from './ChannelEditor'
 import { ConsolePage, ConsoleQuery } from './ConsoleTable'
 
 export function Channels(props: { disabled: boolean }) {
-  const { t } = useTranslation()
-  const { self } = useSupplierIdentity()
-  const channelTypes = self.data?.supplier_channel_types
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const types = useSupplierQuery<{
+    supplier_channel_types: SupplierChannelType[]
+  }>('/channels/types')
+  const channelTypes = types.data?.supplier_channel_types
   const [page, setPage] = useState(1)
   const [editing, setEditing] = useState<Channel | null>()
+  const [created, setCreated] = useState<Channel>()
   const [deleting, setDeleting] = useState<Channel | null>(null)
   const [feedback, setFeedback] = useState<{
     id: number
@@ -79,6 +99,9 @@ export function Channels(props: { disabled: boolean }) {
       },
       {
         onSuccess: () => {
+          if (operation === 'enable' && created?.id === channel.id) {
+            setCreated(undefined)
+          }
           if (operation === 'test') {
             setFeedback({
               id: channel.id,
@@ -99,6 +122,27 @@ export function Channels(props: { disabled: boolean }) {
       >
         {t('Create Channel')}
       </Button>
+      {types.isError && <ConsoleQuery query={types}>{() => null}</ConsoleQuery>}
+      {created && (
+        <div className='flex flex-wrap items-center gap-2 rounded-md border p-3'>
+          <p role='status'>
+            {t('Channel created and disabled. Test it to enable it.')}{' '}
+            <strong>{created.name}</strong>
+          </p>
+          <Button
+            size='sm'
+            disabled={disabled}
+            onClick={() => run(created, 'enable')}
+          >
+            {t('Test and Enable')}
+          </Button>
+          {feedback?.id === created.id && (
+            <p role='alert' className='text-destructive whitespace-normal'>
+              {feedback.message}
+            </p>
+          )}
+        </div>
+      )}
       <ConsoleQuery query={channels}>
         {(data) => (
           <ConsolePage
@@ -125,7 +169,54 @@ export function Channels(props: { disabled: boolean }) {
               {
                 id: 'models',
                 header: t('Models'),
-                cell: (channel) => channel.models,
+                cell: (channel) => (
+                  <div className='w-44 max-w-full'>
+                    {channel.models.length > 24 ? (
+                      <Collapsible className='group'>
+                        <div className='truncate group-data-open:hidden'>
+                          {channel.models}
+                        </div>
+                        <CollapsibleContent className='break-all whitespace-normal'>
+                          {channel.models}
+                        </CollapsibleContent>
+                        <CollapsibleTrigger
+                          aria-label={t('Toggle model list')}
+                          render={
+                            <Button
+                              type='button'
+                              variant='link'
+                              size='sm'
+                              className='h-auto px-0'
+                            />
+                          }
+                        >
+                          <span className='group-data-open:hidden'>
+                            {t('Show more')}
+                          </span>
+                          <span className='hidden group-data-open:inline'>
+                            {t('Show less')}
+                          </span>
+                        </CollapsibleTrigger>
+                      </Collapsible>
+                    ) : (
+                      <div className='truncate'>{channel.models}</div>
+                    )}
+                  </div>
+                ),
+              },
+              {
+                id: 'key_count',
+                header: t('API Key Count'),
+                cell: (channel) => formatNumber(channel.key_count, locale),
+              },
+              {
+                id: 'remark',
+                header: t('Remark'),
+                cell: (channel) => (
+                  <div className='w-36 truncate' title={channel.remark}>
+                    {channel.remark || '—'}
+                  </div>
+                ),
               },
               {
                 id: 'status',
@@ -171,14 +262,18 @@ export function Channels(props: { disabled: boolean }) {
                           {t('Disable')}
                         </Button>
                       ) : (
-                        <Button
-                          size='sm'
-                          variant='outline'
-                          disabled={disabled || channel.supplier_admin_disabled}
-                          onClick={() => run(channel, 'enable')}
-                        >
-                          {t('Enable')}
-                        </Button>
+                        created?.id !== channel.id && (
+                          <Button
+                            size='sm'
+                            variant='outline'
+                            disabled={
+                              disabled || channel.supplier_admin_disabled
+                            }
+                            onClick={() => run(channel, 'enable')}
+                          >
+                            {t('Test and Enable')}
+                          </Button>
+                        )
                       )}
                       <Button
                         size='sm'
@@ -189,18 +284,19 @@ export function Channels(props: { disabled: boolean }) {
                         {t('Delete')}
                       </Button>
                     </div>
-                    {feedback?.id === channel.id && (
-                      <p
-                        role={feedback.error ? 'alert' : 'status'}
-                        className={
-                          feedback.error
-                            ? 'text-destructive whitespace-normal'
-                            : 'whitespace-normal'
-                        }
-                      >
-                        {feedback.message}
-                      </p>
-                    )}
+                    {feedback?.id === channel.id &&
+                      created?.id !== channel.id && (
+                        <p
+                          role={feedback.error ? 'alert' : 'status'}
+                          className={
+                            feedback.error
+                              ? 'text-destructive whitespace-normal'
+                              : 'whitespace-normal'
+                          }
+                        >
+                          {feedback.message}
+                        </p>
+                      )}
                   </div>
                 ),
               },
@@ -209,20 +305,34 @@ export function Channels(props: { disabled: boolean }) {
         )}
       </ConsoleQuery>
       {editing !== undefined && channelTypes && (
-        <Dialog
+        <Sheet
           open
           onOpenChange={(open) => {
             if (!open) setEditing(undefined)
           }}
-          title={editing ? t('Edit Channel') : t('Create Channel')}
         >
-          <ChannelEditor
-            channel={editing ?? undefined}
-            disabled={props.disabled}
-            types={channelTypes}
-            onSaved={() => setEditing(undefined)}
-          />
-        </Dialog>
+          <SheetContent className={sideDrawerContentClassName('sm:max-w-xl')}>
+            <SheetHeader className={sideDrawerHeaderClassName()}>
+              <SheetTitle>
+                {editing ? t('Edit Channel') : t('Create Channel')}
+              </SheetTitle>
+            </SheetHeader>
+            <ChannelEditor
+              channel={editing ?? undefined}
+              disabled={props.disabled}
+              types={channelTypes}
+              onSaved={(channel) => {
+                if (!editing) {
+                  setCreated(channel)
+                  setPage(1)
+                } else if (created?.id === channel.id) {
+                  setCreated(channel)
+                }
+                setEditing(undefined)
+              }}
+            />
+          </SheetContent>
+        </Sheet>
       )}
       <ConfirmDialog
         open={Boolean(deleting)}
@@ -244,6 +354,7 @@ export function Channels(props: { disabled: boolean }) {
                 if (channels.data?.items?.length === 1 && page > 1) {
                   setPage(page - 1)
                 }
+                if (created?.id === deleting.id) setCreated(undefined)
                 setDeleting(null)
                 toast.success(t('Deleted successfully'))
               },

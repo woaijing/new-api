@@ -49,6 +49,17 @@ export async function supplierGet<T>(
   return requireServerSuccess(response.data).data
 }
 
+export async function supplierPost<T>(
+  path: string,
+  data: unknown,
+  signal?: AbortSignal
+): Promise<T> {
+  const response = await api.post<Envelope<T>>(`/api/supplier${path}`, data, {
+    signal,
+  })
+  return requireServerSuccess(response.data).data
+}
+
 async function optionalIdentity<T>(
   path: string,
   missingCode: string
@@ -117,21 +128,21 @@ export function useSupplierIdentity() {
   return { application, self }
 }
 
-export function useSupplierWrite(
+export function useSupplierWrite<T = unknown>(
   paths: string[],
   onError?: (error: Error, write: Write) => void
 ) {
   const client = useQueryClient()
   const userId = useAuthStore((state) => state.auth.user?.id)
   return useMutation({
-    mutationFn: async (write: Write): Promise<void> => {
-      const response = await api.request<Envelope<unknown>>({
+    mutationFn: async (write: Write): Promise<T> => {
+      const response = await api.request<Envelope<T>>({
         method: write.method,
         url: `/api/supplier${write.path}`,
         data: write.data,
         headers: write.key ? { 'Idempotency-Key': write.key } : undefined,
       })
-      requireServerSuccess(response.data)
+      return requireServerSuccess(response.data).data
     },
     onError,
     onSuccess: async () => {
