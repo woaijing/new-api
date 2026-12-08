@@ -21,11 +21,16 @@ import { ArrowDown, ArrowUp } from 'lucide-react'
 import { useId, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { StaticDataTable } from '@/components/data-table'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@/components/ui/collapsible'
 import { Switch } from '@/components/ui/switch'
 import {
+  Table,
   TableBody,
   TableCell,
   TableHead,
@@ -34,7 +39,7 @@ import {
 } from '@/components/ui/table'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
-import { getLobeIcon } from '@/lib/lobe-icon'
+import { cn } from '@/lib/utils'
 
 import { DEFAULT_TOKEN_UNIT } from '../constants'
 import { useBillingTime } from '../hooks/use-billing-time'
@@ -44,6 +49,7 @@ import {
   isDynamicPricingModel,
   isUnconfiguredTaskUsageModel,
 } from '../lib/dynamic-price'
+import { formatMetricDuration } from '../lib/metric-display'
 import { isTokenBasedModel } from '../lib/model-helpers'
 import { withBasePricing } from '../lib/plugin-pricing'
 import { formatGroupPrice } from '../lib/price'
@@ -60,6 +66,7 @@ import type {
 } from '../types'
 import { useModelSupplierStats, useModelUptime } from './model-details-data'
 import { ModelPriceCell, type ModelPriceCellOptions } from './model-price-cell'
+import { SupplierIdentity } from './supplier-identity'
 
 const NO_STATS: Record<string, SupplierStats> = {}
 
@@ -116,10 +123,10 @@ export function SupplierPanel(props: {
   const enabledCount = rows.filter((supplier) =>
     preference.isEnabled(supplier.group)
   ).length
-  const unavailable = t('No data')
-  const hintText = preference.signedIn
-    ? t('Unable to load supplier preferences')
-    : t('Sign in to change suppliers')
+  const unavailable = '—'
+  const showWeekly = rows.some(
+    ({ group }) => uptime.data?.group_uptime_7d?.[group] != null
+  )
 
   const sortHeader = (sort: SupplierSort, label: string) => {
     const active = order.sort === sort
@@ -130,6 +137,7 @@ export function SupplierPanel(props: {
         <Button
           variant='ghost'
           size='sm'
+          className='h-auto justify-start gap-1 px-0 whitespace-normal'
           onClick={() =>
             setOrder({
               sort,
@@ -145,10 +153,13 @@ export function SupplierPanel(props: {
   }
 
   return (
-    <section aria-labelledby={heading} className='space-y-3'>
-      <h3 id={heading} className='text-sm font-semibold'>
+    <section
+      aria-labelledby={heading}
+      className='@container/suppliers space-y-3'
+    >
+      <h2 id={heading} className='text-lg font-semibold'>
         {t('Suppliers')}
-      </h3>
+      </h2>
       <p className='text-muted-foreground text-sm'>
         {t(
           'Supplier switches apply to all keys in this account. Each key’s routing strategy determines which supplier is tried first.'
@@ -163,9 +174,9 @@ export function SupplierPanel(props: {
         </p>
       ) : (
         <>
-          {(!preference.signedIn || preference.profileUnavailable) && (
+          {preference.signedIn && preference.profileUnavailable && (
             <p id={hint} className='text-muted-foreground text-sm'>
-              {hintText}
+              {t('Unable to load supplier preferences')}
             </p>
           )}
           {preference.ready && enabledCount <= 1 && (
@@ -182,34 +193,54 @@ export function SupplierPanel(props: {
           )}
           {snapshotAge !== undefined && snapshotAge >= 0 && (
             <p className='text-muted-foreground flex flex-wrap gap-x-4 text-xs'>
-              {[...windows]
-                .sort((a, b) => a - b)
-                .map((window) => (
+              {windows.size === 1 &&
+                [...windows].map((window) => (
                   <span key={window}>
-                    {t('Statistics window: {{seconds}} s', {
-                      seconds: formatNumber(window, locale),
+                    {t('Last {{duration}}', {
+                      duration: formatMetricDuration(window, locale),
                     })}
                   </span>
                 ))}
               <span>
-                {t('Snapshot age at fetch: {{seconds}} s', {
-                  seconds: formatNumber(snapshotAge, locale),
+                {t('Snapshot age: {{duration}}', {
+                  duration: formatMetricDuration(snapshotAge, locale),
                 })}
               </span>
             </p>
           )}
-          <StaticDataTable
-            tableProps={{ 'aria-labelledby': heading }}
-            tableClassName='text-sm'
+          <p className='text-muted-foreground text-xs'>
+            {t('Suppliers with missing metrics have too few recent requests')}
+          </p>
+          {rows.some((supplier) => supplier.tags?.length > 0) && (
+            <p className='text-muted-foreground text-xs'>
+              {t(
+                'Supplier tags are supplied by the supplier or site and have not been individually verified'
+              )}
+            </p>
+          )}
+          {!preference.signedIn && (
+            <Link
+              to='/sign-in'
+              className='text-primary text-sm underline underline-offset-2'
+            >
+              {t('Sign in to change suppliers')}
+            </Link>
+          )}
+          <Table
+            withContainer={false}
+            aria-labelledby={heading}
+            className='block @min-[700px]/suppliers:table @min-[700px]/suppliers:table-fixed [&_td]:px-1.5 [&_td]:whitespace-normal [&_th]:h-auto [&_th]:px-1.5 [&_th]:py-2 [&_th]:[overflow-wrap:anywhere] [&_th]:whitespace-normal'
           >
-            <TableHeader>
+            <TableHeader className='hidden @min-[700px]/suppliers:table-header-group'>
               <TableRow>
-                <TableHead>{t('Supplier')}</TableHead>
+                <TableHead className='w-1/5'>{t('Supplier')}</TableHead>
                 {showTokenPrices && (
                   <>
                     {sortHeader('price', t('Input price'))}
                     <TableHead>{t('Output price')}</TableHead>
-                    <TableHead>{t('Cache read price')}</TableHead>
+                    <TableHead className='hidden @min-[1180px]/suppliers:table-cell'>
+                      {t('Cache read price')}
+                    </TableHead>
                   </>
                 )}
                 {showPriceSummary &&
@@ -218,103 +249,148 @@ export function SupplierPanel(props: {
                   ) : (
                     sortHeader('price', t('Price'))
                   ))}
-                {sortHeader('ttft', t('Average time to first token'))}
-                <TableHead>{t('Output speed')}</TableHead>
+                {sortHeader('ttft', t('Average TTFT'))}
+                <TableHead>{t('Average latency')}</TableHead>
+                <TableHead className='hidden @min-[1180px]/suppliers:table-cell'>
+                  {t('Output speed')}
+                </TableHead>
                 {sortHeader('success', t('Success rate'))}
-                <TableHead>{t('7-day availability')}</TableHead>
-                <TableHead>{t('Enabled')}</TableHead>
+                {showWeekly && <TableHead>{t('7-day availability')}</TableHead>}
+                {preference.signedIn && <TableHead>{t('Enabled')}</TableHead>}
               </TableRow>
             </TableHeader>
-            <TableBody>
+            <TableBody className='grid gap-3 @min-[700px]/suppliers:table-row-group'>
               {rows.map((supplier) => {
                 const metric = metrics[supplier.group]
                 const weeklyRate =
                   uptime.data?.group_uptime_7d?.[supplier.group]
-                let weeklyAvailability = unavailable
-                if (weeklyRate != null) {
-                  weeklyAvailability = t('{{value}}%', {
-                    value: formatNumber(weeklyRate * 100, locale),
-                  })
-                } else if (uptime.data) {
-                  weeklyAvailability = t('Insufficient data')
-                }
+                const preferred = preference.saving
+                  ? undefined
+                  : stats.data?.preferred
+                const strategies = [
+                  {
+                    group: preferred?.price,
+                    label: t('Price'),
+                    description: t('Usually tried first with price priority'),
+                  },
+                  {
+                    group: preferred?.speed,
+                    label: t('Speed'),
+                    description: t('Usually tried first with speed priority'),
+                  },
+                  {
+                    group: preferred?.balanced,
+                    label: t('Balanced'),
+                    description: t('Usually tried first with balanced routing'),
+                  },
+                ].filter((strategy) => strategy.group === supplier.group)
+                const speed =
+                  metric?.avg_tps > 0
+                    ? t('{{value}} tokens/s', {
+                        value: formatNumber(metric.avg_tps, locale),
+                      })
+                    : unavailable
+                const prices = showTokenPrices
+                  ? supplierTokenPrices(
+                      base,
+                      supplier,
+                      pricingOptions,
+                      dynamicPricing
+                    )
+                  : undefined
                 return (
-                  <TableRow key={supplier.group}>
-                    <TableCell className='max-w-64 min-w-40 break-words whitespace-normal'>
-                      <span className='flex items-center gap-2 font-medium'>
-                        {/^https?:\/\//i.test(supplier.icon) ? (
-                          <img
-                            src={supplier.icon}
-                            alt=''
-                            loading='lazy'
-                            referrerPolicy='no-referrer'
-                            className='size-5 shrink-0 rounded object-contain'
-                          />
-                        ) : (
-                          <span aria-hidden='true' className='shrink-0'>
-                            {getLobeIcon(
-                              supplier.icon || supplier.display_name,
-                              20
-                            )}
-                          </span>
-                        )}
-                        {supplier.display_name}
-                      </span>
-                      {supplier.description && (
-                        <p className='text-muted-foreground mt-1 text-xs'>
-                          {supplier.description}
-                        </p>
-                      )}
-                      <span className='text-muted-foreground text-xs'>
-                        {t('Ratio')} {formatNumber(supplier.ratio, locale)}×
-                      </span>
-                      {supplier.tags?.length > 0 && (
-                        <div className='mt-1 space-y-1'>
-                          <div className='flex flex-wrap gap-1'>
-                            {supplier.tags.map((tag) => (
-                              <Badge key={tag} variant='outline'>
-                                {tag}
+                  <TableRow
+                    key={supplier.group}
+                    className='grid min-w-0 grid-cols-2 rounded-lg border p-2 @min-[700px]/suppliers:table-row @min-[700px]/suppliers:rounded-none @min-[700px]/suppliers:border-x-0 @min-[700px]/suppliers:border-t-0'
+                  >
+                    <TableCell className='col-span-2 max-w-52 min-w-0 [overflow-wrap:anywhere]'>
+                      <SupplierIdentity supplier={supplier} />
+                      {strategies.length > 0 && (
+                        <div className='mt-1 flex flex-wrap gap-1'>
+                          {strategies.length === 3 ? (
+                            <Badge
+                              variant='secondary'
+                              title={strategies
+                                .map((strategy) => strategy.description)
+                                .join(' · ')}
+                            >
+                              {t('Default first choice')}
+                            </Badge>
+                          ) : (
+                            strategies.map((strategy) => (
+                              <Badge
+                                key={strategy.label}
+                                variant='secondary'
+                                title={strategy.description}
+                              >
+                                {strategy.label}
                               </Badge>
-                            ))}
-                          </div>
-                          <p className='text-muted-foreground text-xs'>
-                            {t(
-                              'Declared by the supplier and unverified by this site'
-                            )}
-                          </p>
+                            ))
+                          )}
                         </div>
                       )}
-                      <div className='flex flex-wrap gap-1'>
-                        {stats.data?.preferred?.price === supplier.group &&
-                          !preference.saving && (
-                            <Badge variant='secondary'>
-                              {t('Usually tried first with price priority')}
-                            </Badge>
+                      <Collapsible
+                        className={cn(
+                          'mt-1',
+                          !supplier.description &&
+                            !supplier.tags?.length &&
+                            '@min-[1180px]/suppliers:hidden'
+                        )}
+                      >
+                        <CollapsibleTrigger
+                          render={
+                            <Button
+                              variant='ghost'
+                              size='xs'
+                              className='h-auto px-0 text-xs'
+                            />
+                          }
+                        >
+                          {t('Details')}
+                        </CollapsibleTrigger>
+                        <CollapsibleContent className='space-y-1 text-xs'>
+                          {supplier.description && (
+                            <p>{supplier.description}</p>
                           )}
-                        {stats.data?.preferred?.speed === supplier.group &&
-                          !preference.saving && (
-                            <Badge variant='secondary'>
-                              {t('Usually tried first with speed priority')}
-                            </Badge>
+                          {supplier.tags?.length > 0 && (
+                            <div className='flex flex-wrap gap-1'>
+                              {supplier.tags.map((tag) => (
+                                <Badge key={tag} variant='outline'>
+                                  {tag}
+                                </Badge>
+                              ))}
+                            </div>
                           )}
-                        {stats.data?.preferred?.balanced === supplier.group &&
-                          !preference.saving && (
-                            <Badge variant='secondary'>
-                              {t('Usually tried first with balanced routing')}
-                            </Badge>
-                          )}
-                      </div>
+                          <dl className='space-y-1 @min-[1180px]/suppliers:hidden'>
+                            {prices && (
+                              <div>
+                                <dt>{t('Cache read price')}</dt>
+                                <dd>{prices[2]}</dd>
+                              </div>
+                            )}
+                            <div>
+                              <dt>{t('Output speed')}</dt>
+                              <dd>{speed}</dd>
+                            </div>
+                          </dl>
+                        </CollapsibleContent>
+                      </Collapsible>
                     </TableCell>
-                    {showTokenPrices && (
-                      <SupplierTokenPriceCells
-                        model={base}
-                        supplier={supplier}
-                        options={pricingOptions}
-                        dynamic={dynamicPricing}
-                      />
+                    {prices && (
+                      <>
+                        <SupplierCell label={t('Input price')}>
+                          {prices[0]}
+                        </SupplierCell>
+                        <SupplierCell label={t('Output price')}>
+                          {prices[1]}
+                        </SupplierCell>
+                        <TableCell className='hidden @min-[1180px]/suppliers:table-cell'>
+                          {prices[2]}
+                        </TableCell>
+                      </>
                     )}
                     {showPriceSummary && (
-                      <TableCell className='min-w-36 whitespace-normal'>
+                      <SupplierCell label={t('Price')}>
                         <ModelPriceCell
                           model={{
                             ...props.model,
@@ -325,23 +401,39 @@ export function SupplierPanel(props: {
                             selectedGroup: supplier.group,
                           }}
                         />
-                      </TableCell>
+                      </SupplierCell>
                     )}
-                    <TableCell>
+                    <SupplierCell label={t('Average TTFT')}>
                       {metric?.avg_ttft_ms > 0
                         ? t('{{value}} ms', {
                             value: formatNumber(metric.avg_ttft_ms, locale),
                           })
                         : unavailable}
-                    </TableCell>
-                    <TableCell>
-                      {metric?.avg_tps > 0
-                        ? t('{{value}} tokens/s', {
-                            value: formatNumber(metric.avg_tps, locale),
+                      {windows.size > 1 && metric?.window_sec > 0 && (
+                        <span
+                          className='text-muted-foreground block'
+                          data-table-text='secondary'
+                        >
+                          {t('Last {{duration}}', {
+                            duration: formatMetricDuration(
+                              metric.window_sec,
+                              locale
+                            ),
+                          })}
+                        </span>
+                      )}
+                    </SupplierCell>
+                    <SupplierCell label={t('Average latency')}>
+                      {metric?.avg_latency_ms > 0
+                        ? t('{{value}} ms', {
+                            value: formatNumber(metric.avg_latency_ms, locale),
                           })
                         : unavailable}
+                    </SupplierCell>
+                    <TableCell className='hidden @min-[1180px]/suppliers:table-cell'>
+                      {speed}
                     </TableCell>
-                    <TableCell>
+                    <SupplierCell label={t('Success rate')}>
                       {metric
                         ? t('{{value}}%', {
                             value: formatNumber(
@@ -350,34 +442,42 @@ export function SupplierPanel(props: {
                             ),
                           })
                         : unavailable}
-                    </TableCell>
-                    <TableCell>{weeklyAvailability}</TableCell>
-                    <TableCell>
-                      <Switch
-                        aria-label={t('Enable {{supplier}}', {
-                          supplier: supplier.display_name,
-                        })}
-                        aria-describedby={
-                          !preference.signedIn || preference.profileUnavailable
-                            ? hint
-                            : undefined
-                        }
-                        checked={preference.isEnabled(supplier.group)}
-                        disabled={!preference.ready || preference.saving}
-                        onCheckedChange={(enabled) =>
-                          preference.save({
-                            model: modelName,
-                            group: supplier.group,
-                            enabled,
-                          })
-                        }
-                      />
-                    </TableCell>
+                    </SupplierCell>
+                    {showWeekly && (
+                      <SupplierCell label={t('7-day availability')}>
+                        {weeklyRate != null
+                          ? t('{{value}}%', {
+                              value: formatNumber(weeklyRate * 100, locale),
+                            })
+                          : unavailable}
+                      </SupplierCell>
+                    )}
+                    {preference.signedIn && (
+                      <SupplierCell label={t('Enabled')}>
+                        <Switch
+                          aria-label={t('Enable {{supplier}}', {
+                            supplier: supplier.display_name,
+                          })}
+                          aria-describedby={
+                            preference.profileUnavailable ? hint : undefined
+                          }
+                          checked={preference.isEnabled(supplier.group)}
+                          disabled={!preference.ready || preference.saving}
+                          onCheckedChange={(enabled) =>
+                            preference.save({
+                              model: modelName,
+                              group: supplier.group,
+                              enabled,
+                            })
+                          }
+                        />
+                      </SupplierCell>
+                    )}
                   </TableRow>
                 )
               })}
             </TableBody>
-          </StaticDataTable>
+          </Table>
           {showTokenPrices && (
             <p className='text-muted-foreground text-xs'>
               {t('Prices shown per {{unit}} tokens', {
@@ -397,42 +497,49 @@ const TOKEN_PRICES = [
   { type: 'cache', variable: 'cr' },
 ] as const satisfies readonly { type: PriceType; variable: string }[]
 
-function SupplierTokenPriceCells(props: {
-  model: PricingModel
-  supplier: ModelSupplier
-  options: Parameters<typeof getSupplierPrice>[1]
+function SupplierCell(props: { label: string; children: React.ReactNode }) {
+  return (
+    <TableCell className='min-w-0 [overflow-wrap:anywhere]'>
+      <span
+        className='text-muted-foreground block @min-[700px]/suppliers:hidden'
+        data-table-text='secondary'
+      >
+        {props.label}
+      </span>
+      {props.children}
+    </TableCell>
+  )
+}
+
+function supplierTokenPrices(
+  model: PricingModel,
+  supplier: ModelSupplier,
+  options: Parameters<typeof getSupplierPrice>[1],
   dynamic: boolean
-}) {
-  const summary = props.dynamic
-    ? getDynamicPricingSummary(props.model, {
-        ...props.options,
-        groupRatioMultiplier: props.supplier.ratio,
+) {
+  const summary = dynamic
+    ? getDynamicPricingSummary(model, {
+        ...options,
+        groupRatioMultiplier: supplier.ratio,
       })
     : undefined
 
   return TOKEN_PRICES.map(({ type, variable }) => {
-    let price: string | undefined
-    if (props.dynamic) {
+    if (dynamic) {
       const entry = summary?.entries.find(
         (item) => item.variable?.key === variable
       )
-      price = entry?.formattedRange ?? entry?.formatted
-    } else {
-      price = formatGroupPrice(
-        props.model,
-        props.supplier.group,
-        type,
-        props.options.tokenUnit,
-        props.options.showRechargePrice,
-        props.options.priceRate,
-        props.options.usdExchangeRate,
-        { [props.supplier.group]: props.supplier.ratio }
-      )
+      return entry?.formattedRange ?? entry?.formatted ?? '—'
     }
-    return (
-      <TableCell key={type} className='font-mono'>
-        {price ?? '—'}
-      </TableCell>
+    return formatGroupPrice(
+      model,
+      supplier.group,
+      type,
+      options.tokenUnit,
+      options.showRechargePrice,
+      options.priceRate,
+      options.usdExchangeRate,
+      { [supplier.group]: supplier.ratio }
     )
   })
 }

@@ -167,6 +167,7 @@ export type ModelCapability =
   | 'web_search'
   | 'code_interpreter'
   | 'caching'
+  | 'prompt_cache'
   | 'embeddings'
 
 /** Model names in each server-ordered sort; unlisted models follow by name. */

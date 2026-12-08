@@ -155,7 +155,7 @@ export function useModelComparisonRows(
             const value = values(supplier, index)
             return value === undefined
               ? []
-              : [`${supplier.display_name || supplier.group} · ${value}`]
+              : [`${supplier.display_name} · ${value}`]
           })
           .sort()
           .join(', ')

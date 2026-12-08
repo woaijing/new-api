@@ -96,7 +96,11 @@ it('sorts by profile order, shows statistics and preserves free starting prices'
       success: true,
       data: [
         supplier('Empty', { sort: 9 }),
+        supplier('Unranked', { model_count: 30 }),
+        supplier('Smaller', { sort: 1, model_count: 4 }),
+        supplier('Later', { sort: 2, model_count: 20 }),
         supplier('Acme', {
+          sort: 1,
           description: 'Hosted models',
           model_count: 12,
           model_family_count: 3,
@@ -112,15 +116,19 @@ it('sorts by profile order, shows statistics and preserves free starting prices'
   })
   renderPage('/suppliers')
   const acme = await screen.findByRole('link', { name: 'Acme' })
-  const empty = screen.getByRole('link', { name: 'Empty' })
-  expect(
-    acme.compareDocumentPosition(empty) & Node.DOCUMENT_POSITION_FOLLOWING
-  ).toBeTruthy()
+  expect(screen.queryByRole('link', { name: 'Empty' })).not.toBeInTheDocument()
+  const links = screen
+    .getAllByRole('link')
+    .filter((link) => link.getAttribute('href')?.startsWith('/suppliers/'))
+  expect(links.map((link) => link.getAttribute('aria-label'))).toEqual([
+    'Acme',
+    'Smaller',
+    'Later',
+    'Unranked',
+  ])
   expect(acme).toHaveAttribute('href', '/suppliers/Acme')
   expect(within(acme).getByText('Hosted models')).toBeVisible()
   expect(within(acme).getByText('12')).toBeVisible()
-  expect(within(acme).getByText('3')).toBeVisible()
-  expect(within(acme).getByText('128,000')).toBeVisible()
   expect(within(acme).getByText('75%')).toBeVisible()
   expect(within(acme).getByText(/\$0 per million input tokens/)).toBeVisible()
   expect(within(acme).getByText(/\$0\.5 per request/)).toBeVisible()
@@ -128,12 +136,13 @@ it('sorts by profile order, shows statistics and preserves free starting prices'
   expect(within(acme).getByText('Custom policy')).toBeVisible()
   expect(
     within(acme).getByText(
-      'Declared by the supplier and unverified by this site'
+      'Supplier tags are supplied by the supplier or site and have not been individually verified'
     )
   ).toBeVisible()
-  expect(within(empty).queryByText('Starting price')).not.toBeInTheDocument()
-  expect(within(empty).getAllByText('0')).toHaveLength(2)
-  expect(within(empty).getAllByText('—')).toHaveLength(2)
+  expect(within(links[3]).queryByText('Starting price')).not.toBeInTheDocument()
+  expect(
+    within(links[3]).queryByText('7-day availability')
+  ).not.toBeInTheDocument()
 })
 
 it('shows the shared empty state when there are no suppliers', async () => {
@@ -173,6 +182,9 @@ it.each([
     })
     renderPage('/suppliers/Acme')
     expect(await screen.findByRole('heading', { name: 'Acme' })).toBeVisible()
+    const about = screen.getByRole('button', { name: 'About this supplier' })
+    expect(about).toHaveAttribute('aria-expanded', 'false')
+    await userEvent.setup().click(about)
     expect(screen.getByText('Long supplier bio')).toBeVisible()
     expect(screen.getByText(/Joined .*2024/)).toBeVisible()
     if (allowed) {

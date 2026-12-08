@@ -17,15 +17,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
-import { AlertTriangle, HeartPulse, Timer } from 'lucide-react'
+import { HeartPulse, Timer } from 'lucide-react'
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import {
-  StaticDataTable,
-  staticDataTableClassNames as tableStyles,
-} from '@/components/data-table'
-import { GroupBadge } from '@/components/group-badge'
+import { StaticDataTable } from '@/components/data-table'
 import { getPerfMetrics } from '@/features/performance-metrics/api'
 import {
   formatLatency,
@@ -33,20 +29,17 @@ import {
   formatUptimePct,
   getSuccessRateTextClass,
 } from '@/features/performance-metrics/lib/format'
-import type {
-  PerformanceGroup,
-  PerformanceSeriesPoint,
-} from '@/features/performance-metrics/types'
+import type { PerformanceSeriesPoint } from '@/features/performance-metrics/types'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 
-import type { UptimeDayPoint } from '../lib/mock-stats'
+import { formatMetricDuration } from '../lib/metric-display'
 import type { PricingModel } from '../types'
 import { LatencyTrendChart, UptimeTrendChart } from './model-details-charts'
 import { useModelSupplierStats } from './model-details-data'
-import { UptimeSparkline } from './model-details-uptime-sparkline'
+import { SupplierIdentity } from './supplier-identity'
 
 function StatCard(props: {
   icon: React.ComponentType<{ className?: string }>
@@ -79,14 +72,6 @@ function StatCard(props: {
   )
 }
 
-type PerformanceRow = {
-  group: string
-  avg_ttft_ms: number
-  avg_latency_ms: number
-  success_rate: number
-  avg_tps: number
-}
-
 function toUptimePct(value: number): number {
   if (!Number.isFinite(value)) return 0
   const clamped = Math.min(100, Math.max(0, value))
@@ -103,25 +88,11 @@ function toLatencySeries(series: PerformanceSeriesPoint[]) {
     }))
 }
 
-function toUptimeSeries(series: PerformanceSeriesPoint[]): UptimeDayPoint[] {
+function toUptimeSeries(series: PerformanceSeriesPoint[]) {
   return series.map((point) => ({
     date: new Date(point.ts * 1000).toISOString(),
     uptime_pct: toUptimePct(point.success_rate),
-    incidents: point.success_rate < 100 ? 1 : 0,
-    outage_minutes: 0,
   }))
-}
-
-function toGroupUptimeSeries(group: PerformanceGroup): UptimeDayPoint[] {
-  return group.series.map((point) => {
-    const successRate = toUptimePct(point.success_rate)
-    return {
-      date: new Date(point.ts * 1000).toISOString(),
-      uptime_pct: successRate,
-      incidents: successRate < 100 ? 1 : 0,
-      outage_minutes: 0,
-    }
-  })
 }
 
 export function ModelDetailsCacheHitRates(props: { model: PricingModel }) {
@@ -134,10 +105,12 @@ export function ModelDetailsCacheHitRates(props: { model: PricingModel }) {
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   if (!stats.data || stats.data.snapshot_age_sec < 0) return null
 
+  const data = stats.data.data
   const rows = suppliers.flatMap((supplier) => {
-    const rate = stats.data?.data[supplier.group]?.cache_hit_rate
+    const metric = data[supplier.group]
+    const rate = metric?.cache_hit_rate
     return typeof rate === 'number'
-      ? [{ group: supplier.group, name: supplier.display_name, rate }]
+      ? [{ supplier, rate, window: metric.window_sec }]
       : []
   })
   if (rows.length === 0) return null
@@ -145,14 +118,28 @@ export function ModelDetailsCacheHitRates(props: { model: PricingModel }) {
   return (
     <StaticDataTable
       data={rows}
-      getRowKey={(row) => row.group}
+      getRowKey={(row) => row.supplier.group}
       columns={[
-        { id: 'supplier', header: t('Supplier'), cell: (row) => row.name },
+        {
+          id: 'supplier',
+          header: t('Supplier'),
+          cell: (row) => <SupplierIdentity supplier={row.supplier} />,
+        },
         {
           id: 'cache-hit-rate',
           header: t('Cache hit rate'),
-          cell: (row) =>
-            t('{{value}}%', { value: formatNumber(row.rate * 100, locale) }),
+          cell: (row) => (
+            <span>
+              {t('{{value}}%', { value: formatNumber(row.rate * 100, locale) })}
+              {row.window > 0 && (
+                <span className='text-muted-foreground ml-2 text-xs'>
+                  {t('Last {{duration}}', {
+                    duration: formatMetricDuration(row.window, locale),
+                  })}
+                </span>
+              )}
+            </span>
+          ),
         },
       ]}
     />
@@ -160,44 +147,22 @@ export function ModelDetailsCacheHitRates(props: { model: PricingModel }) {
 }
 
 export function ModelDetailsPerformance(props: { model: PricingModel }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const metricsQuery = useQuery({
     queryKey: ['perf-metrics', props.model.model_name],
     queryFn: async () =>
       requireServerSuccess(await getPerfMetrics(props.model.model_name, 24)),
     staleTime: 60 * 1000,
   })
-  const groups = useMemo(
-    () => metricsQuery.data?.data.groups ?? [],
-    [metricsQuery.data]
-  )
   const summary = metricsQuery.data?.data.summary
   const series = useMemo(
     () => metricsQuery.data?.data.series ?? [],
     [metricsQuery.data]
   )
-  const performances = useMemo<PerformanceRow[]>(
-    () =>
-      groups.map((group) => ({
-        group: group.group,
-        avg_ttft_ms: group.avg_ttft_ms,
-        avg_latency_ms: group.avg_latency_ms,
-        success_rate: group.success_rate,
-        avg_tps: group.avg_tps,
-      })),
-    [groups]
-  )
   const latencySeries = useMemo(() => toLatencySeries(series), [series])
   const uptimeSeries = useMemo(() => toUptimeSeries(series), [series])
-  const uptimeByGroup = useMemo<Record<string, UptimeDayPoint[]>>(() => {
-    const map: Record<string, UptimeDayPoint[]> = {}
-    for (const group of groups) {
-      map[group.group] = toGroupUptimeSeries(group)
-    }
-    return map
-  }, [groups])
-
-  if (metricsQuery.isLoading || performances.length === 0) {
+  if (metricsQuery.isLoading || !summary) {
     return (
       <div className='space-y-4'>
         <ModelDetailsCacheHitRates model={props.model} />
@@ -208,13 +173,23 @@ export function ModelDetailsPerformance(props: { model: PricingModel }) {
     )
   }
 
+  const windowStart = metricsQuery.data?.data.window_start
+  const windowEnd = metricsQuery.data?.data.window_end
+  const window =
+    windowStart != null && windowEnd != null
+      ? formatMetricDuration(windowEnd - windowStart, locale)
+      : undefined
   const avgTps = summary?.avg_tps ?? 0
   const avgLatency = summary?.avg_latency_ms ?? 0
   const successRate = summary?.success_rate ?? Number.NaN
-  const incidentCount = uptimeSeries.reduce((s, p) => s + p.incidents, 0)
 
   return (
     <div className='flex flex-col gap-4'>
+      {window && (
+        <p className='text-muted-foreground text-xs'>
+          {t('Last {{duration}}', { duration: window })}
+        </p>
+      )}
       <div className='grid grid-cols-1 gap-2 sm:grid-cols-3'>
         <StatCard
           icon={Timer}
@@ -231,13 +206,6 @@ export function ModelDetailsPerformance(props: { model: PricingModel }) {
           icon={HeartPulse}
           label={t('Success rate')}
           value={formatUptimePct(successRate)}
-          hint={
-            incidentCount > 0
-              ? t('{{count}} incidents in the last 24 hours', {
-                  count: incidentCount,
-                })
-              : t('No incidents in the last 24 hours')
-          }
           valueClassName={getSuccessRateTextClass(successRate)}
         />
       </div>
@@ -246,66 +214,8 @@ export function ModelDetailsPerformance(props: { model: PricingModel }) {
 
       <section>
         <SectionHeader
-          icon={HeartPulse}
-          title={t('Per-group performance')}
-          description={t('Average latency, TTFT, TPS, and success rate')}
-        />
-        <StaticDataTable
-          className='rounded-lg'
-          tableClassName='text-sm'
-          headerRowClassName={tableStyles.compactHeaderRow}
-          data={performances}
-          getRowKey={(perf) => perf.group}
-          columns={[
-            {
-              id: 'group',
-              header: t('Group'),
-              className: tableStyles.compactHeaderCell,
-              cellClassName: tableStyles.compactCell,
-              cell: (perf) => <GroupBadge group={perf.group} size='sm' />,
-            },
-            {
-              id: 'tps',
-              header: 'TPS',
-              className: tableStyles.compactHeaderCellRight,
-              cellClassName: tableStyles.compactNumericCell,
-              cell: (perf) => formatThroughput(perf.avg_tps),
-            },
-            {
-              id: 'ttft',
-              header: t('Average TTFT'),
-              className: tableStyles.compactHeaderCellRight,
-              cellClassName: tableStyles.compactNumericCell,
-              cell: (perf) => formatLatency(perf.avg_ttft_ms),
-            },
-            {
-              id: 'latency',
-              header: t('Average latency'),
-              className: tableStyles.compactHeaderCellRight,
-              cellClassName: tableStyles.compactMutedNumericCell,
-              cell: (perf) => formatLatency(perf.avg_latency_ms),
-            },
-            {
-              id: 'success',
-              header: t('Success rate'),
-              className: cn(tableStyles.compactHeaderCell, 'min-w-[180px]'),
-              cellClassName: tableStyles.compactCell,
-              cell: (perf) => (
-                <UptimeSparkline
-                  size='sm'
-                  series={uptimeByGroup[perf.group] ?? []}
-                  overallSuccessRate={perf.success_rate}
-                />
-              ),
-            },
-          ]}
-        />
-      </section>
-
-      <section>
-        <SectionHeader
           icon={Timer}
-          title={t('Latency trend (last 24h)')}
+          title={t('Latency trend')}
           description={t('Average TTFT')}
         />
         <LatencyTrendChart series={latencySeries} />
@@ -314,20 +224,10 @@ export function ModelDetailsPerformance(props: { model: PricingModel }) {
       <section>
         <SectionHeader
           icon={HeartPulse}
-          title={t('Availability (last 24h)')}
+          title={t('Availability')}
           description={t(
             'Success rate excludes business rejections and includes the current partial hour.'
           )}
-          accent={
-            incidentCount > 0 ? (
-              <span className='inline-flex items-center gap-1 text-amber-600 dark:text-amber-400'>
-                <AlertTriangle className='size-3.5' />
-                {t('{{count}} incidents', {
-                  count: incidentCount,
-                })}
-              </span>
-            ) : null
-          }
         />
         <UptimeTrendChart series={uptimeSeries} />
       </section>
@@ -339,7 +239,6 @@ function SectionHeader(props: {
   icon: React.ComponentType<{ className?: string }>
   title: string
   description?: string
-  accent?: React.ReactNode
 }) {
   const Icon = props.icon
   return (
@@ -357,9 +256,6 @@ function SectionHeader(props: {
           )}
         </div>
       </div>
-      {props.accent && (
-        <div className='shrink-0 text-xs font-medium'>{props.accent}</div>
-      )}
     </div>
   )
 }

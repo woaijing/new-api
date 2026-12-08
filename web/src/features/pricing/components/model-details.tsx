@@ -18,14 +18,14 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useNavigate, useParams, useSearch } from '@tanstack/react-router'
 import { ArrowLeft, CalendarClock, Sparkles } from 'lucide-react'
-import { useId, useMemo } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { CopyButton } from '@/components/copy-button'
 import { StaticDataTable } from '@/components/data-table'
 import { sideDrawerContentClassName } from '@/components/drawer-layout'
-import { GroupBadge } from '@/components/group-badge'
 import { PublicLayout } from '@/components/layout'
+import { Badge } from '@/components/ui/badge'
 import { Button, buttonVariants } from '@/components/ui/button'
 import {
   Sheet,
@@ -41,12 +41,14 @@ import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 import { getLobeIcon } from '@/lib/lobe-icon'
 import { cn } from '@/lib/utils'
+import { useAuthStore } from '@/stores/auth-store'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import { DEFAULT_TOKEN_UNIT } from '../constants'
 import { useBillingTime } from '../hooks/use-billing-time'
 import { usePricingData } from '../hooks/use-pricing-data'
 import { usePruneModelComparison } from '../hooks/use-prune-model-comparison'
+import { useSupplierPreference } from '../hooks/use-supplier-preference'
 import type { ParsedTaskTier, ParsedTier } from '../lib/billing-expr'
 import { formatBillingCondition } from '../lib/billing-expression/condition-display'
 import { getTierCachePricingMode } from '../lib/cache-pricing'
@@ -77,6 +79,7 @@ import {
   withPluginPricing,
 } from '../lib/plugin-pricing'
 import { formatFixedPrice, formatGroupPrice } from '../lib/price'
+import { getSupplierPrice, sortSuppliers } from '../lib/suppliers'
 import {
   evaluateTaskUsageExamples,
   getTaskEnumFields,
@@ -102,6 +105,7 @@ import { ModelCompareBar } from './model-compare-bar'
 import { ModelDetailsApi } from './model-details-api'
 import { ModelDetailsAvailability } from './model-details-availability'
 import { ModelDetailsPerformance } from './model-details-performance'
+import { SupplierIdentity } from './supplier-identity'
 import { SupplierPanel } from './supplier-panel'
 
 // ----------------------------------------------------------------------------
@@ -333,47 +337,42 @@ export function ModelDetailsCapabilities(props: { model: PricingModel }) {
   const maxOutput = model.max_output_tokens ?? 0
 
   return (
-    <>
-      <SectionTitle>{t('Capabilities')}</SectionTitle>
-      <div className='grid gap-2 overflow-hidden rounded-lg border sm:grid-cols-2'>
-        {contextLength > 0 && (
-          <CatalogInfoCell label={t('Context length')}>
-            <CatalogTextValue>
-              {formatNumber(contextLength, locale)}
-            </CatalogTextValue>
-          </CatalogInfoCell>
-        )}
-        {maxOutput > 0 && (
-          <CatalogInfoCell label={t('Max output')}>
-            <CatalogTextValue>
-              {formatNumber(maxOutput, locale)}
-            </CatalogTextValue>
-          </CatalogInfoCell>
-        )}
-        {inputModalities.length > 0 && (
-          <CatalogInfoCell label={t('Input modalities')}>
-            <ModalityLabels items={inputModalities} />
-          </CatalogInfoCell>
-        )}
-        {outputModalities.length > 0 && (
-          <CatalogInfoCell label={t('Output modalities')}>
-            <ModalityLabels items={outputModalities} />
-          </CatalogInfoCell>
-        )}
-        {capabilities.length > 0 && (
-          <div className='p-3 sm:col-span-2'>
-            <CatalogPillList
-              items={capabilities.map((capability) =>
-                t(
-                  CAPABILITY_LABEL_KEYS[capability as ModelCapability] ??
-                    capability
-                )
-              )}
-            />
-          </div>
-        )}
-      </div>
-    </>
+    <div className='grid gap-2 overflow-hidden rounded-lg border sm:grid-cols-2'>
+      {contextLength > 0 && (
+        <CatalogInfoCell label={t('Context length')}>
+          <CatalogTextValue>
+            {formatNumber(contextLength, locale)}
+          </CatalogTextValue>
+        </CatalogInfoCell>
+      )}
+      {maxOutput > 0 && (
+        <CatalogInfoCell label={t('Max output')}>
+          <CatalogTextValue>{formatNumber(maxOutput, locale)}</CatalogTextValue>
+        </CatalogInfoCell>
+      )}
+      {inputModalities.length > 0 && (
+        <CatalogInfoCell label={t('Input modalities')}>
+          <ModalityLabels items={inputModalities} />
+        </CatalogInfoCell>
+      )}
+      {outputModalities.length > 0 && (
+        <CatalogInfoCell label={t('Output modalities')}>
+          <ModalityLabels items={outputModalities} />
+        </CatalogInfoCell>
+      )}
+      {capabilities.length > 0 && (
+        <div className='p-3 sm:col-span-2'>
+          <CatalogPillList
+            items={capabilities.map((capability) =>
+              t(
+                CAPABILITY_LABEL_KEYS[capability as ModelCapability] ??
+                  capability
+              )
+            )}
+          />
+        </div>
+      )}
+    </div>
   )
 }
 
@@ -765,29 +764,32 @@ function PriceSection(props: {
 // Auto group chain (used inside group pricing section)
 // ----------------------------------------------------------------------------
 
-function AutoGroupChain(props: { model: PricingModel; autoGroups: string[] }) {
-  const { t } = useTranslation()
-  const modelEnableGroups = Array.isArray(props.model.enable_groups)
-    ? props.model.enable_groups
-    : []
-  const autoChain = props.autoGroups.filter((g) =>
-    modelEnableGroups.includes(g)
-  )
-
-  if (autoChain.length === 0) return null
+function DefaultSupplierOrder(props: {
+  model: PricingModel
+  autoGroups: string[]
+}) {
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const signedIn = useAuthStore((state) => Boolean(state.auth.user))
+  const suppliers = props.autoGroups.flatMap((group) => {
+    const supplier = props.model.suppliers?.find((item) => item.group === group)
+    return supplier ? [supplier] : []
+  })
+  if (!signedIn || suppliers.length === 0) return null
 
   return (
-    <div className='text-muted-foreground mb-3 flex flex-wrap items-center gap-1 text-xs'>
-      <span className='font-medium'>{t('Auto Group Chain')}</span>
-      <span className='text-muted-foreground/40'>→</span>
-      {autoChain.map((g, idx) => (
-        <span key={g} className='flex items-center gap-1'>
-          <GroupBadge group={g} size='sm' />
-          {idx < autoChain.length - 1 && (
-            <span className='text-muted-foreground/40'>→</span>
-          )}
-        </span>
-      ))}
+    <div className='space-y-2 text-sm'>
+      <h3 className='font-medium'>{t('Your default supplier order')}</h3>
+      <ol className='flex flex-wrap gap-2'>
+        {suppliers.map((supplier, index) => (
+          <li key={supplier.group}>
+            <Badge variant='outline'>
+              {formatNumber(index + 1, locale)}.{' '}
+              <SupplierIdentity supplier={supplier} />
+            </Badge>
+          </li>
+        ))}
+      </ol>
     </div>
   )
 }
@@ -861,7 +863,7 @@ function GroupPricingSection(props: GroupPricingSectionProps) {
   const ordinary = props.model.ordinary_pricing
   return (
     <section>
-      <SectionTitle>{t('Pricing by Group')}</SectionTitle>
+      <SectionTitle>{t('Pricing by supplier')}</SectionTitle>
       <Tabs
         key={props.model.model_name}
         defaultValue={ordinary ? ORDINARY_PRICING_TAB : variants[0].plugin_key}
@@ -930,14 +932,22 @@ function ProviderGroupPricingSection(
   const { t, i18n } = useTranslation()
   const showRechargePrice = props.showRechargePrice ?? false
 
+  const suppliers = props.model.suppliers ?? []
   const availableGroups =
     props.model.suppliers?.map(({ group }) => group) ??
     getAvailableGroups(props.model, props.usableGroup)
   const ratios = props.model.suppliers
-    ? Object.fromEntries(
-        props.model.suppliers.map(({ group, ratio }) => [group, ratio])
-      )
+    ? Object.fromEntries(suppliers.map(({ group, ratio }) => [group, ratio]))
     : props.groupRatio
+  const supplierLabel = (group: string) => {
+    const supplier = suppliers.find((item) => item.group === group)
+    if (!supplier) return null
+    return (
+      <Badge variant='outline'>
+        <SupplierIdentity supplier={supplier} />
+      </Badge>
+    )
+  }
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
 
   const isTokenBased = isTokenBasedModel(props.model)
@@ -970,12 +980,10 @@ function ProviderGroupPricingSection(
     return (
       <section>
         {!props.hideTitle && (
-          <SectionTitle>{t('Pricing by Group')}</SectionTitle>
+          <SectionTitle>{t('Pricing by supplier')}</SectionTitle>
         )}
         <p className='text-muted-foreground text-sm'>
-          {t(
-            'This model is not available in any group, or no group pricing information is configured.'
-          )}
+          {t('No suppliers available')}
         </p>
       </section>
     )
@@ -1001,7 +1009,7 @@ function ProviderGroupPricingSection(
       return (
         <section>
           {!props.hideTitle && (
-            <SectionTitle>{t('Pricing by Group')}</SectionTitle>
+            <SectionTitle>{t('Pricing by supplier')}</SectionTitle>
           )}
           <div className='rounded-lg border border-amber-200/70 bg-amber-50/70 p-3 dark:border-amber-500/20 dark:bg-amber-500/10'>
             <div className='text-sm font-medium text-amber-800 dark:text-amber-200'>
@@ -1063,7 +1071,7 @@ function ProviderGroupPricingSection(
     return (
       <section>
         {!props.hideTitle && (
-          <SectionTitle>{t('Pricing by Group')}</SectionTitle>
+          <SectionTitle>{t('Pricing by supplier')}</SectionTitle>
         )}
         <div className='space-y-3'>
           {availableGroups.map((group) => {
@@ -1075,7 +1083,7 @@ function ProviderGroupPricingSection(
             return (
               <div key={group} className='overflow-hidden rounded-lg border'>
                 <div className='bg-muted/20 flex items-center justify-between gap-3 border-b px-3 py-2'>
-                  <GroupBadge group={group} size='sm' />
+                  {supplierLabel(group)}
                   <span className='text-muted-foreground font-mono text-xs'>
                     {formatNumber(ratio, locale)}×
                   </span>
@@ -1221,7 +1229,7 @@ function ProviderGroupPricingSection(
     return (
       <section>
         {!props.hideTitle && (
-          <SectionTitle>{t('Pricing by Group')}</SectionTitle>
+          <SectionTitle>{t('Pricing by supplier')}</SectionTitle>
         )}
         <UnconfiguredTaskPricingNotice model={props.model} />
       </section>
@@ -1251,7 +1259,9 @@ function ProviderGroupPricingSection(
 
   return (
     <section>
-      {!props.hideTitle && <SectionTitle>{t('Pricing by Group')}</SectionTitle>}
+      {!props.hideTitle && (
+        <SectionTitle>{t('Pricing by supplier')}</SectionTitle>
+      )}
       <StaticDataTable
         className='-mx-4 rounded-none border-0 sm:mx-0'
         tableClassName='text-sm'
@@ -1261,10 +1271,10 @@ function ProviderGroupPricingSection(
         columns={[
           {
             id: 'group',
-            header: t('Group'),
+            header: t('Supplier'),
             className: thClass,
             cellClassName: 'py-2.5',
-            cell: (group) => <GroupBadge group={group} size='sm' />,
+            cell: (group) => supplierLabel(group),
           },
           {
             id: 'ratio',
@@ -1332,6 +1342,103 @@ export interface ModelDetailsContentProps {
   showRechargePrice?: boolean
 }
 
+function DetailSectionHeading(props: { title: string; description: string }) {
+  return (
+    <header className='space-y-1'>
+      <h2 className='text-lg font-semibold'>{props.title}</h2>
+      <p className='text-muted-foreground text-sm'>{props.description}</p>
+    </header>
+  )
+}
+
+function ModelHeadlineStats(props: ModelDetailsContentProps) {
+  const { t, i18n } = useTranslation()
+  useSystemConfigStore((state) => state.config.currency)
+  const billingTime = useBillingTime(props.model.billing_expr)
+  const preference = useSupplierPreference(
+    props.model.model_name,
+    Boolean(props.model.suppliers?.length)
+  )
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const suppliers = props.model.suppliers ?? []
+  const enabled = suppliers.filter((supplier) =>
+    preference.isEnabled(supplier.group)
+  )
+  const options = {
+    ...props,
+    now: billingTime === undefined ? undefined : new Date(billingTime),
+  }
+  const unit = props.tokenUnit === 'K' ? '1K' : '1M'
+  const cards: { label: string; value: React.ReactNode }[] = []
+  const input = getSupplierPrice(props.model, options, 'input')
+  const output = getSupplierPrice(props.model, options, 'output')
+  for (const { price, label } of [
+    { price: input, label: t('Lowest input price') },
+    { price: output, label: t('Lowest output price') },
+    {
+      price:
+        input || output ? undefined : getSupplierPrice(props.model, options),
+      label: t('Lowest price'),
+    },
+  ]) {
+    if (!price) continue
+    const cheapest = sortSuppliers(enabled, {}, price.value, 'price', false)[0]
+    if (!cheapest) continue
+    const billingUnit = price.scaleTokenUnit
+      ? t('{{unit}} tokens', { unit })
+      : taskUsageUnitLabel(
+          price,
+          i18n.language,
+          price.unitKey ? t(price.unitKey) : ''
+        )
+    const amount = price.format(cheapest)
+    cards.push({
+      label,
+      value: billingUnit
+        ? t('{{price}} / {{billingUnit}}', { price: amount, billingUnit })
+        : amount,
+    })
+  }
+  cards.push({
+    label: t('Suppliers'),
+    value: formatNumber(suppliers.length, locale),
+  })
+  if (props.model.context_length) {
+    cards.push({
+      label: t('Context length'),
+      value: formatNumber(props.model.context_length, locale),
+    })
+  }
+  const modalities = [
+    ...new Set([
+      ...normalizeCatalogItems(props.model.input_modalities),
+      ...normalizeCatalogItems(props.model.output_modalities),
+    ]),
+  ]
+  if (modalities.length) {
+    cards.push({
+      label: t('Modalities'),
+      value: <ModalityLabels items={modalities} />,
+    })
+  }
+
+  return (
+    <dl className='grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-5'>
+      {cards.map(({ label, value }) => (
+        <div
+          key={label}
+          className='bg-card min-w-0 space-y-1 rounded-lg border p-3'
+        >
+          <dt className='text-muted-foreground text-xs'>{label}</dt>
+          <dd className='text-sm font-semibold break-words tabular-nums'>
+            {value}
+          </dd>
+        </div>
+      ))}
+    </dl>
+  )
+}
+
 export function ModelDetailsContent(props: ModelDetailsContentProps) {
   const { t } = useTranslation()
   const showRechargePrice = props.showRechargePrice ?? false
@@ -1353,35 +1460,79 @@ export function ModelDetailsContent(props: ModelDetailsContentProps) {
     taskTiers.length === 0
   const showGroupPrices =
     !props.model.suppliers ||
-    (props.model.suppliers.length > 0 &&
-      (isDynamic || Boolean(props.model.billing_plugin_variants?.length)))
+    Boolean(props.model.billing_plugin_variants?.length) ||
+    (Boolean(props.model.suppliers.length) && isDynamic)
 
   const id = useId()
   const showCapabilities = hasModelCapabilities(props.model)
+  const nav = useRef<HTMLElement>(null)
+  const [activeSection, setActiveSection] = useState(
+    props.model.suppliers ? 'suppliers' : 'pricing'
+  )
   const sections = [
     ...(props.model.suppliers
       ? [{ key: 'suppliers', label: t('Suppliers') }]
       : []),
+    { key: 'pricing', label: t('Pricing') },
     ...(showCapabilities
       ? [{ key: 'capabilities', label: t('Capabilities') }]
       : []),
-    { key: 'pricing', label: t('Pricing') },
     { key: 'performance', label: t('Performance') },
     { key: 'availability', label: t('Last 30 days uptime') },
     { key: 'quick-start', label: t('Quick start') },
   ]
 
+  useEffect(() => {
+    const navigation = nav.current
+    if (!navigation) return
+    const updateActiveSection = () => {
+      const bottom = navigation.getBoundingClientRect().bottom + 16
+      let current =
+        navigation.querySelector('a')?.hash.slice(id.length + 2) ?? 'pricing'
+      for (const link of navigation.querySelectorAll('a')) {
+        const section = document.querySelector(
+          `#${CSS.escape(link.hash.slice(1))}`
+        )
+        if (!section) continue
+        const rect = section.getBoundingClientRect()
+        if (rect.top <= bottom && rect.height > 0) {
+          current = section.id.slice(id.length + 1)
+        }
+      }
+      setActiveSection(current)
+    }
+    updateActiveSection()
+    window.addEventListener('scroll', updateActiveSection, {
+      capture: true,
+      passive: true,
+    })
+    window.addEventListener('resize', updateActiveSection)
+    return () => {
+      window.removeEventListener('scroll', updateActiveSection, true)
+      window.removeEventListener('resize', updateActiveSection)
+    }
+  }, [id, showCapabilities])
+
   return (
-    <div className='@container/details space-y-6'>
+    <div className='@container/details min-w-0 space-y-6'>
       <ModelHeader model={props.model} />
+      <ModelHeadlineStats {...props} />
+      <ModelBackendQuickStats model={props.model} />
       <nav
+        ref={nav}
         aria-label={t('Model details')}
-        className='flex flex-wrap gap-1 rounded-lg border p-1'
+        className='bg-background sticky top-16 z-10 flex flex-wrap gap-1 rounded-lg border p-1'
       >
         {sections.map((section) => (
           <a
             key={section.key}
-            className={buttonVariants({ variant: 'ghost', size: 'sm' })}
+            aria-current={
+              activeSection === section.key ? 'location' : undefined
+            }
+            className={buttonVariants({
+              variant: activeSection === section.key ? 'secondary' : 'ghost',
+              size: 'sm',
+            })}
             href={`#${id}-${section.key}`}
           >
             {section.label}
@@ -1390,35 +1541,31 @@ export function ModelDetailsContent(props: ModelDetailsContentProps) {
       </nav>
 
       {props.model.suppliers && (
-        <section id={`${id}-suppliers`} tabIndex={-1} className='scroll-mt-20'>
+        <section
+          id={`${id}-suppliers`}
+          tabIndex={-1}
+          className='scroll-mt-40 space-y-4'
+        >
           <SupplierPanel
             key={props.model.model_name}
             model={props.model}
-            options={{
-              priceRate: props.priceRate,
-              usdExchangeRate: props.usdExchangeRate,
-              tokenUnit: props.tokenUnit,
-              showRechargePrice,
-            }}
+            options={props}
+          />
+          <DefaultSupplierOrder
+            model={props.model}
+            autoGroups={props.autoGroups}
           />
         </section>
       )}
-      {showCapabilities && (
-        <section
-          id={`${id}-capabilities`}
-          tabIndex={-1}
-          className='scroll-mt-20'
-        >
-          <ModelDetailsCapabilities model={props.model} />
-        </section>
-      )}
-      <ModelBackendQuickStats model={props.model} />
       <section
         id={`${id}-pricing`}
         tabIndex={-1}
-        className='bg-card/60 scroll-mt-20 space-y-5 rounded-xl border p-4 shadow-sm'
+        className='scroll-mt-40 space-y-4'
       >
-        <SectionTitle>{t('Pricing')}</SectionTitle>
+        <DetailSectionHeading
+          title={t('Pricing')}
+          description={t('Rates by billing unit')}
+        />
         {showBasePrices && (
           <PriceSection
             model={baseModel}
@@ -1440,7 +1587,6 @@ export function ModelDetailsContent(props: ModelDetailsContentProps) {
             }}
           />
         )}
-        <AutoGroupChain model={props.model} autoGroups={props.autoGroups} />
         {showGroupPrices && (
           <GroupPricingSection
             model={props.model}
@@ -1454,23 +1600,57 @@ export function ModelDetailsContent(props: ModelDetailsContentProps) {
         )}
       </section>
 
-      <ModelBackendProviderSection model={props.model} />
+      {showCapabilities && (
+        <section
+          id={`${id}-capabilities`}
+          tabIndex={-1}
+          className='scroll-mt-40 space-y-4'
+        >
+          <DetailSectionHeading
+            title={t('Capabilities')}
+            description={t('Model inputs, outputs, and supported features')}
+          />
+          <ModelDetailsCapabilities model={props.model} />
+          <ModelBackendProviderSection model={props.model} />
+        </section>
+      )}
 
-      <section id={`${id}-performance`} tabIndex={-1} className='scroll-mt-20'>
-        <SectionTitle>{t('Performance')}</SectionTitle>
+      <section
+        id={`${id}-performance`}
+        tabIndex={-1}
+        className='scroll-mt-40 space-y-4'
+      >
+        <DetailSectionHeading
+          title={t('Performance')}
+          description={t('Observed speed and reliability across suppliers')}
+        />
         <ModelDetailsPerformance model={props.model} />
       </section>
 
-      <section id={`${id}-availability`} tabIndex={-1} className='scroll-mt-20'>
-        <SectionTitle>{t('Last 30 days uptime')}</SectionTitle>
+      <section
+        id={`${id}-availability`}
+        tabIndex={-1}
+        className='scroll-mt-40 space-y-4'
+      >
+        <DetailSectionHeading
+          title={t('Last 30 days uptime')}
+          description={t('Daily availability for the model and its suppliers')}
+        />
         <ModelDetailsAvailability
           key={props.model.model_name}
           model={props.model}
         />
       </section>
 
-      <section id={`${id}-quick-start`} tabIndex={-1} className='scroll-mt-20'>
-        <SectionTitle>{t('Quick start')}</SectionTitle>
+      <section
+        id={`${id}-quick-start`}
+        tabIndex={-1}
+        className='scroll-mt-40 space-y-4'
+      >
+        <DetailSectionHeading
+          title={t('Quick start')}
+          description={t('Use an API key to call this model')}
+        />
         <ModelDetailsApi model={props.model} endpointMap={props.endpointMap} />
       </section>
     </div>
@@ -1586,8 +1766,8 @@ export function ModelDetails() {
   }
 
   return (
-    <PublicLayout>
-      <div className='mx-auto max-w-5xl px-4 sm:px-6'>
+    <PublicLayout showMainContainer={false}>
+      <main className='mx-auto max-w-[1800px] px-3 pt-20 pb-8 sm:px-6 xl:px-8'>
         <Button
           variant='ghost'
           size='sm'
@@ -1614,7 +1794,7 @@ export function ModelDetails() {
             >) || {}
           }
         />
-      </div>
+      </main>
       <ModelCompareBar
         tokenUnit={tokenUnit}
         rechargePrice={search.rechargePrice}
