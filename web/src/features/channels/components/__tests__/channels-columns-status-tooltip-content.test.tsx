@@ -26,16 +26,25 @@ import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { expect, test } from 'vitest'
 
+import type { TagRow } from '../../lib/channel-utils'
 import { channelSchema, type Channel } from '../../types'
+import { ChannelCard } from '../channel-card'
 import { useChannelsColumns } from '../channels-columns'
 import { ChannelsProvider } from '../channels-provider'
 
-function ExampleChannelCell(props: { channel: Channel; column?: string }) {
+function ExampleChannelCell(props: {
+  channel: Channel
+  column?: string
+  card?: boolean
+}) {
   const table = useReactTable({
     data: [props.channel],
     columns: useChannelsColumns({ enableSelection: false }),
     getCoreRowModel: getCoreRowModel(),
   })
+  if (props.card) {
+    return <ChannelCard row={table.getRowModel().rows[0]} isSelected={false} />
+  }
   const cell = table
     .getRowModel()
     .rows[0]?.getAllCells()
@@ -102,4 +111,31 @@ test('shows the owner and site-disabled status for a supplier channel', () => {
 
   expect(screen.getByText('Example supplier')).toBeVisible()
   expect(screen.getByText('Disabled by site admin')).toBeVisible()
+})
+
+test('tag cards let long names and channel counts wrap', () => {
+  const tag = 'A-very-long-tag-without-spaces-for-the-channel-card'
+  const channel = channelSchema.parse({
+    id: 1,
+    type: 1,
+    key: '',
+    name: 'Tagged channel',
+    status: 1,
+    created_time: 1,
+    test_time: 0,
+    response_time: 0,
+    balance_updated_time: 0,
+  })
+  const aggregate: TagRow = { ...channel, tag, children: [channel] }
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ChannelsProvider>
+        <ExampleChannelCell channel={aggregate} card />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+
+  expect(screen.getByText(`Tag: ${tag}`)).toHaveClass('wrap-anywhere')
+  expect(screen.getByText('Channels: 1')).toHaveClass('whitespace-normal')
+  expect(screen.getByText('Active (1)')).toBeVisible()
 })

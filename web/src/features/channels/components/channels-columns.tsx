@@ -52,7 +52,7 @@ import {
   formatQuotaWithCurrency,
   getCurrencyLabel,
 } from '@/lib/currency'
-import { formatTimestampToDate } from '@/lib/format'
+import { formatNumber, formatTimestampToDate } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import {
   createServerError,
@@ -760,7 +760,7 @@ export function useChannelsColumns(
                 <Button
                   variant='ghost'
                   size='sm'
-                  className='h-6 w-6 p-0'
+                  className='h-6 w-6 shrink-0 p-0'
                   onClick={row.getToggleExpandedHandler()}
                 >
                   {row.getIsExpanded() ? (
@@ -769,14 +769,20 @@ export function useChannelsColumns(
                     <ChevronRight className='h-4 w-4' />
                   )}
                 </Button>
-                <div className='flex items-center gap-1.5'>
-                  <span className='font-semibold'>Tag：{tag}</span>
+                <div className='flex min-w-0 flex-wrap items-center gap-1.5'>
+                  <span className='font-semibold wrap-anywhere'>
+                    {t('Tag: {{tag}}', { tag })}
+                  </span>
                   <StatusBadge
-                    label={`${childrenCount} channels`}
                     variant='blue'
                     size='sm'
                     copyable={false}
-                  />
+                    className='h-auto whitespace-normal'
+                  >
+                    {t('Channels: {{total}}', {
+                      total: formatNumber(childrenCount, locale),
+                    })}
+                  </StatusBadge>
                 </div>
               </div>
             )
@@ -1033,7 +1039,9 @@ export function useChannelsColumns(
             if (hasEnabled) {
               return (
                 <StatusBadge
-                  label={`Active (${childrenCount})`}
+                  label={t('Active ({{total}})', {
+                    total: formatNumber(childrenCount, locale),
+                  })}
                   variant='success'
                   size='sm'
                   copyable={false}
@@ -1043,7 +1051,9 @@ export function useChannelsColumns(
             } else {
               return (
                 <StatusBadge
-                  label={`Inactive (${childrenCount})`}
+                  label={t('Inactive ({{total}})', {
+                    total: formatNumber(childrenCount, locale),
+                  })}
                   variant='neutral'
                   size='sm'
                   copyable={false}

@@ -108,6 +108,8 @@ function ChannelCardComponent({
           </div>
         </div>
 
+        {isTagRow && <div className='min-w-0 text-sm'>{nameCell}</div>}
+
         {/* Both rows share their columns: identity/balance on the left,
           priority/response and weight/last tested on the right. */}
         <StatusBadgeTypeContext.Provider value='text'>
@@ -118,7 +120,7 @@ function ChannelCardComponent({
                   #{sensitiveVisible ? row.original.id : SENSITIVE_MASK}
                 </div>
               )}
-              {nameCell}
+              {!isTagRow && nameCell}
               {supplierCell && (
                 <div className='mt-1 min-w-0 text-xs'>
                   <div className={labelClass}>{t('Owning supplier')}</div>

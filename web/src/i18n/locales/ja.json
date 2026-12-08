@@ -8113,6 +8113,15 @@
     "Availability": "可用性",
     "Latency trend": "レイテンシーの推移",
     "Lowest price": "最低料金",
-    "Speed": "速度"
+    "Speed": "速度",
+    "{{provider}} (Disabled by the site)": "{{provider}}（サイトで無効化済み）",
+    "Active ({{total}})": "有効（{{total}}）",
+    "API channel": "件のチャネル",
+    "API channels": "件のチャネル",
+    "Channels: {{total}}": "チャネル数：{{total}}",
+    "Inactive ({{total}})": "無効（{{total}}）",
+    "Supplier channel type is not enabled by the site": "このサプライヤーチャネルタイプはサイトで有効になっていません",
+    "Tag: {{tag}}": "タグ：{{tag}}",
+    "The site has disabled this channel type. The channel still runs, but changes cannot be saved. Contact the site administrator or choose another type to make changes.": "このチャネルタイプはサイトで無効になっています。チャネルは引き続き稼働しますが、変更は保存できません。変更するには、サイト管理者に連絡するか、別のタイプを選択してください。"
   }
 }

@@ -8113,6 +8113,15 @@
     "Availability": "Availability",
     "Latency trend": "Latency trend",
     "Lowest price": "Lowest price",
-    "Speed": "Speed"
+    "Speed": "Speed",
+    "{{provider}} (Disabled by the site)": "{{provider}} (Disabled by the site)",
+    "Active ({{total}})": "Active ({{total}})",
+    "API channel": "API channel",
+    "API channels": "API channels",
+    "Channels: {{total}}": "Channels: {{total}}",
+    "Inactive ({{total}})": "Inactive ({{total}})",
+    "Supplier channel type is not enabled by the site": "Supplier channel type is not enabled by the site",
+    "Tag: {{tag}}": "Tag: {{tag}}",
+    "The site has disabled this channel type. The channel still runs, but changes cannot be saved. Contact the site administrator or choose another type to make changes.": "The site has disabled this channel type. The channel still runs, but changes cannot be saved. Contact the site administrator or choose another type to make changes."
   }
 }

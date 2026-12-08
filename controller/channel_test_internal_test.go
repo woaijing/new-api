@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -17,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -492,4 +495,76 @@ func TestTestAllChannelsRejectsExistingActiveTask(t *testing.T) {
 	require.Equal(t, http.StatusConflict, recorder.Code)
 	require.Contains(t, recorder.Body.String(), existing.TaskID)
 	require.Contains(t, recorder.Body.String(), "A channel test task is already running or queued")
+}
+
+func TestManualChannelTestRedactsUpstreamErrors(t *testing.T) {
+	if dsn := os.Getenv("TEST_POSTGRES_DSN"); dsn != "" {
+		t.Setenv("TEST_CHANNEL_SQL_DSN", dsn)
+	}
+	userID := setupChannelCreateTest(t)
+	service.InitHttpClient()
+	previousRatios := ratio_setting.ModelRatio2JSONString()
+	t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(previousRatios)) })
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"gpt-4o-mini":1}`))
+	const first = "synthetic-test-primary"
+	const second = "synthetic-test-primary-longer"
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"JSON error", `{"error":{"message":"echo ` + first + " and " + second + `","code":"` + second + `"}}`},
+		{"plain text error", "echo " + first + " and " + second},
+		{"JSON without a message", `{"detail":"echo ` + first + " and " + second + `"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusBadGateway)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(upstream.Close)
+			channel := model.Channel{
+				Name: "T57 test channel", Type: constant.ChannelTypeOpenAI,
+				Key: first + "\n" + second, BaseURL: &upstream.URL, Models: "gpt-4o-mini",
+				Group: "default", ChannelInfo: model.ChannelInfo{
+					IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModeRandom,
+				},
+			}
+			require.NoError(t, model.DB.Create(&channel).Error)
+			t.Cleanup(func() { require.NoError(t, model.DB.Delete(&channel).Error) })
+
+			var logs bytes.Buffer
+			common.LogWriterMu.Lock()
+			oldWriter := gin.DefaultErrorWriter
+			gin.DefaultErrorWriter = &logs
+			common.LogWriterMu.Unlock()
+			t.Cleanup(func() {
+				common.LogWriterMu.Lock()
+				gin.DefaultErrorWriter = oldWriter
+				common.LogWriterMu.Unlock()
+			})
+
+			router := gin.New()
+			router.GET("/api/channel/test/:id", func(c *gin.Context) {
+				c.Set("id", userID)
+				TestChannel(c)
+			})
+			response := httptest.NewRecorder()
+			url := fmt.Sprintf("/api/channel/test/%d?model=gpt-4o-mini", channel.Id)
+			router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, url, nil))
+			require.Equal(t, http.StatusOK, response.Code)
+			var result struct {
+				Success bool   `json:"success"`
+				Message string `json:"message"`
+			}
+			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+			assert.False(t, result.Success)
+			assert.False(t, strings.Contains(response.Body.String(), first), "upstream key appeared in response JSON")
+			assert.Contains(t, logs.String(), "channel test bad response:")
+			for _, output := range []string{result.Message, logs.String()} {
+				assert.Contains(t, output, "echo [REDACTED] and [REDACTED]")
+				assert.False(t, strings.Contains(output, first), "upstream key appeared in output")
+			}
+		})
+	}
 }

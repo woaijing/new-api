@@ -161,19 +161,34 @@ describe('supplier channel editor', () => {
 
   function openEditor(
     existing?: Channel,
-    policy?: { maxKeys?: number; allowHTTP?: boolean }
+    policy?: { maxKeys?: number; allowHTTP?: boolean },
+    types = providers
   ) {
     return render(
       <ChannelEditor
         channel={existing}
         {...policy}
-        types={providers}
+        types={types}
         disabled={false}
         onSaved={() => undefined}
       />,
       { wrapper: Wrapper }
     )
   }
+
+  it('identifies the closed provider and allows switching to an open type', () => {
+    openEditor(channel, undefined, providers.slice(1))
+    const provider = screen.getByLabelText('Provider')
+    expect(provider).toHaveDisplayValue('OpenAI (Disabled by the site)')
+    expect(
+      screen.getByRole('option', { name: 'OpenAI (Disabled by the site)' })
+    ).toBeDisabled()
+    expect(screen.getByRole('alert')).toHaveTextContent(/channel still runs/i)
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+    fireEvent.change(provider, { target: { value: '14' } })
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled()
+  })
 
   it('prefills the provider base URL until the user edits it', () => {
     openEditor()
@@ -287,8 +302,11 @@ describe('supplier channel editor', () => {
     })
     fireEvent.click(screen.getByRole('button', { name: 'Fetch Models' }))
     const model = await screen.findByRole('checkbox', { name: 'preview-model' })
+    const saveModels = screen.getByRole('button', { name: 'Save Models' })
+    expect(saveModels).toBeDisabled()
     fireEvent.click(model)
-    fireEvent.click(screen.getByRole('button', { name: 'Save Models' }))
+    expect(saveModels).toBeEnabled()
+    fireEvent.click(saveModels)
     expect(
       within(screen.getByLabelText('Default Test Model')).getByRole('option', {
         name: 'preview-model',
@@ -410,14 +428,6 @@ describe('supplier channel editor', () => {
         })
       )
     )
-  })
-
-  it('blocks saving an existing provider that has been closed', () => {
-    openEditor({ ...channel, type: 43 })
-    expect(
-      screen.getByRole('option', { name: 'Unavailable (#43)' })
-    ).toBeDisabled()
-    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
   })
 
   it('adds models copied as a batch and supports adding one more model with the keyboard', async () => {

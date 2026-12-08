@@ -19,12 +19,15 @@ For commercial licensing, please contact support@quantumnous.com
 package controller
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -115,4 +118,44 @@ func TestSupplierChannelTypesPostgreSQL(t *testing.T) {
 			assert.NotContains(t, response.Data, "exempt_hosts")
 		})
 	}
+
+	t.Run("closed type rejects create and edit with a specific message", func(t *testing.T) {
+		require.NoError(t, tx.AutoMigrate(&model.Supplier{}, &model.Channel{}))
+		group := "t57-closed-type"
+		supplier := model.Supplier{UserID: 57001, Status: model.SupplierActive, GroupName: &group}
+		require.NoError(t, tx.Create(&supplier).Error)
+		baseURL := "https://api.openai.com"
+		channel := model.Channel{
+			SupplierID: &supplier.ID, Type: 1, Name: "Existing OpenAI", BaseURL: &baseURL,
+			Key: "fixture-key", Models: "test-model", Group: group, Status: common.ChannelStatusEnabled,
+		}
+		require.NoError(t, tx.Create(&channel).Error)
+		require.NoError(t, model.UpdateOption(model.SupplierChannelPolicyOption, `{"types":[14]}`))
+		require.Equal(t, []int{14}, model.GetSupplierChannelPolicy().Types)
+
+		save := func(c *gin.Context) {
+			c.Set("supplier_identity", middleware.SupplierIdentity{ID: supplier.ID})
+			SaveSupplierChannel(c)
+		}
+		r.POST("/api/supplier/channels", save)
+		r.PUT("/api/supplier/channels/:id", save)
+		for _, request := range []struct {
+			method string
+			path   string
+			body   string
+		}{
+			{http.MethodPost, "/api/supplier/channels", `{"type":1,"name":"New","base_url":"https://api.openai.com","key":"fixture-key","models":"test-model"}`},
+			{http.MethodPut, fmt.Sprintf("/api/supplier/channels/%d", channel.Id), `{"name":"Edited"}`},
+		} {
+			response := httptest.NewRecorder()
+			r.ServeHTTP(response, httptest.NewRequest(request.method, request.path, strings.NewReader(request.body)))
+			require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+			assert.JSONEq(t, `{"success":false,"code":"SUPPLIER_INVALID","message":"Supplier channel type is not enabled by the site","message_key":"Supplier channel type is not enabled by the site"}`, response.Body.String(), "%s %s", request.method, request.path)
+		}
+		var saved model.Channel
+		require.NoError(t, tx.First(&saved, channel.Id).Error)
+		assert.Equal(t, channel.Name, saved.Name)
+		assert.Equal(t, channel.Status, saved.Status)
+	})
+
 }

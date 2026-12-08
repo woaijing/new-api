@@ -25,6 +25,7 @@ import {
   sideDrawerFooterClassName,
   sideDrawerFormClassName,
 } from '@/components/drawer-layout'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { Form } from '@/components/ui/form'
 import { Label } from '@/components/ui/label'
@@ -32,6 +33,7 @@ import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { FetchModelsDialog } from '@/features/channels/components/dialogs/fetch-models-dialog'
 import { ChannelTimeoutFields } from '@/features/channels/components/drawers/sections/channel-timeout-fields'
 import { ModelMappingEditor } from '@/features/channels/components/model-mapping-editor'
+import { CHANNEL_TYPE_OPTIONS } from '@/features/channels/constants'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
@@ -102,6 +104,10 @@ export function ChannelEditor(props: {
   const models = supplierModels(fields.models)
   const keyCount = keys.length || channel?.key_count || 0
   const typeAllowed = props.types.some((type) => type.type === fields.type)
+  const typeClosed = Boolean(channel && !typeAllowed)
+  const closedTypeName = typeClosed
+    ? CHANNEL_TYPE_OPTIONS.find((type) => type.value === fields.type)?.label
+    : undefined
   const baseURL = fields.base_url.trim().replace(/\/+$/, '')
   const requiresTest =
     channel &&
@@ -207,11 +213,23 @@ export function ChannelEditor(props: {
           disabled={disabled}
           className={sideDrawerFormClassName('gap-4')}
         >
+          {typeClosed && (
+            <Alert variant='destructive' id={`${id}-provider-policy`}>
+              <AlertDescription>
+                {t(
+                  'The site has disabled this channel type. The channel still runs, but changes cannot be saved. Contact the site administrator or choose another type to make changes.'
+                )}
+              </AlertDescription>
+            </Alert>
+          )}
           <div className='space-y-2'>
             <Label htmlFor={`${id}-provider`}>{t('Provider')}</Label>
             <NativeSelect
               id={`${id}-provider`}
               value={fields.type}
+              aria-describedby={
+                typeClosed ? `${id}-provider-policy` : undefined
+              }
               required
               onChange={(event) => {
                 const type = props.types.find(
@@ -228,7 +246,13 @@ export function ChannelEditor(props: {
             >
               {!typeAllowed && (
                 <NativeSelectOption value={fields.type} disabled>
-                  {t('Unavailable')} {channel ? `(#${channel.type})` : ''}
+                  {typeClosed
+                    ? t('{{provider}} (Disabled by the site)', {
+                        provider: closedTypeName
+                          ? t(closedTypeName)
+                          : `#${fields.type}`,
+                      })
+                    : t('Unavailable')}
                 </NativeSelectOption>
               )}
               {props.types.map((type) => (
