@@ -46,6 +46,12 @@ export type Page<T> = {
 }
 export type Items<T> = { items: T[] | null }
 
+export type SupplierChannelType = {
+  type: number
+  name: string
+  base_url: string
+}
+
 export type Channel = {
   id: number
   name: string
@@ -55,6 +61,10 @@ export type Channel = {
   base_url: string
   models: string
   model_mapping: string
+  key_count: number
+  multi_key_mode: 'random' | 'polling' | ''
+  test_model: string
+  remark: string
   response_header_timeout: number
   attempt_timeout: number
   priority: number
