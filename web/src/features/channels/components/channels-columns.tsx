@@ -216,7 +216,6 @@ function TagPriorityCell({ channel }: { channel: TagRow }) {
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [pendingValue, setPendingValue] = useState<number | null>(null)
   const tag = channel.tag || ''
-  const channelCount = channel.children?.length || 0
 
   return (
     <>
@@ -232,10 +231,14 @@ function TagPriorityCell({ channel }: { channel: TagRow }) {
         open={confirmOpen}
         onOpenChange={setConfirmOpen}
         title={t('Confirm Batch Update')}
-        desc={t(
-          'This will update the priority to {{value}} for all {{count}} channel(s) with tag "{{tag}}". Continue?',
-          { value: pendingValue, count: channelCount, tag }
-        )}
+        desc={
+          <>
+            {t('Update the priority for channels with tag "{{tag}}"?', { tag })}
+            <span className='block'>
+              {t('This tag operation skips supplier channels.')}
+            </span>
+          </>
+        }
         confirmText={t('Update')}
         handleConfirm={() => {
           if (pendingValue !== null) {
@@ -305,7 +308,6 @@ function TagWeightCell({ channel }: { channel: TagRow }) {
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [pendingValue, setPendingValue] = useState<number | null>(null)
   const tag = channel.tag || ''
-  const channelCount = channel.children?.length || 0
 
   return (
     <>
@@ -321,10 +323,14 @@ function TagWeightCell({ channel }: { channel: TagRow }) {
         open={confirmOpen}
         onOpenChange={setConfirmOpen}
         title={t('Confirm Batch Update')}
-        desc={t(
-          'This will update the weight to {{value}} for all {{count}} channel(s) with tag "{{tag}}". Continue?',
-          { value: pendingValue, count: channelCount, tag }
-        )}
+        desc={
+          <>
+            {t('Update the weight for channels with tag "{{tag}}"?', { tag })}
+            <span className='block'>
+              {t('This tag operation skips supplier channels.')}
+            </span>
+          </>
+        }
         confirmText={t('Update')}
         handleConfirm={() => {
           if (pendingValue !== null) {

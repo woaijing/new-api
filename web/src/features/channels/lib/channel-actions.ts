@@ -20,6 +20,8 @@ import type { QueryClient } from '@tanstack/react-query'
 import i18next from 'i18next'
 import { toast } from 'sonner'
 
+import { toIntlLocale } from '@/i18n/languages'
+import { formatNumber } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { getServerMessage } from '@/lib/server-error-message'
 
@@ -259,6 +261,16 @@ export async function handleUpdateTagField(
     const params = { tag, [fieldName]: value }
     const response = await editTagChannels(params)
     if (response.success) {
+      if (response.skipped_supplier_channels) {
+        toast.info(
+          i18next.t('Supplier channels skipped: {{total}}', {
+            total: formatNumber(
+              response.skipped_supplier_channels,
+              toIntlLocale(i18next.resolvedLanguage || i18next.language)
+            ),
+          })
+        )
+      }
       // Show success toast with field name
       const fieldLabel =
         fieldName.charAt(0).toUpperCase() + fieldName.slice(1).toLowerCase()
@@ -421,7 +433,8 @@ export async function handleBatchDelete(
 export async function handleBatchEnable(
   ids: number[],
   queryClient?: QueryClient,
-  onSuccess?: () => void
+  onSuccess?: () => void,
+  includesSuppliers = false
 ): Promise<void> {
   if (ids.length === 0) {
     toast.error(i18next.t('No channels selected'))
@@ -435,7 +448,14 @@ export async function handleBatchEnable(
 
     if (successCount > 0) {
       toast.success(
-        i18next.t('{{count}} channel(s) enabled', { count: successCount })
+        includesSuppliers
+          ? i18next.t('Channel statuses updated: {{total}}', {
+              total: formatNumber(
+                successCount,
+                toIntlLocale(i18next.resolvedLanguage || i18next.language)
+              ),
+            })
+          : i18next.t('{{count}} channel(s) enabled', { count: successCount })
       )
       queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
       onSuccess?.()
@@ -443,7 +463,7 @@ export async function handleBatchEnable(
 
     if (!response.success) {
       handleServerError(response, i18next.t('Failed to enable channels'))
-    } else if (failCount > 0) {
+    } else if (failCount > 0 && !includesSuppliers) {
       toast.error(
         i18next.t('{{count}} channel(s) failed to enable', { count: failCount })
       )
@@ -539,9 +559,20 @@ export async function handleEnableTagChannels(
   try {
     const response = await enableTagChannels(tag)
     if (response.success) {
-      toast.success(
-        i18next.t('Enabled all channels with tag: {{tag}}', { tag })
-      )
+      if (response.skipped_supplier_channels) {
+        toast.info(
+          i18next.t('Supplier channels skipped: {{total}}', {
+            total: formatNumber(
+              response.skipped_supplier_channels,
+              toIntlLocale(i18next.resolvedLanguage || i18next.language)
+            ),
+          })
+        )
+      } else {
+        toast.success(
+          i18next.t('Enabled all channels with tag: {{tag}}', { tag })
+        )
+      }
       queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
       onSuccess?.()
     } else {
@@ -563,9 +594,20 @@ export async function handleDisableTagChannels(
   try {
     const response = await disableTagChannels(tag)
     if (response.success) {
-      toast.success(
-        i18next.t('Disabled all channels with tag: {{tag}}', { tag })
-      )
+      if (response.skipped_supplier_channels) {
+        toast.info(
+          i18next.t('Supplier channels skipped: {{total}}', {
+            total: formatNumber(
+              response.skipped_supplier_channels,
+              toIntlLocale(i18next.resolvedLanguage || i18next.language)
+            ),
+          })
+        )
+      } else {
+        toast.success(
+          i18next.t('Disabled all channels with tag: {{tag}}', { tag })
+        )
+      }
       queryClient?.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
       onSuccess?.()
     } else {

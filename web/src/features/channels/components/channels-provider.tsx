@@ -57,6 +57,8 @@ type ChannelsContextType = {
   setOpen: (open: DialogType) => void
   currentRow: Channel | null
   setCurrentRow: (row: Channel | null) => void
+  tagSupplierCount: number
+  setTagSupplierCount: (count: number) => void
   currentTag: string | null
   setCurrentTag: (tag: string | null) => void
   enableTagMode: boolean
@@ -87,6 +89,7 @@ const ChannelsContext = createContext<ChannelsContextType | undefined>(
 export function ChannelsProvider({ children }: { children: React.ReactNode }) {
   const [open, setOpen] = useState<DialogType>(null)
   const [currentRow, setCurrentRow] = useState<Channel | null>(null)
+  const [tagSupplierCount, setTagSupplierCount] = useState(0)
   const [currentTag, setCurrentTag] = useState<string | null>(null)
   const [enableTagMode, setEnableTagMode] = useState(() => {
     return localStorage.getItem('enable-tag-mode') === 'true'
@@ -124,7 +127,9 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
       currentRow,
       setCurrentRow,
       currentTag,
+      tagSupplierCount,
       setCurrentTag,
+      setTagSupplierCount,
       enableTagMode,
       setEnableTagMode,
       sorting,
@@ -141,6 +146,7 @@ export function ChannelsProvider({ children }: { children: React.ReactNode }) {
       open,
       currentRow,
       currentTag,
+      tagSupplierCount,
       enableTagMode,
       sorting,
       batchMode,

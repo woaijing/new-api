@@ -67,6 +67,8 @@ export const channelSchema = z.object({
   id: z.number(),
   supplier_id: z.number().nullish(),
   supplier_display_name: z.string().nullish(),
+  key_count: z.number().optional(),
+  multi_key_mode: z.enum(['random', 'polling']).optional(),
   supplier_admin_disabled: z.boolean().optional(),
   type: z.number(),
   key: z.string(),

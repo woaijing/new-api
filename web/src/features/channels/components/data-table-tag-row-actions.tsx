@@ -19,8 +19,10 @@ For commercial licensing, please contact support@quantumnous.com
 import { useQueryClient } from '@tanstack/react-query'
 import type { Row } from '@tanstack/react-table'
 import { Power, PowerOff, Pencil, Edit } from 'lucide-react'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { DataTableRowActionMenu } from '@/components/data-table/core/row-action-menu'
 import { Button } from '@/components/ui/button'
 import {
@@ -45,25 +47,24 @@ interface DataTableTagRowActionsProps {
 export function DataTableTagRowActions({ row }: DataTableTagRowActionsProps) {
   const { t } = useTranslation()
   const tag = row.original.tag
-  const { setOpen, setCurrentTag } = useChannels()
+  const { setOpen, setCurrentTag, setTagSupplierCount } = useChannels()
   const queryClient = useQueryClient()
+
+  const [pending, setPending] = useState<'enable' | 'disable' | null>(null)
+  const supplierCount = row.subRows.filter(
+    (child) => child.original.supplier_id != null
+  ).length
 
   if (!tag) return null
 
-  const handleEnableAll = () => {
-    handleEnableTagChannels(tag, queryClient)
-  }
-
-  const handleDisableAll = () => {
-    handleDisableTagChannels(tag, queryClient)
-  }
-
   const handleBatchEdit = () => {
+    setTagSupplierCount(supplierCount)
     setCurrentTag(tag)
     setOpen('tag-batch-edit')
   }
 
   const handleEditTag = () => {
+    setTagSupplierCount(supplierCount)
     setCurrentTag(tag)
     setOpen('edit-tag')
   }
@@ -98,7 +99,7 @@ export function DataTableTagRowActions({ row }: DataTableTagRowActionsProps) {
         <DropdownMenuSeparator />
 
         {/* Enable All */}
-        <DropdownMenuItem onClick={handleEnableAll}>
+        <DropdownMenuItem onClick={() => setPending('enable')}>
           {t('Enable All')}
           <DropdownMenuShortcut>
             <Power size={16} />
@@ -106,13 +107,29 @@ export function DataTableTagRowActions({ row }: DataTableTagRowActionsProps) {
         </DropdownMenuItem>
 
         {/* Disable All */}
-        <DropdownMenuItem onClick={handleDisableAll}>
+        <DropdownMenuItem onClick={() => setPending('disable')}>
           {t('Disable All')}
           <DropdownMenuShortcut>
             <PowerOff size={16} />
           </DropdownMenuShortcut>
         </DropdownMenuItem>
       </DataTableRowActionMenu>
+      <ConfirmDialog
+        open={pending !== null}
+        onOpenChange={(open) => {
+          if (!open) setPending(null)
+        }}
+        title={pending === 'enable' ? t('Enable All') : t('Disable All')}
+        desc={t('This tag operation skips supplier channels.')}
+        handleConfirm={() => {
+          if (pending === 'enable') {
+            void handleEnableTagChannels(tag, queryClient)
+          } else if (pending === 'disable') {
+            void handleDisableTagChannels(tag, queryClient)
+          }
+          setPending(null)
+        }}
+      />
     </div>
   )
 }

@@ -48,6 +48,10 @@ import {
   CHANNEL_TYPE_SGLANG,
   CHANNEL_TYPE_VLLM,
 } from '../../constants'
+import {
+  transformChannelToFormDefaults,
+  transformFormDataToUpdatePayload,
+} from '../../lib/channel-form'
 import { channelSchema, type Channel } from '../../types'
 import { ChannelPluginExtensions } from '../channel-plugin-extensions'
 import { ChannelsProvider } from '../channels-provider'
@@ -198,6 +202,10 @@ beforeEach(() => {
               key: 'supplier_setting.profiles',
               value:
                 '{"premium":{"display_name":"Premium supplier","hidden":true}}',
+            },
+            {
+              key: 'supplier_setting.channels',
+              value: '{"types":[1,14],"max_keys":2}',
             },
             { key: 'ModelRatio', value: '{"custom-model":0}' },
           ],
@@ -3903,3 +3911,163 @@ test.each([true, false])(
     }
   }
 )
+
+test('supplier channel displays only writable settings and its read-only owning group', async () => {
+  editingChannel = {
+    ...editingChannel,
+    supplier_id: 9,
+    supplier_display_name: 'Example supplier',
+    key_count: 2,
+    group: 'sup-9',
+    key: 'never-use-this-value',
+  }
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+
+  expect(
+    await screen.findByLabelText('Owning supplier (Group)')
+  ).toHaveAttribute('readonly')
+  expect(
+    screen.getByRole('link', { name: 'Example supplier' })
+  ).toHaveAttribute('href', '/suppliers-admin/9')
+  expect(screen.getByLabelText('API Key')).toHaveValue('')
+  expect(screen.getByText('Stored keys: 2', { exact: false })).toBeVisible()
+  for (const label of [
+    'Type',
+    'Name',
+    'Base URL',
+    'Models',
+    'Key rotation mode',
+    'Default test model',
+    'Response header timeout (seconds)',
+    'Request timeout (seconds)',
+    'Priority',
+    'Weight',
+    'Remark',
+    'Tag',
+  ]) {
+    expect(screen.getByLabelText(label, { exact: true })).toBeVisible()
+  }
+  expect(screen.getByText('Model Mapping', { exact: true })).toBeVisible()
+  expect(screen.queryByText('Proxy', { exact: true })).not.toBeInTheDocument()
+  expect(
+    screen.queryByText('Header Override', { exact: true })
+  ).not.toBeInTheDocument()
+  expect(
+    screen.queryByText('Request Body Pass-through', { exact: true })
+  ).not.toBeInTheDocument()
+})
+
+test('supplier channel save sends only writable fields and preserves a blank key', async () => {
+  editingChannel = { ...editingChannel, supplier_id: 9, group: 'sup-9' }
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  const remark = await screen.findByLabelText('Remark')
+  fireEvent.change(remark, { target: { value: 'Updated remark' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+  await waitFor(() =>
+    expect(put).toHaveBeenCalledWith(
+      '/api/channel/',
+      {
+        id: 42,
+        name: 'Existing channel',
+        models: 'custom-model',
+        model_mapping: '',
+        multi_key_mode: 'random',
+        test_model: '',
+        priority: 0,
+        weight: 0,
+        tag: '',
+        remark: 'Updated remark',
+        response_header_timeout: 0,
+        attempt_timeout: 0,
+      },
+      expect.anything()
+    )
+  )
+})
+
+test.each([
+  ['Type', '14', { type: 14 }],
+  ['Base URL', 'https://other.example/', { base_url: 'https://other.example' }],
+  ['API Key', 'new-key\nnew-key\nsecond-key', { key: 'new-key\nsecond-key' }],
+])(
+  'changing supplier %s requires confirmation before sending the request',
+  async (field, value, payload) => {
+    editingChannel = { ...editingChannel, supplier_id: 9 }
+    const put = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    render(<ConfigurationHarness currentRow={editingChannel} />)
+    const input = await screen.findByLabelText(field, { exact: true })
+    if (field === 'Type') await waitFor(() => expect(input).toBeEnabled())
+    fireEvent.change(input, { target: { value } })
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+    const confirmation = await screen.findByRole('alertdialog', {
+      name: 'Save and disable channel?',
+    })
+    expect(put).not.toHaveBeenCalled()
+    fireEvent.click(within(confirmation).getByRole('button', { name: 'Save' }))
+    await waitFor(() =>
+      expect(put).toHaveBeenCalledWith(
+        '/api/channel/',
+        expect.objectContaining(payload),
+        expect.anything()
+      )
+    )
+  }
+)
+
+test('a supplier channel shows the saved type and blocks saving if the type is no longer allowed', async () => {
+  editingChannel = { ...editingChannel, supplier_id: 9, type: 43 }
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  expect(
+    await screen.findByText(
+      'This channel type is no longer allowed for suppliers.'
+    )
+  ).toBeVisible()
+  expect(screen.getByLabelText('Type', { exact: true })).toHaveValue('43')
+  expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+})
+
+test('supplier channel save keeps the server field error verbatim', async () => {
+  editingChannel = { ...editingChannel, supplier_id: 9 }
+  const message = 'Supplier channel field cannot be changed: settings'
+  vi.spyOn(api, 'put').mockRejectedValue({
+    response: {
+      status: 400,
+      data: { success: false, code: 'SUPPLIER_INVALID', message },
+    },
+  })
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByLabelText('Remark')
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+  expect(await screen.findByText(message)).toBeVisible()
+})
+
+test('an ordinary channel still submits the standard update payload', async () => {
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const defaults = transformChannelToFormDefaults(editingChannel)
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  const address = screen.getByRole('textbox', { name: 'Base URL' })
+  fireEvent.change(address, { target: { value: 'https://ordinary.example' } })
+  fireEvent.click(screen.getByRole('button', { name: 'Update Channel' }))
+
+  const expected = transformFormDataToUpdatePayload(
+    { ...defaults, base_url: 'https://ordinary.example' },
+    editingChannel.id
+  )
+  await waitFor(() =>
+    expect(put).toHaveBeenCalledWith(
+      '/api/channel/',
+      expected,
+      expect.anything()
+    )
+  )
+})
