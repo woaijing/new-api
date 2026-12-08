@@ -33,7 +33,7 @@ import {
 import { formatNumber } from '@/lib/format'
 import { cn } from '@/lib/utils'
 
-import { aggregateUptime, type UptimeDayPoint } from '../lib/mock-stats'
+import { aggregateUptime, type UptimeDayPoint } from '../lib/metric-display'
 import type { DailyUptime } from './model-details-data'
 
 // ---------------------------------------------------------------------------

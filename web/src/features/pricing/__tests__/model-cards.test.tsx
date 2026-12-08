@@ -165,9 +165,10 @@ describe('model cards', () => {
     const onClick = vi.fn()
     const model = pricingModel({
       context_length: 32768,
+      enable_groups: ['internal-t53-group'],
       suppliers: [
         {
-          group: 'default',
+          group: 'internal-t53-group',
           ratio: 0.5,
           display_name: 'Supplier',
           description: '',
@@ -180,8 +181,13 @@ describe('model cards', () => {
     const { rerender } = render(<ModelCard model={model} onClick={onClick} />)
     expect(screen.getByText(/32,768 tokens/)).toBeVisible()
     expect(screen.getByText(/lowest price \$1/)).toBeVisible()
+    expect(screen.queryByText('internal-t53-group')).not.toBeInTheDocument()
     rerender(<PricingTable models={[model]} onModelClick={onClick} />)
     expect(screen.getByText('32,768 tokens')).toBeVisible()
+    expect(screen.queryByText('internal-t53-group')).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('columnheader', { name: 'Groups' })
+    ).not.toBeInTheDocument()
     expect(screen.getByText(/lowest price \$1/)).toBeVisible()
     await user.click(screen.getByRole('button', { name: 'Copy model name' }))
     expect(await navigator.clipboard.readText()).toBe(model.model_name)
@@ -327,7 +333,7 @@ describe('model cards', () => {
     expect(within(idle).getByText('—t/s')).toBeVisible()
   })
 
-  it('keeps group, endpoint and tag overflow counts with their own metadata', () => {
+  it('keeps endpoint and tag overflow while omitting internal groups', () => {
     const groups = ['default-with-a-long-group-name', 'premium', 'internal']
     const endpoints = ['openai-response', 'openai', 'claude', 'gemini', 'jina']
     const tags = [
@@ -349,17 +355,11 @@ describe('model cards', () => {
       />
     )
 
-    const groupField = screen.getByText('Groups').parentElement
     const endpointField = screen.getByText('Endpoints').parentElement
-    if (!groupField || !endpointField) {
-      throw new Error('Expected labeled group and endpoint fields')
-    }
+    if (!endpointField) throw new Error('Expected the endpoint field')
     const tagField = screen.getByRole('group', { name: 'Tags' })
-    expect(within(groupField).getByText(groups[0])).toBeVisible()
-    expect(within(groupField).getByText('+2')).toHaveAttribute(
-      'title',
-      groups.slice(1).join(', ')
-    )
+    expect(screen.queryByText('Groups')).not.toBeInTheDocument()
+    expect(screen.queryByText(groups[0])).not.toBeInTheDocument()
     expect(
       within(endpointField).getByText('openai-response, openai')
     ).toHaveAttribute('title', endpoints.join(', '))

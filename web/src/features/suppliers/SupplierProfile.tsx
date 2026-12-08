@@ -20,9 +20,15 @@ import { Building2 } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { Badge } from '@/components/ui/badge'
+import { Button } from '@/components/ui/button'
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@/components/ui/collapsible'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatBillingCurrencyFromUSD } from '@/lib/currency'
-import { formatNumber, formatPercent } from '@/lib/format'
+import { formatNumber } from '@/lib/format'
 import { getLobeIcon } from '@/lib/lobe-icon'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
@@ -36,33 +42,37 @@ export function SupplierProfile(props: {
   useSystemConfigStore((state) => state.config.currency)
   const supplier = props.supplier
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
-  const description = props.detail
-    ? supplier.long_description || supplier.description
-    : supplier.description
   const website = supplier.website ? URL.parse(supplier.website) : null
-  const title = supplier.display_name || supplier.name
+  const title = supplier.display_name
   const Heading = props.detail ? 'h1' : 'h2'
+  const brandIcon = supplier.icon ? (
+    getLobeIcon(supplier.icon, 24)
+  ) : (
+    <Building2 className='size-5' />
+  )
   const stats = [
     { label: t('Models'), value: formatNumber(supplier.model_count, locale) },
-    {
+  ]
+  if (props.detail && supplier.model_family_count > 0) {
+    stats.push({
       label: t('Model families'),
       value: formatNumber(supplier.model_family_count, locale),
-    },
-    {
+    })
+  }
+  if (props.detail && (supplier.max_context_length ?? 0) > 0) {
+    stats.push({
       label: t('Max context tokens'),
-      value:
-        supplier.max_context_length == null
-          ? '—'
-          : formatNumber(supplier.max_context_length, locale),
-    },
-    {
+      value: formatNumber(supplier.max_context_length ?? 0, locale),
+    })
+  }
+  if (supplier.availability_7d != null) {
+    stats.push({
       label: t('7-day availability'),
-      value:
-        supplier.availability_7d == null
-          ? '—'
-          : formatPercent(supplier.availability_7d * 100),
-    },
-  ]
+      value: t('{{value}}%', {
+        value: formatNumber(supplier.availability_7d * 100, locale),
+      }),
+    })
+  }
 
   return (
     <>
@@ -71,8 +81,16 @@ export function SupplierProfile(props: {
           aria-hidden='true'
           className='bg-muted flex size-10 shrink-0 items-center justify-center rounded-lg'
         >
-          {(supplier.icon && getLobeIcon(supplier.icon, 24)) || (
-            <Building2 className='size-5' />
+          {/^https?:\/\//i.test(supplier.icon) ? (
+            <img
+              src={supplier.icon}
+              alt=''
+              loading='lazy'
+              referrerPolicy='no-referrer'
+              className='size-6 rounded object-contain'
+            />
+          ) : (
+            brandIcon
           )}
         </span>
         <div className='min-w-0'>
@@ -84,11 +102,23 @@ export function SupplierProfile(props: {
           )}
         </div>
       </div>
-      {description && (
+      {supplier.description && (
         <p className='text-muted-foreground text-sm break-words whitespace-pre-line'>
-          {description}
+          {supplier.description}
         </p>
       )}
+      {props.detail &&
+        supplier.long_description &&
+        supplier.long_description !== supplier.description && (
+          <Collapsible>
+            <CollapsibleTrigger render={<Button variant='outline' size='sm' />}>
+              {t('About this supplier')}
+            </CollapsibleTrigger>
+            <CollapsibleContent className='text-muted-foreground pt-2 text-sm break-words whitespace-pre-line'>
+              {supplier.long_description}
+            </CollapsibleContent>
+          </Collapsible>
+        )}
       {props.detail &&
         (website?.protocol === 'https:' || supplier.joined_at != null) && (
           <div className='flex flex-wrap gap-x-4 gap-y-2 text-sm'>
@@ -114,16 +144,32 @@ export function SupplierProfile(props: {
             )}
           </div>
         )}
-      <dl className='grid grid-cols-2 gap-3 text-sm'>
+      {Boolean(supplier.tags?.length) && (
+        <div className='space-y-1'>
+          <div className='flex flex-wrap gap-1.5'>
+            {supplier.tags.map((tag) => (
+              <Badge key={tag} variant='outline'>
+                {tag}
+              </Badge>
+            ))}
+          </div>
+          <p className='text-muted-foreground text-xs'>
+            {t(
+              'Supplier tags are supplied by the supplier or site and have not been individually verified'
+            )}
+          </p>
+        </div>
+      )}
+      <dl className='grid grid-cols-[repeat(auto-fit,minmax(min(100%,8rem),1fr))] gap-2 text-sm'>
         {stats.map((stat) => (
-          <div key={stat.label}>
+          <div key={stat.label} className='min-w-0 rounded-lg border p-2'>
             <dt className='text-muted-foreground'>{stat.label}</dt>
             <dd className='font-medium tabular-nums'>{stat.value}</dd>
           </div>
         ))}
         {(supplier.min_input_price_per_million != null ||
           supplier.min_price_per_request != null) && (
-          <div className='col-span-2'>
+          <div className='min-w-0 rounded-lg border p-2'>
             <dt className='text-muted-foreground'>{t('Starting price')}</dt>
             {supplier.min_input_price_per_million != null && (
               <dd>
@@ -158,20 +204,6 @@ export function SupplierProfile(props: {
           </div>
         )}
       </dl>
-      {Boolean(supplier.tags?.length) && (
-        <div className='space-y-1'>
-          <div className='flex flex-wrap gap-1.5'>
-            {supplier.tags.map((tag) => (
-              <Badge key={tag} variant='outline'>
-                {tag}
-              </Badge>
-            ))}
-          </div>
-          <p className='text-muted-foreground text-xs'>
-            {t('Declared by the supplier and unverified by this site')}
-          </p>
-        </div>
-      )}
     </>
   )
 }

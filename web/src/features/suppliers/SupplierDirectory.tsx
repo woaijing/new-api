@@ -38,31 +38,36 @@ export function SupplierDirectory() {
     queryFn: getSuppliers,
   })
 
+  const suppliers = query.data
+    ?.filter((supplier) => supplier.model_count > 0)
+    .sort((a, b) => {
+      if ((a.sort === 0) !== (b.sort === 0)) return a.sort === 0 ? 1 : -1
+      return a.sort - b.sort || b.model_count - a.model_count
+    })
+
   return (
     <PublicLayout>
       <section className='space-y-6 py-8'>
         <h1 className='text-3xl font-semibold'>{t('Suppliers')}</h1>
         {query.isPending && <LoadingState />}
         {query.isError && <ErrorState onRetry={() => void query.refetch()} />}
-        {query.data?.length === 0 && <EmptyState />}
-        {query.data && (
+        {suppliers?.length === 0 && <EmptyState />}
+        {Boolean(suppliers?.length) && (
           <div className='grid gap-4 md:grid-cols-2 xl:grid-cols-3'>
-            {[...query.data]
-              .sort((a, b) => a.sort - b.sort)
-              .map((supplier) => (
-                <Card key={supplier.name}>
-                  <CardContent className='space-y-4'>
-                    <Link
-                      to='/suppliers/$name'
-                      params={{ name: supplier.name }}
-                      aria-label={supplier.display_name || supplier.name}
-                      className='block space-y-4 rounded-sm hover:underline'
-                    >
-                      <SupplierProfile supplier={supplier} />
-                    </Link>
-                  </CardContent>
-                </Card>
-              ))}
+            {suppliers?.map((supplier) => (
+              <Card key={supplier.name}>
+                <CardContent className='space-y-4'>
+                  <Link
+                    to='/suppliers/$name'
+                    params={{ name: supplier.name }}
+                    aria-label={supplier.display_name}
+                    className='block space-y-4 rounded-sm hover:underline'
+                  >
+                    <SupplierProfile supplier={supplier} />
+                  </Link>
+                </CardContent>
+              </Card>
+            ))}
           </div>
         )}
       </section>

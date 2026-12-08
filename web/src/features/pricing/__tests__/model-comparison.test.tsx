@@ -298,6 +298,8 @@ it('quotes enabled suppliers at the same lowest input price as the directory', a
   })
   const quote = within(input).getByRole('cell').textContent
   expect(quote).toContain('$4')
+  expect(quote).toContain('Included')
+  expect(quote).not.toContain('included')
   const model = {
     ...models[0],
     suppliers: Object.entries(pricing.suppliers ?? {}).map(

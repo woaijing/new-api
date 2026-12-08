@@ -81,6 +81,7 @@ function renderPanel(
     signedIn?: boolean
     setting?: object
     age?: number
+    hideWeekly?: boolean
     preferred?: { price?: string; speed?: string; balanced?: string }
   } = {}
 ) {
@@ -102,7 +103,7 @@ function renderPanel(
           success: true,
           data: {
             overall: [],
-            group_uptime_7d: { alpha: 0.625 },
+            group_uptime_7d: options.hideWeekly ? {} : { alpha: 0.625 },
             groups: {
               alpha: [
                 { date: '2026-12-05', uptime_rate: 0, sample_count: 20 },
@@ -128,14 +129,14 @@ function renderPanel(
               success_rate: 0,
               avg_ttft_ms: 200,
               avg_tps: 0,
-              window_sec: 3600,
+              window_sec: 6366,
             },
             beta: {
               request_count: 2,
               success_rate: 0.75,
               avg_ttft_ms: 100,
               avg_tps: 30,
-              window_sec: 3600,
+              window_sec: 6366,
             },
           },
         },
@@ -221,10 +222,8 @@ it('sorts suppliers by price, first token time and success rate, in either direc
   expect(firstSupplier()).toHaveTextContent('Alpha')
   await user.click(price)
   expect(firstSupplier()).toHaveTextContent('Beta')
-  await screen.findByText('Snapshot age at fetch: 12 s')
-  await user.click(
-    within(table).getByRole('button', { name: 'Average time to first token' })
-  )
+  await screen.findByText('Snapshot age: 12 seconds')
+  await user.click(within(table).getByRole('button', { name: 'Average TTFT' }))
   expect(firstSupplier()).toHaveTextContent('Beta')
   await user.click(within(table).getByRole('button', { name: 'Success rate' }))
   expect(firstSupplier()).toHaveTextContent('Beta')
@@ -232,13 +231,13 @@ it('sorts suppliers by price, first token time and success rate, in either direc
   expect(firstSupplier()).toHaveTextContent('Alpha')
 })
 
-it('disables switches for guests and skips the self endpoint', async () => {
+it('links guests to sign in without rendering switches or loading their profile', async () => {
   const { get } = renderPanel()
-  expect(await screen.findByText('Sign in to change suppliers')).toBeVisible()
-  expect(screen.getByRole('switch', { name: 'Enable Alpha' })).toHaveAttribute(
-    'aria-disabled',
-    'true'
-  )
+  expect(
+    await screen.findByRole('link', { name: 'Sign in to change suppliers' })
+  ).toHaveAttribute('href', '/sign-in')
+  expect(screen.queryByRole('switch')).not.toBeInTheDocument()
+  await screen.findByText('Last 1 hour 46 minutes')
   expect(get.mock.calls.map(([url]) => url).sort()).toEqual([
     '/api/pricing/supplier-stats',
     '/api/pricing/uptime',
@@ -315,9 +314,9 @@ it('rolls a failed optimistic update back and shows the server message', async (
 
 it('shows missing throughput as no data while retaining a measured zero success rate', async () => {
   renderPanel()
-  expect(await screen.findByText('Statistics window: 3,600 s')).toBeVisible()
+  expect(await screen.findByText('Last 1 hour 46 minutes')).toBeVisible()
   const row = screen.getByRole('row', { name: /Alpha/ })
-  expect(within(row).getByText('No data')).toBeVisible()
+  expect(within(row).getAllByText('—').length).toBeGreaterThan(0)
   expect(within(row).getByText('0%')).toBeVisible()
 })
 
@@ -326,7 +325,7 @@ it('shows an unavailable snapshot and no numeric metrics for any supplier before
   expect(
     await screen.findByText('Supplier metrics are unavailable')
   ).toBeVisible()
-  expect(screen.getAllByText('No data')).toHaveLength(6)
+  expect(screen.queryByText('30 tokens/s')).not.toBeInTheDocument()
   expect(screen.queryByText(/Snapshot age/)).not.toBeInTheDocument()
 })
 
@@ -337,31 +336,31 @@ it('labels only the suppliers returned as preferred by the server', async () => 
   const alpha = await screen.findByRole('row', { name: /Alpha/ })
   const beta = screen.getByRole('row', { name: /Beta/ })
   expect(
-    await within(alpha).findByText('Usually tried first with price priority')
+    await within(alpha).findByTitle('Usually tried first with price priority')
   ).toBeVisible()
   expect(
-    within(beta).getByText('Usually tried first with speed priority')
+    within(beta).getByTitle('Usually tried first with speed priority')
   ).toBeVisible()
   expect(
-    within(beta).getByText('Usually tried first with balanced routing')
+    within(beta).getByTitle('Usually tried first with balanced routing')
   ).toBeVisible()
 })
 
 it('omits a strategy badge when no visible supplier was returned as preferred', async () => {
   renderPanel({ preferred: { price: 'alpha' } })
-  await screen.findByText('Usually tried first with price priority')
+  await screen.findByTitle('Usually tried first with price priority')
   expect(
-    screen.queryByText('Usually tried first with speed priority')
+    screen.queryByTitle('Usually tried first with speed priority')
   ).not.toBeInTheDocument()
 })
 
-it('shows the server weekly rate and marks missing rates as insufficient', async () => {
+it('shows the server weekly rate and uses a dash for missing rates', async () => {
   const { get } = renderPanel()
   const table = await screen.findByRole('table', { name: 'Suppliers' })
-  const headers = within(table).getAllByRole('columnheader')
-  const column = headers.indexOf(
-    within(table).getByRole('columnheader', { name: '7-day availability' })
-  )
+  const header = await within(table).findByRole('columnheader', {
+    name: '7-day availability',
+  })
+  const column = within(table).getAllByRole('columnheader').indexOf(header)
   const alpha = within(table).getByRole('row', { name: /Alpha/ })
   const beta = within(table).getByRole('row', { name: /Beta/ })
   await waitFor(() =>
@@ -369,9 +368,7 @@ it('shows the server weekly rate and marks missing rates as insufficient', async
       '62.5%'
     )
   )
-  expect(within(beta).getAllByRole('cell')[column]).toHaveTextContent(
-    'Insufficient data'
-  )
+  expect(within(beta).getAllByRole('cell')[column]).toHaveTextContent('—')
   expect(get).toHaveBeenCalledWith(
     '/api/pricing/uptime',
     expect.objectContaining({
@@ -399,13 +396,37 @@ it('displays separate input, output and cache read prices for the supplier', asy
   }
 })
 
-it('identifies a supplier tag as a declaration the site has not verified', async () => {
+it('opens supplier declarations on demand and shows the verification note once', async () => {
+  const user = userEvent.setup()
   renderPanel()
   const supplier = await screen.findByRole('row', { name: /Alpha/ })
+  const trigger = within(supplier).getByRole('button', { name: 'Details' })
+  expect(trigger).toHaveAttribute('aria-expanded', 'false')
+  expect(trigger).not.toHaveAttribute('aria-expanded', 'true')
+  await user.click(trigger)
+  expect(trigger).toHaveAttribute('aria-expanded', 'true')
   expect(within(supplier).getByText('Regional')).toBeVisible()
+  expect(within(supplier).getAllByText('$0.5')).toHaveLength(2)
   expect(
-    within(supplier).getByText(
-      'Declared by the supplier and unverified by this site'
+    screen.getAllByText(
+      'Supplier tags are supplied by the supplier or site and have not been individually verified'
     )
-  ).toBeVisible()
+  ).toHaveLength(1)
+})
+
+it('combines all three strategies when they have the same preferred supplier', async () => {
+  renderPanel({
+    preferred: { price: 'alpha', speed: 'alpha', balanced: 'alpha' },
+  })
+  const badge = await screen.findByText('Default first choice')
+  expect(badge.closest('tr')).toHaveTextContent('Alpha')
+  expect(screen.queryByText('Balanced')).not.toBeInTheDocument()
+})
+
+it('omits the weekly availability column when every supplier lacks a rate', async () => {
+  renderPanel({ hideWeekly: true })
+  await screen.findByText('Last 1 hour 46 minutes')
+  expect(
+    screen.queryByRole('columnheader', { name: '7-day availability' })
+  ).not.toBeInTheDocument()
 })

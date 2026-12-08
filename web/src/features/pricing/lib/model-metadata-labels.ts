@@ -30,6 +30,7 @@ export const CAPABILITY_LABEL_KEYS: Record<ModelCapability, string> = {
   web_search: 'Web search',
   code_interpreter: 'Code interpreter',
   caching: 'Prompt caching',
+  prompt_cache: 'Prompt caching',
   embeddings: 'Embeddings',
 }
 
@@ -39,4 +40,5 @@ export const MODALITY_LABEL_KEYS: Record<string, string> = {
   audio: 'Audio',
   video: 'Video',
   file: 'File',
+  embedding: 'Embedding',
 }

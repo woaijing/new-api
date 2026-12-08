@@ -37,6 +37,7 @@ import {
 } from '../hooks/use-model-comparison-rows'
 import type { SupplierPriceOptions } from '../lib/suppliers'
 import type { PricingModel } from '../types'
+import { SupplierIdentity } from './supplier-identity'
 
 function sameComparisonValues(cells: ComparisonRow['cells']): boolean {
   const first = cells[0]
@@ -123,7 +124,7 @@ export function ModelComparisonTable(props: {
                   {cell?.text ?? '—'}
                   {cell?.supplier && (
                     <span className='text-muted-foreground block text-xs'>
-                      {cell.supplier.display_name || cell.supplier.group}
+                      <SupplierIdentity supplier={cell.supplier} />
                     </span>
                   )}
                 </TableCell>
