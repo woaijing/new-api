@@ -209,11 +209,14 @@ func CheckSupplierChannelModels(c *gin.Context) {
 }
 
 func SupplierChannelTypes(c *gin.Context) {
-	types := model.GetSupplierChannelPolicy().Types
+	policy := model.GetSupplierChannelPolicy()
+	types := policy.Types
 	field := "supplier_channel_types"
+	data := gin.H{"max_keys": policy.MaxKeys, "allow_http": policy.AllowHTTP}
 	if strings.HasPrefix(c.FullPath(), "/api/admin/") {
 		types = model.SupplierChannelCandidateTypes()
 		field = "supplier_channel_candidate_types"
+		data = gin.H{}
 	}
 	type channelType struct {
 		Type    int    `json:"type"`
@@ -224,7 +227,8 @@ func SupplierChannelTypes(c *gin.Context) {
 	for _, id := range types {
 		items = append(items, channelType{id, constant.GetChannelTypeName(id), constant.GetChannelBaseURL(id)})
 	}
-	common.ApiSuccess(c, gin.H{field: items})
+	data[field] = items
+	common.ApiSuccess(c, data)
 }
 
 var supplierChannelWritableFields = []string{

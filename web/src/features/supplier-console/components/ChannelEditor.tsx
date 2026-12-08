@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { useId, useState } from 'react'
+import { useId, useMemo, useState } from 'react'
 import { Controller, useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 
@@ -40,7 +40,7 @@ import { getServerErrorMessage } from '@/lib/server-error-message'
 import { supplierGet, supplierPost, useSupplierWrite } from '../api'
 import {
   DEFAULT_SUPPLIER_KEY_LIMIT,
-  supplierChannelSchema,
+  createSupplierChannelSchema,
   supplierKeys,
   supplierModels,
   type SupplierChannelFields,
@@ -52,6 +52,8 @@ import { ConsoleField } from './ConsoleField'
 export function ChannelEditor(props: {
   channel?: Channel
   types: SupplierChannelType[]
+  maxKeys?: number
+  allowHTTP?: boolean
   disabled: boolean
   onSaved: (channel: Channel) => void
 }) {
@@ -59,6 +61,12 @@ export function ChannelEditor(props: {
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const id = useId()
   const channel = props.channel
+  const maxKeys = props.maxKeys ?? DEFAULT_SUPPLIER_KEY_LIMIT
+  const allowHTTP = props.allowHTTP ?? false
+  const resolver = useMemo(
+    () => zodResolver(createSupplierChannelSchema(allowHTTP)),
+    [allowHTTP]
+  )
   const [addressEdited, setAddressEdited] = useState(() =>
     Boolean(
       channel &&
@@ -68,7 +76,7 @@ export function ChannelEditor(props: {
   )
   const [fetcher, setFetcher] = useState<(() => Promise<string[]>) | null>(null)
   const form = useForm<SupplierChannelFields>({
-    resolver: zodResolver(supplierChannelSchema),
+    resolver,
     defaultValues: {
       name: channel?.name ?? '',
       type: channel?.type ?? props.types[0]?.type ?? 0,
@@ -102,7 +110,7 @@ export function ChannelEditor(props: {
       fields.type !== channel.type)
   const disabled = props.disabled || save.isPending
   let keyError = errors.key?.message
-  if (keys.length > DEFAULT_SUPPLIER_KEY_LIMIT) {
+  if (keys.length > maxKeys) {
     keyError = t('Too many API keys')
   } else if (
     keys.some(
@@ -131,8 +139,9 @@ export function ChannelEditor(props: {
       )
       return
     }
-    if (!keys.length || keyError) {
-      form.setError('key', { message: keyError || t('Required') })
+    if (keyError) return
+    if (!keys.length) {
+      form.setError('key', { message: t('Required') })
       return
     }
     if (!(await form.trigger('base_url'))) return
@@ -250,7 +259,10 @@ export function ChannelEditor(props: {
               {...form.register('base_url', {
                 onChange: () => setAddressEdited(true),
               })}
-              error={errors.base_url && t('Invalid URL')}
+              error={
+                errors.base_url &&
+                (allowHTTP ? t('Invalid URL') : t('Enter a valid HTTPS URL'))
+              }
             />
             <p className='text-muted-foreground text-sm'>
               {t('Use HTTPS unless the site administrator allows HTTP.')}
@@ -274,7 +286,7 @@ export function ChannelEditor(props: {
               {t('Enter one API key per line.')}{' '}
               {t('API keys entered: {{entered}} / {{limit}}', {
                 entered: formatNumber(keys.length, locale),
-                limit: formatNumber(DEFAULT_SUPPLIER_KEY_LIMIT, locale),
+                limit: formatNumber(maxKeys, locale),
               })}
             </p>
             {channel && (

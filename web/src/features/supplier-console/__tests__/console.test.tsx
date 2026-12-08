@@ -159,10 +159,14 @@ describe('supplier channel editor', () => {
     vi.spyOn(api, 'post').mockResolvedValue(reply({ unpriced_models: [] }))
   })
 
-  function openEditor(existing?: Channel) {
+  function openEditor(
+    existing?: Channel,
+    policy?: { maxKeys?: number; allowHTTP?: boolean }
+  ) {
     return render(
       <ChannelEditor
         channel={existing}
+        {...policy}
         types={providers}
         disabled={false}
         onSaved={() => undefined}
@@ -199,6 +203,36 @@ describe('supplier channel editor', () => {
     expect(screen.getByRole('alert')).toHaveTextContent('Too many API keys')
     expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
   })
+
+  it('shows a limit of three and blocks a fourth distinct key', () => {
+    openEditor(channel, { maxKeys: 3 })
+    fireEvent.change(screen.getByLabelText('API Key'), {
+      target: { value: 'first\nsecond\nthird' },
+    })
+    expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled()
+    fireEvent.change(screen.getByLabelText('API Key'), {
+      target: { value: 'first\nsecond\nthird\nfourth' },
+    })
+    expect(screen.getByText(/4 \/ 3/)).toBeVisible()
+    expect(screen.getByRole('alert')).toHaveTextContent('Too many API keys')
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled()
+  })
+
+  it.each([false, undefined])(
+    'blocks HTTP when allow_http is %s',
+    async (allowHTTP) => {
+      const send = vi.spyOn(api, 'request').mockResolvedValue(reply(channel))
+      openEditor(channel, { allowHTTP })
+      fireEvent.change(screen.getByLabelText('Base URL'), {
+        target: { value: 'http://example.com' },
+      })
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        'Enter a valid HTTPS URL'
+      )
+      expect(send).not.toHaveBeenCalled()
+    }
+  )
 
   it('replaces all stored keys with normalized lines and warns before saving', async () => {
     const send = vi.spyOn(api, 'request').mockResolvedValue(reply(channel))
@@ -404,10 +438,14 @@ describe('supplier channel editor', () => {
     ).toEqual(['', 'one', 'two', 'three', 'four'])
   })
 
-  it('shows the create handoff and preserves the failing key number when enabling', async () => {
+  it('creates a channel under the advertised policy and preserves the failing key number when enabling', async () => {
     vi.spyOn(api, 'get').mockImplementation(async (url) =>
       url.endsWith('/channels/types')
-        ? reply({ supplier_channel_types: providers })
+        ? reply({
+            supplier_channel_types: providers,
+            max_keys: 50,
+            allow_http: true,
+          })
         : reply({ page: 1, page_size: 20, total: 0, items: [] })
     )
     const saved = { ...channel, supplier_admin_disabled: false }
@@ -426,9 +464,14 @@ describe('supplier channel editor', () => {
     fireEvent.change(screen.getByLabelText('Name'), {
       target: { value: saved.name },
     })
-    fireEvent.change(screen.getByLabelText('API Key'), {
-      target: { value: 'first-key\nsecond-key' },
+    fireEvent.change(screen.getByLabelText('Base URL'), {
+      target: { value: 'http://example.com' },
     })
+    const keys = Array.from({ length: 21 }, (_, i) => `fixture-${i}`).join('\n')
+    fireEvent.change(screen.getByLabelText('API Key'), {
+      target: { value: keys },
+    })
+    expect(screen.getByText(/21 \/ 50/)).toBeVisible()
     const user = userEvent.setup()
     await user.click(
       screen.getByRole('combobox', { name: 'Select models or add custom ones' })
@@ -436,6 +479,17 @@ describe('supplier channel editor', () => {
     await user.paste('test-model,other-model')
     await user.keyboard('{Escape}')
     fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() =>
+      expect(send).toHaveBeenCalledWith(
+        expect.objectContaining({
+          method: 'POST',
+          data: expect.objectContaining({
+            base_url: 'http://example.com',
+            key: keys,
+          }),
+        })
+      )
+    )
     const enable = await screen.findByRole('button', {
       name: 'Test and Enable',
     })
