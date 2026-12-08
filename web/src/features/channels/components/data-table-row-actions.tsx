@@ -169,7 +169,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
   return (
     <div className='-ml-1.5 flex items-center gap-1'>
-      {layout !== 'card' && !isSupplierChannel && (
+      {layout !== 'card' && (
         <Tooltip>
           <TooltipTrigger
             render={
@@ -269,7 +269,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           <span className='sr-only'>{t('Open menu')}</span>
         </DropdownMenuTrigger>
         <DropdownMenuContent align='end' className='w-48'>
-          {layout === 'card' && !isSupplierChannel && (
+          {layout === 'card' && (
             <DropdownMenuItem onClick={handleEdit}>
               {t('Edit')}
               <DropdownMenuShortcut>

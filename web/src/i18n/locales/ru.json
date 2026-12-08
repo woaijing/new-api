@@ -8113,6 +8113,15 @@
     "Availability": "Доступность",
     "Latency trend": "Динамика задержки",
     "Lowest price": "Минимальная цена",
-    "Speed": "Скорость"
+    "Speed": "Скорость",
+    "{{provider}} (Disabled by the site)": "{{provider}} (отключено администрацией сайта)",
+    "Active ({{total}})": "Активно ({{total}})",
+    "API channel": "канал API",
+    "API channels": "каналов API",
+    "Channels: {{total}}": "Каналы: {{total}}",
+    "Inactive ({{total}})": "Неактивно ({{total}})",
+    "Supplier channel type is not enabled by the site": "Этот тип каналов поставщика не включён на сайте",
+    "Tag: {{tag}}": "Тег: {{tag}}",
+    "The site has disabled this channel type. The channel still runs, but changes cannot be saved. Contact the site administrator or choose another type to make changes.": "Администрация сайта отключила этот тип каналов. Канал продолжает работать, но сохранить изменения нельзя. Чтобы внести изменения, обратитесь к администратору сайта или выберите другой тип."
   }
 }

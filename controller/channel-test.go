@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -493,8 +494,19 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	if resp != nil {
 		httpResp = resp.(*http.Response)
 		if httpResp.StatusCode != http.StatusOK {
-			err := service.RelayErrorHandler(c.Request.Context(), httpResp, true, info.ApiKey)
-			common.SysError(common.LogText(
+			redactor := channelTestErrorRedactor(channel)
+			// The shared formatter can log the body before returning an error.
+			responseBody, readErr := io.ReadAll(httpResp.Body)
+			if closeErr := httpResp.Body.Close(); closeErr != nil {
+				common.SysError(redactor.Replace(common.LogText("failed to close response body: %s", closeErr.Error())))
+			}
+			if readErr != nil {
+				responseBody = nil
+			}
+			httpResp.Body = io.NopCloser(strings.NewReader(redactor.Replace(string(responseBody))))
+			err := service.RelayErrorHandler(c.Request.Context(), httpResp, true, "")
+			err.SetMessage(redactor.Replace(err.Error()))
+			common.SysError(redactor.Replace(common.LogText(
 				"channel test bad response: channel_id=%d name=%s type=%d model=%s endpoint_type=%s status=%d err=%v",
 				channel.Id,
 				channel.Name,
@@ -503,7 +515,7 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 				endpointType,
 				httpResp.StatusCode,
 				err,
-			))
+			)))
 			return testResult{
 				context:     c,
 				localErr:    err,
@@ -894,6 +906,43 @@ func buildTestRequest(model string, endpointType string, channel *model.Channel,
 	return testRequest
 }
 
+func channelTestErrorRedactor(channel *model.Channel) *strings.Replacer {
+	keys := []string{channel.Key}
+	if channel.ChannelInfo.IsMultiKey {
+		keys = channel.GetKeys()
+	}
+	patterns := make([]string, 0, 2*len(keys))
+	for _, key := range keys {
+		// GetKeys can return raw JSON string entries for array-backed keys.
+		var decoded string
+		trimmed := strings.TrimSpace(key)
+		if strings.HasPrefix(trimmed, `"`) && common.UnmarshalJsonStr(trimmed, &decoded) == nil {
+			trimmed = decoded
+		}
+		values := []string{key}
+		if trimmed != key {
+			values = append(values, trimmed)
+		}
+		for _, value := range values {
+			if strings.TrimSpace(value) == "" {
+				continue
+			}
+			patterns = append(patterns, value)
+			encoded, err := common.Marshal(value)
+			if err == nil && len(encoded) >= 2 && string(encoded[1:len(encoded)-1]) != value {
+				patterns = append(patterns, string(encoded[1:len(encoded)-1]))
+			}
+		}
+	}
+	// Match longer keys first when one key is a prefix of another.
+	slices.SortFunc(patterns, func(a, b string) int { return len(b) - len(a) })
+	replacements := make([]string, 0, 2*len(patterns))
+	for _, pattern := range patterns {
+		replacements = append(replacements, pattern, "[REDACTED]")
+	}
+	return strings.NewReplacer(replacements...)
+}
+
 func TestChannel(c *gin.Context) {
 	channelId, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
@@ -928,13 +977,14 @@ func TestChannel(c *gin.Context) {
 	}
 	result := testChannel(requestCtx, channel, testUserID, testModel, endpointType, isStream)
 	if result.localErr != nil {
+		redactor := channelTestErrorRedactor(channel)
 		resp := gin.H{
 			"success": false,
-			"message": result.localErr.Error(),
+			"message": redactor.Replace(result.localErr.Error()),
 			"time":    0.0,
 		}
 		if result.newAPIError != nil {
-			resp["error_code"] = result.newAPIError.GetErrorCode()
+			resp["error_code"] = redactor.Replace(string(result.newAPIError.GetErrorCode()))
 		}
 		c.JSON(http.StatusOK, resp)
 		return
@@ -944,11 +994,12 @@ func TestChannel(c *gin.Context) {
 	go channel.UpdateResponseTime(milliseconds)
 	consumedTime := float64(milliseconds) / 1000.0
 	if result.newAPIError != nil {
+		redactor := channelTestErrorRedactor(channel)
 		c.JSON(http.StatusOK, gin.H{
 			"success":    false,
-			"message":    result.newAPIError.Error(),
+			"message":    redactor.Replace(result.newAPIError.Error()),
 			"time":       consumedTime,
-			"error_code": result.newAPIError.GetErrorCode(),
+			"error_code": redactor.Replace(string(result.newAPIError.GetErrorCode())),
 		})
 		return
 	}

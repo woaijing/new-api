@@ -121,7 +121,14 @@ export function DataTableBulkActions<TData>({
 
   return (
     <>
-      <BulkActionsToolbar table={table} entityName='channel'>
+      <BulkActionsToolbar
+        table={table}
+        entityName={
+          table.getFilteredSelectedRowModel().rows.length === 1
+            ? t('API channel')
+            : t('API channels')
+        }
+      >
         <Tooltip>
           <TooltipTrigger
             render={

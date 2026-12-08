@@ -8113,6 +8113,15 @@
     "Availability": "可用率",
     "Latency trend": "延遲趨勢",
     "Lowest price": "最低價",
-    "Speed": "速度"
+    "Speed": "速度",
+    "{{provider}} (Disabled by the site)": "{{provider}}（站方已關閉此類型）",
+    "Active ({{total}})": "啟用（{{total}}）",
+    "API channel": "個通道",
+    "API channels": "個通道",
+    "Channels: {{total}}": "通道數：{{total}}",
+    "Inactive ({{total}})": "停用（{{total}}）",
+    "Supplier channel type is not enabled by the site": "站方未開放此供應商通道類型",
+    "Tag: {{tag}}": "標籤：{{tag}}",
+    "The site has disabled this channel type. The channel still runs, but changes cannot be saved. Contact the site administrator or choose another type to make changes.": "此類型已被站方關閉。通道仍在運作，但無法儲存變更。如需修改，請聯絡站方或改用其他類型。"
   }
 }

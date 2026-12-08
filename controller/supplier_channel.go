@@ -107,7 +107,13 @@ func findSupplierChannel(c *gin.Context) (*model.Channel, bool) {
 	return &ch, true
 }
 
+var errSupplierChannelTypeDisabled = errors.New("Supplier channel type is not enabled by the site")
+
 func supplierChannelError(c *gin.Context, err error) {
+	if errors.Is(err, errSupplierChannelTypeDisabled) {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage(errSupplierChannelTypeDisabled.Error()), gin.H{"code": "SUPPLIER_INVALID"})
+		return
+	}
 	if errors.Is(err, gorm.ErrRecordNotFound) || errors.Is(err, model.ErrSupplierTerms) ||
 		errors.Is(err, model.ErrSupplierConflict) || errors.Is(err, model.ErrSupplierForbidden) {
 		supplierError(c, err)
@@ -249,6 +255,9 @@ func (input supplierChannelInput) apply(ctx context.Context, ch *model.Channel) 
 	if input.Type != nil {
 		ch.Type = *input.Type
 	}
+	if !slices.Contains(policy.Types, ch.Type) {
+		return errSupplierChannelTypeDisabled
+	}
 	if input.BaseURL != nil {
 		base := strings.TrimRight(strings.TrimSpace(*input.BaseURL), "/")
 		ch.BaseURL = &base
@@ -327,7 +336,7 @@ func (input supplierChannelInput) apply(ctx context.Context, ch *model.Channel) 
 	ch.SetSetting(settings)
 	if ch.Name == "" || len(ch.Name) > 255 || ch.Models == "" ||
 		ch.BaseURL == nil || *ch.BaseURL == "" ||
-		ch.Key == "" || !slices.Contains(policy.Types, ch.Type) ||
+		ch.Key == "" ||
 		settings.ValidateTimeouts(common.RelayResponseHeaderTimeout) != nil {
 		return model.ErrSupplierTerms
 	}

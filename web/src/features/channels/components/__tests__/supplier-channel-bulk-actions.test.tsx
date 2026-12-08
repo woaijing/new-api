@@ -25,8 +25,10 @@ import {
   waitFor,
   within,
 } from '@testing-library/react'
+import i18next from 'i18next'
 import { afterEach, expect, test, vi } from 'vitest'
 
+import zh from '@/i18n/locales/zh.json'
 import { api } from '@/lib/api'
 
 import { DataTableBulkActions } from '../data-table-bulk-actions'
@@ -78,4 +80,24 @@ test('enabling a mixed selection explains the supplier restriction before submit
     )
   )
   queryClient.clear()
+})
+
+test('translates the selected channel count in the bulk toolbar', async () => {
+  const queryClient = new QueryClient()
+  i18next.addResourceBundle('zh', 'translation', zh.translation)
+  await i18next.changeLanguage('zh')
+  try {
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MixedSelection />
+      </QueryClientProvider>
+    )
+    expect(screen.getByRole('toolbar')).toHaveAccessibleDescription(
+      '2 个渠道 已选择'
+    )
+  } finally {
+    await i18next.changeLanguage('en')
+    i18next.removeResourceBundle('zh', 'translation')
+    queryClient.clear()
+  }
 })

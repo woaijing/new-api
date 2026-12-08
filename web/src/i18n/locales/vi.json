@@ -8113,6 +8113,15 @@
     "Availability": "Mức độ khả dụng",
     "Latency trend": "Xu hướng độ trễ",
     "Lowest price": "Giá thấp nhất",
-    "Speed": "Tốc độ"
+    "Speed": "Tốc độ",
+    "{{provider}} (Disabled by the site)": "{{provider}} (đã bị trang web tắt)",
+    "Active ({{total}})": "Đang bật ({{total}})",
+    "API channel": "kênh API",
+    "API channels": "kênh API",
+    "Channels: {{total}}": "Số kênh: {{total}}",
+    "Inactive ({{total}})": "Đã tắt ({{total}})",
+    "Supplier channel type is not enabled by the site": "Trang web chưa bật loại kênh nhà cung cấp này",
+    "Tag: {{tag}}": "Nhãn: {{tag}}",
+    "The site has disabled this channel type. The channel still runs, but changes cannot be saved. Contact the site administrator or choose another type to make changes.": "Trang web đã tắt loại kênh này. Kênh vẫn hoạt động nhưng không thể lưu thay đổi. Hãy liên hệ với quản trị viên trang web hoặc chọn loại khác để chỉnh sửa."
   }
 }

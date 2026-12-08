@@ -146,7 +146,7 @@ test.each([
   }
 )
 
-test('hides edit, copy and key management for a supplier channel', async () => {
+test('shows edit and hides copy and key management for a supplier channel', async () => {
   const channel = channelSchema.parse({
     id: 3,
     name: 'Supplier channel',
@@ -176,7 +176,7 @@ test('hides edit, copy and key management for a supplier channel', async () => {
     </QueryClientProvider>
   )
 
-  expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: 'Edit' })).toBeVisible()
   await user.click(screen.getByRole('button', { name: 'Open menu' }))
   expect(
     await screen.findByRole('menuitem', { name: 'Test Connection' })

@@ -24,6 +24,11 @@ import {
   RouterContextProvider,
 } from '@tanstack/react-router'
 import {
+  flexRender,
+  getCoreRowModel,
+  useReactTable,
+} from '@tanstack/react-table'
+import {
   act,
   cleanup,
   fireEvent,
@@ -53,7 +58,10 @@ import {
   transformFormDataToUpdatePayload,
 } from '../../lib/channel-form'
 import { channelSchema, type Channel } from '../../types'
+import { ChannelCard } from '../channel-card'
 import { ChannelPluginExtensions } from '../channel-plugin-extensions'
+import { useChannelsColumns } from '../channels-columns'
+import { ChannelsDialogs } from '../channels-dialogs'
 import { ChannelsProvider } from '../channels-provider'
 import { ChannelMutateDrawer } from '../drawers/channel-mutate-drawer'
 
@@ -108,6 +116,7 @@ function ConfigurationHarness(props: {
   initialOpen?: boolean
   currentRow?: Channel
   clearRowOnClose?: boolean
+  supplierLayout?: 'table' | 'card'
 }) {
   const [open, setOpen] = useState(props.initialOpen ?? true)
   const [router] = useState(() =>
@@ -120,6 +129,12 @@ function ConfigurationHarness(props: {
     <QueryClientProvider client={client}>
       <RouterContextProvider router={router}>
         <ChannelsProvider>
+          {props.supplierLayout && props.currentRow && (
+            <ChannelEditEntry
+              channel={props.currentRow}
+              layout={props.supplierLayout}
+            />
+          )}
           <button type='button' onClick={() => setOpen(true)}>
             Open channel
           </button>
@@ -135,6 +150,57 @@ function ConfigurationHarness(props: {
     </QueryClientProvider>
   )
 }
+
+function ChannelEditEntry(props: {
+  channel: Channel
+  layout: 'table' | 'card'
+}) {
+  const table = useReactTable({
+    data: [props.channel],
+    columns: useChannelsColumns({ enableSelection: false }),
+    getCoreRowModel: getCoreRowModel(),
+  })
+  const row = table.getRowModel().rows[0]
+  const actions = row.getAllCells().find((cell) => cell.column.id === 'actions')
+  return (
+    <>
+      {props.layout === 'card' ? (
+        <ChannelCard row={row} isSelected={false} />
+      ) : (
+        actions &&
+        flexRender(actions.column.columnDef.cell, actions.getContext())
+      )}
+      <ChannelsDialogs />
+    </>
+  )
+}
+
+test.each(['table', 'card'] as const)(
+  'opens the supplier drawer from the %s edit action',
+  async (layout) => {
+    const user = userEvent.setup()
+    editingChannel = { ...editingChannel, supplier_id: 9, group: 'sup-9' }
+    render(
+      <ConfigurationHarness
+        currentRow={editingChannel}
+        initialOpen={false}
+        supplierLayout={layout}
+      />
+    )
+    if (layout === 'card') {
+      await user.click(screen.getByRole('button', { name: 'Open menu' }))
+      expect(
+        screen.queryByRole('menuitem', { name: /Copy/ })
+      ).not.toBeInTheDocument()
+      await user.click(screen.getByRole('menuitem', { name: 'Edit' }))
+    } else {
+      await user.click(screen.getByRole('button', { name: 'Edit' }))
+    }
+    expect(await screen.findByLabelText('Owning supplier (Group)')).toHaveValue(
+      'sup-9'
+    )
+  }
+)
 
 beforeEach(() => {
   pluginOptions = plugins
