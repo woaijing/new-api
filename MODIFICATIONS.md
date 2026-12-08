@@ -54,3 +54,4 @@
 | 2026-12-08 | T50c | 上游错误正文写进日志前，替换掉本次请求所用的渠道密钥 | `service/error.go`、`relay/*_handler.go` |
 | 2026-12-08 | T50d、T50e | 编辑渠道时先检查 `status` 字段，并且只读取一次渠道；插件保留键加入 `legal`、`supplier`、`suppliers`、`suppliers-admin` | `controller/channel.go`、`pluginkit/host.go`、`pluginkit/v1.md` |
 | 2026-12-08 | T51、T52 | 供应商控制台的渠道表单重做（抽屉）；管理端的供应商渠道模式、按所属供应商筛选、批量操作提示、候选类型设置；更新渠道表单文档 | `web/src/features/supplier-console/`、`web/src/features/channels/`、`web/src/features/suppliers-admin/`、`web/src/i18n/`、`docs/channel/supplier_channel_form.md`、`docs/channel/other_setting.md` |
+| 2026-12-08 | T53、T53b | 模型广场、模型详情、供应商页打磨：面向用户的页面只用供应商展示名，不再显示内部分组名；删除模拟的限速表、参数表和应用排行；供应商表改为响应式；详情页统一分段结构并加关键数字卡；供应商列表过滤没有模型的供应商并调整排序 | `web/src/features/pricing/`、`web/src/features/suppliers/`、`web/src/features/performance-metrics/__tests__/`、`web/src/i18n/` |
