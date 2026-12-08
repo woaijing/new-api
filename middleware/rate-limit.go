@@ -223,6 +223,16 @@ func CriticalRateLimit() func(c *gin.Context) {
 	return defNext
 }
 
+// AllowSessionRefresh uses an empty SID for requests without a verified credential.
+func AllowSessionRefresh(c *gin.Context, verifiedSID string) bool {
+	if verifiedSID == "" {
+		rateLimitRequest(c, redisIPRateLimitKey("SRF", c.ClientIP()), common.CriticalRateLimitNum, common.CriticalRateLimitDuration)
+	} else if common.SessionRefreshRateLimitEnable {
+		rateLimitRequest(c, redisRateLimitNamespace+":session:SRF:"+verifiedSID, common.SessionRefreshRateLimitNum, common.SessionRefreshRateLimitDuration)
+	}
+	return !c.IsAborted()
+}
+
 func UserCriticalRateLimit(scope string) func(c *gin.Context) {
 	if !common.CriticalRateLimitEnable {
 		return defNext

@@ -161,6 +161,9 @@ func InitEnv() {
 	CriticalRateLimitEnable = GetEnvOrDefaultBool("CRITICAL_RATE_LIMIT_ENABLE", true)
 	CriticalRateLimitNum = GetEnvOrDefault("CRITICAL_RATE_LIMIT", 20)
 	CriticalRateLimitDuration = int64(GetEnvOrDefault("CRITICAL_RATE_LIMIT_DURATION", 20*60))
+	SessionRefreshRateLimitEnable = GetEnvOrDefaultBool("SESSION_REFRESH_RATE_LIMIT_ENABLE", true)
+	SessionRefreshRateLimitNum = max(1, GetEnvOrDefault("SESSION_REFRESH_RATE_LIMIT", 120))
+	SessionRefreshRateLimitDuration = int64(max(1, GetEnvOrDefault("SESSION_REFRESH_RATE_LIMIT_DURATION", 20*60)))
 
 	SearchRateLimitEnable = GetEnvOrDefaultBool("SEARCH_RATE_LIMIT_ENABLE", true)
 	SearchRateLimitNum = GetEnvOrDefault("SEARCH_RATE_LIMIT", 10)
