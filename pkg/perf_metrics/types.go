@@ -37,6 +37,8 @@ type Summary struct {
 }
 
 type BucketPoint struct {
+	RequestCount int64   `json:"request_count"`
+	SuccessCount int64   `json:"success_count"`
 	Ts           int64   `json:"ts"`
 	AvgTtftMs    int64   `json:"avg_ttft_ms"`
 	AvgLatencyMs int64   `json:"avg_latency_ms"`
@@ -54,6 +56,7 @@ type GroupResult struct {
 }
 
 type QueryResult struct {
+	MinSamples   int64         `json:"min_samples"`
 	ModelName    string        `json:"model_name"`
 	SeriesSchema string        `json:"series_schema"`
 	Summary      *Summary      `json:"summary"`
@@ -78,10 +81,13 @@ type ModelSummary struct {
 }
 
 type SummaryAllResult struct {
-	Summary     *Summary       `json:"summary"`
-	WindowStart int64          `json:"window_start"`
-	WindowEnd   int64          `json:"window_end"`
-	Models      []ModelSummary `json:"models"`
+	Availability24h       map[string]HourlyAvailability `json:"availability_24h"`
+	AvailabilityWindowEnd int64                         `json:"availability_window_end"`
+	MinSamples            int64                         `json:"min_samples"`
+	Summary               *Summary                      `json:"summary"`
+	WindowStart           int64                         `json:"window_start"`
+	WindowEnd             int64                         `json:"window_end"`
+	Models                []ModelSummary                `json:"models"`
 	// RecentSuccessSeries contains up to 24 nonempty hours from the last 7 days,
 	// including requested models with no traffic in the summary window.
 	RecentSuccessSeries map[string][]SuccessRatePoint `json:"recent_success_series,omitempty"`

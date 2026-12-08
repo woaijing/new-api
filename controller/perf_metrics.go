@@ -9,6 +9,7 @@ import (
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/supplier_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
@@ -19,8 +20,9 @@ func usablePerfMetricGroups(c *gin.Context) []string {
 	usableGroups := service.GetUserUsableGroups(userGroup)
 	// A non-nil empty list restricts the metrics query to zero groups.
 	groups := make([]string, 0, len(usableGroups))
+	profiles := supplier_setting.GetProfiles()
 	for group := range usableGroups {
-		if group == "auto" || ratio_setting.ContainsGroupRatio(group) {
+		if group != "auto" && group != "all" && ratio_setting.ContainsGroupRatio(group) && !profiles[group].Hidden {
 			groups = append(groups, group)
 		}
 	}
@@ -48,7 +50,7 @@ func getPerfMetricsSummary(c *gin.Context, groups []string) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 		return
 	}
-	result, err := perfmetrics.QuerySummaryAll(hours, groups, recentModels...)
+	result, err := perfmetrics.CachedQuerySummaryAll(hours, groups, recentModels...)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"success": false,
@@ -80,7 +82,7 @@ func GetPerfMetrics(c *gin.Context) {
 		}
 	}
 
-	result, err := perfmetrics.Query(perfmetrics.QueryParams{
+	result, err := perfmetrics.CachedQuery(perfmetrics.QueryParams{
 		Model:         modelName,
 		Group:         c.Query("group"),
 		Hours:         hours,
