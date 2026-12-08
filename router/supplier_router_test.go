@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -900,7 +901,7 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 	const secret = "supplier-test-credential"
 	const secondSecret = "supplier-t50-second-credential"
 	const badSecret = "supplier-t50-rejected-credential"
-	var probes, embeddingProbes atomic.Int32
+	var probes, embeddingProbes, modelFetches atomic.Int32
 	var mode atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		authorization := r.Header.Get("Authorization")
@@ -914,6 +915,7 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 			return
 		}
 		if r.URL.Path == "/v1/models" {
+			modelFetches.Add(1)
 			if mode.Load() == 3 {
 				http.Redirect(w, r, "/model-catalog", http.StatusFound)
 				return
@@ -1009,7 +1011,7 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 	}
 	a, tokenA := createSupplier("sa")
 	_, tokenB := createSupplier("sb")
-	_, root := createUser("sr", common.RoleRootUser)
+	rootID, root := createUser("sr", common.RoleRootUser)
 	house := model.Channel{Name: "house-" + stamp, Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusManuallyDisabled, Key: "house-key", Models: "model-a"}
 	require.NoError(t, db.Create(&house).Error)
 	t.Cleanup(func() { assert.NoError(t, db.Delete(&house).Error) })
@@ -1231,7 +1233,14 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 		assert.Equal(t, beforeQueries, queries.Load(), "warm multi-key selection must issue no queries")
 		request("PUT", item, tokenA, fmt.Sprintf(`{"key":%q}`, secret+"\n"+badSecret), 200)
 		before = probes.Load()
-		assert.Contains(t, request("POST", item+"/enable", tokenA, `{"model":"model-a"}`, 502), "key 2")
+		failedEnable := request("POST", item+"/enable", tokenA, `{"model":"model-a"}`, 502)
+		var failure struct {
+			Code   string `json:"code"`
+			Detail string `json:"detail"`
+		}
+		require.NoError(t, common.UnmarshalJsonStr(failedEnable, &failure))
+		assert.Equal(t, "SUPPLIER_UPSTREAM_FAILED", failure.Code)
+		assert.Equal(t, "key 2: upstream HTTP 401", failure.Detail)
 		assert.Equal(t, before+2, probes.Load())
 		assert.Contains(t, request("GET", item, tokenA, "", 200), `"status":2`)
 		request("PUT", item, tokenA, fmt.Sprintf(`{"key":%q}`, keys), 200)
@@ -1477,7 +1486,12 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 		require.NoError(t, err)
 		require.Contains(t, string(logged), "supplier channel test log capture")
 		var auditLogs []model.AuditLog
-		require.NoError(t, db.Find(&auditLogs).Error)
+		require.NoError(t, db.Where("user_id IN (?)", db.Model(&model.User{}).
+			Select("id").Where("username IN ?", []string{"sa" + stamp, "sb" + stamp, "sr" + stamp})).
+			Find(&auditLogs).Error)
+		require.True(t, slices.ContainsFunc(auditLogs, func(event model.AuditLog) bool {
+			return event.UserId == rootID && event.Action == "channel.update" && event.Success
+		}), "expected a successful site channel update in the audit log")
 		audit, err := common.Marshal(auditLogs)
 		require.NoError(t, err)
 		for _, credential := range []string{secret, secondSecret, badSecret} {
@@ -1493,5 +1507,8 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 		Select("id").Where("username IN ?", []string{"sa" + stamp, "sb" + stamp})).
 		UpdateColumns(map[string]any{"channel_write_minute": futureMinute, "channel_write_count": 1}).Error)
 	request("POST", path, tokenA, input, 429)
-	request("POST", path+"/fetch-models", tokenB, `{}`, 429)
+	beforeFetches := modelFetches.Load()
+	preview := fmt.Sprintf(`{"type":1,"base_url":%q,"key":%q}`, upstream.URL, secret)
+	assert.Contains(t, request("POST", path+"/fetch-models", tokenB, preview, 429), "SUPPLIER_RATE_LIMITED")
+	assert.Equal(t, beforeFetches, modelFetches.Load(), "a rate-limited preview must not reach the upstream")
 }
