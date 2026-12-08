@@ -438,3 +438,67 @@ func TestGlobalWebRateLimitCountsFrontendFilesInStaticBucket(t *testing.T) {
 		assert.Equal(t, "1", webCount)
 	})
 }
+
+func TestSessionRefreshRateLimitSeparatesLoginSessionsAndInvalidCredentials(t *testing.T) {
+	require.Equal(t, 20, common.CriticalRateLimitNum)
+	require.EqualValues(t, 20*60, common.CriticalRateLimitDuration)
+	require.Equal(t, 120, common.SessionRefreshRateLimitNum)
+	require.EqualValues(t, 20*60, common.SessionRefreshRateLimitDuration)
+	previousRedis, previousCritical := common.RedisEnabled, common.CriticalRateLimitEnable
+	previousRefresh := common.SessionRefreshRateLimitEnable
+	t.Cleanup(func() {
+		common.RedisEnabled, common.CriticalRateLimitEnable = previousRedis, previousCritical
+		common.SessionRefreshRateLimitEnable = previousRefresh
+	})
+	common.CriticalRateLimitEnable, common.SessionRefreshRateLimitEnable = true, true
+
+	for _, backend := range []string{"memory", "redis"} {
+		t.Run(backend, func(t *testing.T) {
+			common.RedisEnabled = false
+			var redisServer *miniredis.Miniredis
+			if backend == "redis" {
+				redisServer, _ = useRateLimitMiniRedis(t)
+			}
+			router := gin.New()
+			require.NoError(t, router.SetTrustedProxies(nil))
+			router.GET("/login", CriticalRateLimit(), func(c *gin.Context) {
+				c.Status(http.StatusNoContent)
+			})
+			for path, sid := range map[string]string{
+				"/session-a": common.GetUUID(),
+				"/session-b": common.GetUUID(),
+				"/invalid":   "",
+			} {
+				router.GET(path, func(c *gin.Context) {
+					if AllowSessionRefresh(c, sid) {
+						c.Status(http.StatusNoContent)
+					}
+				})
+			}
+			take := func(path, ip string) *httptest.ResponseRecorder {
+				return performRateLimitRequest(router, path, ip+":1234")
+			}
+			const ip = "192.0.2.55"
+			for range 120 {
+				require.Equal(t, http.StatusNoContent, take("/session-a", ip).Code)
+			}
+			limitedSession := take("/session-a", ip)
+			assert.Equal(t, http.StatusTooManyRequests, limitedSession.Code)
+			assert.Equal(t, "1200", limitedSession.Header().Get("Retry-After"))
+			for range 20 {
+				require.Equal(t, http.StatusNoContent, take("/login", ip).Code)
+				require.Equal(t, http.StatusNoContent, take("/invalid", ip).Code)
+			}
+			login := take("/login", ip)
+			assert.Equal(t, http.StatusTooManyRequests, login.Code)
+			assert.Equal(t, "1200", login.Header().Get("Retry-After"))
+			assert.Equal(t, http.StatusTooManyRequests, take("/invalid", ip).Code)
+			assert.Equal(t, http.StatusNoContent, take("/session-b", ip).Code)
+			assert.Equal(t, http.StatusNoContent, take("/invalid", "192.0.2.56").Code)
+			if redisServer != nil {
+				redisServer.FastForward(20 * time.Minute)
+				assert.Equal(t, http.StatusNoContent, take("/login", ip).Code)
+			}
+		})
+	}
+}

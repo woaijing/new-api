@@ -471,6 +471,15 @@ func ListActiveUserSessions(userID int, currentSID string, now int64) ([]UserSes
 // recognized previous digest outside its grace window is treated as reuse;
 // an unknown secret never revokes the victim session.
 func RotateUserSessionRefresh(userID int, sid, presentedHash, nextHash string, now int64, grace time.Duration) (*UserSession, error) {
+	return RotateUserSessionRefreshWithLimit(userID, sid, presentedHash, nextHash, now, grace, nil)
+}
+
+var ErrUserSessionRefreshDenied = errors.New("session refresh denied by rate limiter")
+
+// RotateUserSessionRefreshWithLimit checks the budget before changing the session.
+// The limiter receives the verified SID for current and grace-period credentials,
+// or an empty SID before revocation for replay.
+func RotateUserSessionRefreshWithLimit(userID int, sid, presentedHash, nextHash string, now int64, grace time.Duration, allow func(verifiedSID string) bool) (*UserSession, error) {
 	if userID <= 0 || sid == "" || presentedHash == "" || nextHash == "" || hmac.Equal([]byte(presentedHash), []byte(nextHash)) {
 		return nil, ErrUserSessionInvalid
 	}
@@ -481,17 +490,35 @@ func RotateUserSessionRefresh(userID int, sid, presentedHash, nextHash string, n
 	if graceSeconds < 0 {
 		return nil, ErrUserSessionInvalid
 	}
+	reject := func(err error) (*UserSession, error) {
+		if allow != nil && !allow("") {
+			return nil, ErrUserSessionRefreshDenied
+		}
+		return nil, err
+	}
+	chargedSession := false
 	for range 3 {
 		cacheDeadline := userSessionCacheDeadline()
 		var session UserSession
 		if err := DB.Where("sid = ? AND user_id = ?", sid, userID).First(&session).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return reject(err)
+			}
 			return nil, err
 		}
 		if session.Status != UserSessionStatusActive || session.RevokedAt != 0 || session.ExpiresAt <= now {
-			return nil, ErrUserSessionInactive
+			return reject(ErrUserSessionInactive)
 		}
 
-		if hmac.Equal([]byte(session.RefreshHash), []byte(presentedHash)) {
+		current := hmac.Equal([]byte(session.RefreshHash), []byte(presentedHash))
+		previous := session.PreviousRefreshHash != "" && hmac.Equal([]byte(session.PreviousRefreshHash), []byte(presentedHash))
+		if (current || previous && now <= session.PreviousValidUntil) && !chargedSession {
+			if allow != nil && !allow(sid) {
+				return nil, ErrUserSessionRefreshDenied
+			}
+			chargedSession = true
+		}
+		if current {
 			result := DB.Model(&UserSession{}).
 				Where("sid = ? AND user_id = ? AND status = ? AND revoked_at = ? AND expires_at > ? AND refresh_hash = ?",
 					sid, userID, UserSessionStatusActive, 0, now, presentedHash).
@@ -525,11 +552,15 @@ func RotateUserSessionRefresh(userID int, sid, presentedHash, nextHash string, n
 			return &session, nil
 		}
 
-		if session.PreviousRefreshHash == "" || !hmac.Equal([]byte(session.PreviousRefreshHash), []byte(presentedHash)) {
-			return nil, ErrUserSessionRefreshInvalid
+		if !previous {
+			return reject(ErrUserSessionRefreshInvalid)
 		}
 		if now <= session.PreviousValidUntil {
 			return &session, ErrUserSessionRefreshRace
+		}
+
+		if allow != nil && !allow("") {
+			return nil, ErrUserSessionRefreshDenied
 		}
 
 		// Once a known previous token is replayed outside the grace window the
@@ -560,7 +591,7 @@ func RotateUserSessionRefresh(userID int, sid, presentedHash, nextHash string, n
 		}
 		return nil, ErrUserSessionRefreshReuse
 	}
-	return nil, ErrUserSessionRefreshInvalid
+	return reject(ErrUserSessionRefreshInvalid)
 }
 
 func RevokeUserSession(userID int, sid, reason string) (bool, error) {

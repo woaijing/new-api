@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 )
 
 const RefreshCookieName = "new_api_refresh"
@@ -232,38 +233,59 @@ func advanceCurrentSessionToVersion(identity AuthIdentity, nextUserAuthVersion i
 }
 
 func RefreshLoginSession(rawRefreshToken, expectedSID, ip, userAgent string) (*AuthBundle, *model.User, error) {
+	return RefreshLoginSessionWithLimit(rawRefreshToken, expectedSID, ip, userAgent, nil)
+}
+
+// RefreshLoginSessionWithLimit checks an IP budget for invalid credentials and a
+// session budget for verified credentials before any rotation or revocation.
+func RefreshLoginSessionWithLimit(rawRefreshToken, expectedSID, ip, userAgent string, allow func(verifiedSID string) bool) (*AuthBundle, *model.User, error) {
+	reject := func(err error) (*AuthBundle, *model.User, error) {
+		if allow != nil && !allow("") {
+			return nil, nil, model.ErrUserSessionRefreshDenied
+		}
+		return nil, nil, err
+	}
 	sid, secret, ok := splitRefreshToken(rawRefreshToken)
 	if !ok {
-		return nil, nil, ErrRefreshTokenInvalid
+		return reject(ErrRefreshTokenInvalid)
 	}
 	if expectedSID = strings.TrimSpace(expectedSID); expectedSID != "" && expectedSID != sid {
-		return nil, nil, ErrLoginSessionMismatch
+		return reject(ErrLoginSessionMismatch)
 	}
 	session, err := model.GetUserSessionCached(sid)
 	if err != nil {
 		if errors.Is(err, model.ErrUserSessionInactive) {
-			return nil, nil, ErrLoginSessionRevoked
+			return reject(ErrLoginSessionRevoked)
 		}
-		return nil, nil, ErrRefreshTokenInvalid
+		return reject(ErrRefreshTokenInvalid)
 	}
 	if session.Status != model.UserSessionStatusActive || session.RevokedAt != 0 || session.ExpiresAt <= time.Now().Unix() {
-		return nil, nil, ErrLoginSessionRevoked
+		return reject(ErrLoginSessionRevoked)
 	}
 	userCache, err := model.GetUserCache(session.UserID)
 	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return reject(err)
+		}
 		return nil, nil, err
 	}
 	currentUser, err := model.GetSelfUserById(session.UserID)
 	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return reject(err)
+		}
 		return nil, nil, err
 	}
 	if userCache.Status != common.UserStatusEnabled || userCache.AuthVersion != session.UserAuthVersion ||
 		currentUser.Status != common.UserStatusEnabled || currentUser.AuthVersion != session.UserAuthVersion {
+		if allow != nil && !allow("") {
+			return nil, nil, model.ErrUserSessionRefreshDenied
+		}
 		_, _ = model.RevokeUserSession(session.UserID, session.SID, "user_security_changed")
 		return nil, nil, ErrLoginSessionRevoked
 	}
 	nextSecret := deriveNextRefreshSecret(sid, secret)
-	rotated, err := model.RotateUserSessionRefresh(session.UserID, sid, hashRefreshSecret(secret), hashRefreshSecret(nextSecret), time.Now().Unix(), RefreshReplayWindow)
+	rotated, err := model.RotateUserSessionRefreshWithLimit(session.UserID, sid, hashRefreshSecret(secret), hashRefreshSecret(nextSecret), time.Now().Unix(), RefreshReplayWindow, allow)
 	if err != nil {
 		if errors.Is(err, model.ErrUserSessionRefreshRace) && rotated != nil &&
 			hashRefreshSecret(nextSecret) == rotated.RefreshHash {
@@ -362,8 +384,7 @@ func ClearRefreshCookie(c *gin.Context) {
 // /api/user/auth, so a page at / cannot tell whether a login session exists;
 // without this hint the frontend has to POST /api/user/auth/refresh on every
 // cold boot just to learn that an anonymous visitor is anonymous. That request
-// is guaranteed to 401 and still consumes a slot of the IP-keyed
-// CriticalRateLimit budget shared by everyone behind the same address.
+// consumes a slot of the IP-keyed budget for invalid refresh credentials.
 //
 // The value is the constant "1" and carries no credential: it states that a
 // Refresh Cookie was issued, never who for. Authorization still derives solely
