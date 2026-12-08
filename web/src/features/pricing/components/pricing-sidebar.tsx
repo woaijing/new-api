@@ -228,7 +228,12 @@ export const PricingSidebar = memo(function PricingSidebar(
       count: props.models.length,
     },
     ...Object.entries(props.suppliers ?? {})
-      .filter(([group]) => !EXCLUDED_GROUPS.includes(group))
+      .filter(
+        ([group]) =>
+          !EXCLUDED_GROUPS.includes(group) &&
+          (group === props.groupFilter ||
+            (counts.suppliers.get(group) ?? 0) > 0)
+      )
       .sort(
         ([a, left], [b, right]) => left.sort - right.sort || a.localeCompare(b)
       )

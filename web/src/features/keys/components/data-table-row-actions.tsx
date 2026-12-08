@@ -52,6 +52,7 @@ import { resolveChatUrl, type ChatPreset } from '@/features/chat/lib/chat-links'
 import { sendToFluent } from '@/features/chat/lib/send-to-fluent'
 import { encodeChannelConnectionInfo } from '@/lib/channel-connection-info'
 import { copyToClipboard } from '@/lib/copy-to-clipboard'
+import { resolveExampleApiAddress } from '@/lib/example-api-address'
 import { handleServerError } from '@/lib/handle-server-error'
 
 import { updateApiKeyStatus } from '../api'
@@ -64,12 +65,14 @@ function getServerAddress(): string {
     const raw = localStorage.getItem('status')
     if (raw) {
       const status = JSON.parse(raw)
-      if (status.server_address) return status.server_address as string
+      if (typeof status.server_address === 'string' && status.server_address) {
+        return resolveExampleApiAddress(status.server_address)
+      }
     }
   } catch {
     /* empty */
   }
-  return window.location.origin
+  return resolveExampleApiAddress(undefined)
 }
 
 type DataTableRowActionsProps<TData> = {

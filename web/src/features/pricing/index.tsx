@@ -73,7 +73,6 @@ export function ModelCatalog(props: ModelCatalogProps) {
     groupRatio,
     usableGroup,
     endpointMap,
-    autoGroups,
     modelOrder,
     isLoading,
     error,
@@ -274,7 +273,7 @@ export function ModelCatalog(props: ModelCatalogProps) {
           value={searchInput}
           onChange={setSearchInput}
           onClear={clearSearch}
-          placeholder={t('Search model name, provider, endpoint, or tag...')}
+          placeholder={t('Search model name, vendor, description, or tag...')}
           className={fixedSupplier ? 'mt-4' : 'mx-auto mt-4 max-w-2xl sm:mt-6'}
         />
       </header>
@@ -355,7 +354,6 @@ export function ModelCatalog(props: ModelCatalogProps) {
                 { path?: string; method?: string }
               >) || {}
             }
-            autoGroups={autoGroups || []}
             priceRate={priceRate ?? 1}
             usdExchangeRate={usdExchangeRate ?? 1}
             tokenUnit={tokenUnit}

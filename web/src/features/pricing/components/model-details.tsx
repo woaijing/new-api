@@ -41,7 +41,6 @@ import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 import { getLobeIcon } from '@/lib/lobe-icon'
 import { cn } from '@/lib/utils'
-import { useAuthStore } from '@/stores/auth-store'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import { DEFAULT_TOKEN_UNIT } from '../constants'
@@ -760,40 +759,6 @@ function PriceSection(props: {
   )
 }
 
-// ----------------------------------------------------------------------------
-// Auto group chain (used inside group pricing section)
-// ----------------------------------------------------------------------------
-
-function DefaultSupplierOrder(props: {
-  model: PricingModel
-  autoGroups: string[]
-}) {
-  const { t, i18n } = useTranslation()
-  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
-  const signedIn = useAuthStore((state) => Boolean(state.auth.user))
-  const suppliers = props.autoGroups.flatMap((group) => {
-    const supplier = props.model.suppliers?.find((item) => item.group === group)
-    return supplier ? [supplier] : []
-  })
-  if (!signedIn || suppliers.length === 0) return null
-
-  return (
-    <div className='space-y-2 text-sm'>
-      <h3 className='font-medium'>{t('Your default supplier order')}</h3>
-      <ol className='flex flex-wrap gap-2'>
-        {suppliers.map((supplier, index) => (
-          <li key={supplier.group}>
-            <Badge variant='outline'>
-              {formatNumber(index + 1, locale)}.{' '}
-              <SupplierIdentity supplier={supplier} />
-            </Badge>
-          </li>
-        ))}
-      </ol>
-    </div>
-  )
-}
-
 type DynamicPriceOptions = Parameters<typeof getDynamicPriceEntries>[1]
 type DynamicPricingTier = ReturnType<typeof getDynamicPricingTiers>[number]
 type DynamicFormattedPricesByTier = Map<DynamicPricingTier, Map<string, string>>
@@ -1335,7 +1300,6 @@ export interface ModelDetailsContentProps {
   groupRatio: Record<string, number>
   usableGroup: Record<string, { desc: string; ratio: number }>
   endpointMap: Record<string, { path?: string; method?: string }>
-  autoGroups: string[]
   priceRate: number
   usdExchangeRate: number
   tokenUnit: TokenUnit
@@ -1551,10 +1515,6 @@ export function ModelDetailsContent(props: ModelDetailsContentProps) {
             model={props.model}
             options={props}
           />
-          <DefaultSupplierOrder
-            model={props.model}
-            autoGroups={props.autoGroups}
-          />
         </section>
       )}
       <section
@@ -1702,7 +1662,6 @@ export function ModelDetails() {
     groupRatio,
     usableGroup,
     endpointMap,
-    autoGroups,
     isLoading,
     priceRate,
     usdExchangeRate,
@@ -1782,7 +1741,6 @@ export function ModelDetails() {
           model={model}
           groupRatio={groupRatio || {}}
           usableGroup={usableGroup || {}}
-          autoGroups={autoGroups || []}
           priceRate={priceRate ?? 1}
           usdExchangeRate={usdExchangeRate ?? 1}
           tokenUnit={tokenUnit}

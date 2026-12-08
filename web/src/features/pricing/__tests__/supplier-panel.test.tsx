@@ -81,6 +81,7 @@ function renderPanel(
     signedIn?: boolean
     setting?: object
     age?: number
+    missingMetrics?: boolean
     hideWeekly?: boolean
     preferred?: { price?: string; speed?: string; balanced?: string }
   } = {}
@@ -123,22 +124,24 @@ function renderPanel(
           success: true,
           snapshot_age_sec: options.age ?? 12,
           preferred: options.preferred,
-          data: {
-            alpha: {
-              request_count: 2,
-              success_rate: 0,
-              avg_ttft_ms: 200,
-              avg_tps: 0,
-              window_sec: 6366,
-            },
-            beta: {
-              request_count: 2,
-              success_rate: 0.75,
-              avg_ttft_ms: 100,
-              avg_tps: 30,
-              window_sec: 6366,
-            },
-          },
+          data: options.missingMetrics
+            ? {}
+            : {
+                alpha: {
+                  request_count: 2,
+                  success_rate: 0,
+                  avg_ttft_ms: 200,
+                  avg_tps: 0,
+                  window_sec: 6366,
+                },
+                beta: {
+                  request_count: 2,
+                  success_rate: 0.75,
+                  avg_ttft_ms: 100,
+                  avg_tps: 30,
+                  window_sec: 6366,
+                },
+              },
         },
       }
     }
@@ -429,4 +432,29 @@ it('omits the weekly availability column when every supplier lacks a rate', asyn
   expect(
     screen.queryByRole('columnheader', { name: '7-day availability' })
   ).not.toBeInTheDocument()
+})
+
+it('provides one card fallback per supplier when all metrics are missing', async () => {
+  renderPanel({ missingMetrics: true, hideWeekly: true })
+  await screen.findByText('Snapshot age: 12 seconds')
+  for (const name of [/Alpha/, /Beta/]) {
+    const row = screen.getByRole('row', { name })
+    expect(within(row).getAllByText('No data')).toHaveLength(1)
+  }
+})
+
+it('pairs each available card metric with its label, including output speed', async () => {
+  renderPanel()
+  await screen.findByText('Snapshot age: 12 seconds')
+  const row = screen.getByRole('row', { name: /Beta/ })
+  expect(
+    within(row).getByRole('cell', { name: 'Average TTFT 100 ms' })
+  ).toBeVisible()
+  expect(
+    within(row).getByRole('cell', { name: 'Output speed 30 tokens/s' })
+  ).toBeVisible()
+  expect(
+    within(row).getByRole('cell', { name: 'Success rate 75%' })
+  ).toBeVisible()
+  expect(within(row).queryByText('No data')).not.toBeInTheDocument()
 })

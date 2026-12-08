@@ -79,7 +79,6 @@ export function usePricingData(enabled = true) {
     groupRatio: data?.group_ratio ?? {},
     usableGroup: data?.usable_group ?? {},
     endpointMap: data?.supported_endpoint ?? {},
-    autoGroups: data?.auto_groups ?? [],
     modelOrder: data?.model_order,
     isLoading,
     catalogReady: isSuccess && !isFetching,

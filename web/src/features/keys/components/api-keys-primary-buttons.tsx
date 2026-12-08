@@ -38,6 +38,7 @@ import {
 } from '@/components/ui/popover'
 import { useApiInfo } from '@/features/dashboard/hooks/use-status-data'
 import { useStatus } from '@/hooks/use-status'
+import { resolveExampleApiAddress } from '@/lib/example-api-address'
 
 import { useApiKeys } from './api-keys-provider'
 
@@ -50,12 +51,16 @@ export function ApiKeysPrimaryButtons() {
     (typeof status?.server_address === 'string' &&
       status.server_address.trim()) ||
     ''
+  const exampleAddress = resolveExampleApiAddress(serverAddress)
   const addresses = items.length
     ? items
     : [
         {
-          url: serverAddress || window.location.origin,
-          route: serverAddress ? t('Default API address') : t('Current domain'),
+          url: exampleAddress,
+          route:
+            serverAddress && serverAddress === exampleAddress
+              ? t('Default API address')
+              : t('Current domain'),
           description: '',
         },
       ]

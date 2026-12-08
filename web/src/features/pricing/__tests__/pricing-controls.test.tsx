@@ -412,6 +412,40 @@ describe('pricing controls', () => {
     expect(price.closest('label')).toHaveTextContent('1')
   })
 
+  it('hides unused suppliers but keeps the active zero-count option removable', async () => {
+    const user = userEvent.setup()
+    const props = toolbarProps()
+    const supplier = {
+      display_name: 'Active supplier',
+      description: '',
+      icon: '',
+      tags: [],
+      sort: 0,
+    }
+    const suppliers = {
+      active: supplier,
+      default: { ...supplier, display_name: 'default' },
+    }
+    render(
+      <PricingSidebar
+        {...props}
+        models={[]}
+        suppliers={suppliers}
+        groupFilter='active'
+      />
+    )
+    expect(
+      screen.queryByRole('button', { name: /^default/i })
+    ).not.toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: /^Active supplier\s*0$/ })
+    ).toHaveAttribute('aria-pressed', 'true')
+    await user.click(
+      screen.getByRole('button', { name: /^All Suppliers\s*0$/ })
+    )
+    expect(props.onGroupChange).toHaveBeenCalledWith('all')
+  })
+
   it('changes the token unit and keeps the selected unit pressed when clicked again', async () => {
     const props = toolbarProps()
     const user = userEvent.setup()
@@ -493,7 +527,30 @@ describe('pricing controls', () => {
   })
 
   it('opens mobile filters from the left, selects a supplier, and restores focus on close', async () => {
-    const props = toolbarProps()
+    const props = {
+      ...toolbarProps(),
+      models: [
+        {
+          id: 1,
+          model_name: 'available',
+          quota_type: 0,
+          model_ratio: 1,
+          completion_ratio: 1,
+          enable_groups: ['premium'],
+          suppliers: [
+            {
+              group: 'premium',
+              ratio: 1,
+              display_name: 'Priority service',
+              description: '',
+              icon: '',
+              tags: [],
+              sort: 1,
+            },
+          ],
+        },
+      ],
+    }
     const user = userEvent.setup()
     const { rerender } = render(<PricingToolbar {...props} />)
     await user.click(screen.getByRole('button', { name: 'Filter' }))
@@ -507,13 +564,14 @@ describe('pricing controls', () => {
     rerender(
       <PricingToolbar
         {...props}
+        models={[]}
         groupFilter='premium'
         hasActiveFilters
         activeFilterCount={1}
       />
     )
     expect(
-      within(dialog).getByRole('button', { name: /Priority service/ })
+      within(dialog).getByRole('button', { name: /^Priority service\s*0$/ })
     ).toHaveAttribute('aria-pressed', 'true')
     await user.click(within(dialog).getByRole('button', { name: 'Reset' }))
     expect(props.onClearFilters).toHaveBeenCalledOnce()

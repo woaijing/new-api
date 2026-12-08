@@ -259,7 +259,8 @@ export function SupplierPanel(props: {
                 {preference.signedIn && <TableHead>{t('Enabled')}</TableHead>}
               </TableRow>
             </TableHeader>
-            <TableBody className='grid gap-3 @min-[700px]/suppliers:table-row-group'>
+            {/* The shared table sets a row height that grid cards must override. */}
+            <TableBody className='grid gap-3 @min-[700px]/suppliers:table-row-group @max-[700px]/suppliers:[&_tr:last-child]:border [&>tr]:h-auto @min-[700px]/suppliers:[&>tr]:h-15'>
               {rows.map((supplier) => {
                 const metric = metrics[supplier.group]
                 const weeklyRate =
@@ -289,7 +290,60 @@ export function SupplierPanel(props: {
                     ? t('{{value}} tokens/s', {
                         value: formatNumber(metric.avg_tps, locale),
                       })
-                    : unavailable
+                    : undefined
+                const metricCells: {
+                  label: string
+                  value?: string
+                  showWindow?: boolean
+                  wideColumn?: boolean
+                }[] = [
+                  {
+                    label: t('Average TTFT'),
+                    showWindow: true,
+                    value:
+                      metric?.avg_ttft_ms > 0
+                        ? t('{{value}} ms', {
+                            value: formatNumber(metric.avg_ttft_ms, locale),
+                          })
+                        : undefined,
+                  },
+                  {
+                    label: t('Average latency'),
+                    value:
+                      metric?.avg_latency_ms > 0
+                        ? t('{{value}} ms', {
+                            value: formatNumber(metric.avg_latency_ms, locale),
+                          })
+                        : undefined,
+                  },
+                  {
+                    label: t('Output speed'),
+                    wideColumn: true,
+                    value: speed,
+                  },
+                  {
+                    label: t('Success rate'),
+                    value: metric
+                      ? t('{{value}}%', {
+                          value: formatNumber(
+                            metric.success_rate * 100,
+                            locale
+                          ),
+                        })
+                      : undefined,
+                  },
+                ]
+                if (showWeekly) {
+                  metricCells.push({
+                    label: t('7-day availability'),
+                    value:
+                      weeklyRate != null
+                        ? t('{{value}}%', {
+                            value: formatNumber(weeklyRate * 100, locale),
+                          })
+                        : undefined,
+                  })
+                }
                 const prices = showTokenPrices
                   ? supplierTokenPrices(
                       base,
@@ -301,9 +355,9 @@ export function SupplierPanel(props: {
                 return (
                   <TableRow
                     key={supplier.group}
-                    className='grid min-w-0 grid-cols-2 rounded-lg border p-2 @min-[700px]/suppliers:table-row @min-[700px]/suppliers:rounded-none @min-[700px]/suppliers:border-x-0 @min-[700px]/suppliers:border-t-0'
+                    className='grid min-w-0 grid-cols-2 gap-x-2 rounded-lg border p-2 @min-[700px]/suppliers:table-row @min-[700px]/suppliers:rounded-none @min-[700px]/suppliers:border-x-0 @min-[700px]/suppliers:border-t-0'
                   >
-                    <TableCell className='col-span-2 max-w-52 min-w-0 [overflow-wrap:anywhere]'>
+                    <TableCell className='col-span-2 min-w-0 [overflow-wrap:anywhere] @min-[700px]/suppliers:max-w-52'>
                       <SupplierIdentity supplier={supplier} />
                       {strategies.length > 0 && (
                         <div className='mt-1 flex flex-wrap gap-1'>
@@ -334,7 +388,7 @@ export function SupplierPanel(props: {
                           'mt-1',
                           !supplier.description &&
                             !supplier.tags?.length &&
-                            '@min-[1180px]/suppliers:hidden'
+                            '@max-[700px]/suppliers:hidden @min-[1180px]/suppliers:hidden'
                         )}
                       >
                         <CollapsibleTrigger
@@ -361,7 +415,7 @@ export function SupplierPanel(props: {
                               ))}
                             </div>
                           )}
-                          <dl className='space-y-1 @min-[1180px]/suppliers:hidden'>
+                          <dl className='hidden space-y-1 @min-[700px]/suppliers:block @min-[1180px]/suppliers:hidden'>
                             {prices && (
                               <div>
                                 <dt>{t('Cache read price')}</dt>
@@ -370,7 +424,7 @@ export function SupplierPanel(props: {
                             )}
                             <div>
                               <dt>{t('Output speed')}</dt>
-                              <dd>{speed}</dd>
+                              <dd>{speed ?? unavailable}</dd>
                             </div>
                           </dl>
                         </CollapsibleContent>
@@ -384,13 +438,16 @@ export function SupplierPanel(props: {
                         <SupplierCell label={t('Output price')}>
                           {prices[1]}
                         </SupplierCell>
-                        <TableCell className='hidden @min-[1180px]/suppliers:table-cell'>
+                        <SupplierCell
+                          label={t('Cache read price')}
+                          className='col-span-2 @min-[700px]/suppliers:hidden @min-[1180px]/suppliers:table-cell'
+                        >
                           {prices[2]}
-                        </TableCell>
+                        </SupplierCell>
                       </>
                     )}
                     {showPriceSummary && (
-                      <SupplierCell label={t('Price')}>
+                      <SupplierCell label={t('Price')} className='col-span-2'>
                         <ModelPriceCell
                           model={{
                             ...props.model,
@@ -403,57 +460,44 @@ export function SupplierPanel(props: {
                         />
                       </SupplierCell>
                     )}
-                    <SupplierCell label={t('Average TTFT')}>
-                      {metric?.avg_ttft_ms > 0
-                        ? t('{{value}} ms', {
-                            value: formatNumber(metric.avg_ttft_ms, locale),
-                          })
-                        : unavailable}
-                      {windows.size > 1 && metric?.window_sec > 0 && (
-                        <span
-                          className='text-muted-foreground block'
-                          data-table-text='secondary'
+                    {metricCells.map(
+                      ({ label, value, showWindow, wideColumn }) => (
+                        <SupplierCell
+                          key={label}
+                          label={label}
+                          className={cn(
+                            value === undefined &&
+                              'hidden @min-[700px]/suppliers:table-cell',
+                            wideColumn &&
+                              '@min-[700px]/suppliers:hidden @min-[1180px]/suppliers:table-cell'
+                          )}
                         >
-                          {t('Last {{duration}}', {
-                            duration: formatMetricDuration(
-                              metric.window_sec,
-                              locale
-                            ),
-                          })}
-                        </span>
-                      )}
-                    </SupplierCell>
-                    <SupplierCell label={t('Average latency')}>
-                      {metric?.avg_latency_ms > 0
-                        ? t('{{value}} ms', {
-                            value: formatNumber(metric.avg_latency_ms, locale),
-                          })
-                        : unavailable}
-                    </SupplierCell>
-                    <TableCell className='hidden @min-[1180px]/suppliers:table-cell'>
-                      {speed}
-                    </TableCell>
-                    <SupplierCell label={t('Success rate')}>
-                      {metric
-                        ? t('{{value}}%', {
-                            value: formatNumber(
-                              metric.success_rate * 100,
-                              locale
-                            ),
-                          })
-                        : unavailable}
-                    </SupplierCell>
-                    {showWeekly && (
-                      <SupplierCell label={t('7-day availability')}>
-                        {weeklyRate != null
-                          ? t('{{value}}%', {
-                              value: formatNumber(weeklyRate * 100, locale),
-                            })
-                          : unavailable}
-                      </SupplierCell>
+                          {value ?? unavailable}
+                          {showWindow &&
+                            windows.size > 1 &&
+                            metric?.window_sec > 0 && (
+                              <span
+                                className='text-muted-foreground block'
+                                data-table-text='secondary'
+                              >
+                                {t('Last {{duration}}', {
+                                  duration: formatMetricDuration(
+                                    metric.window_sec,
+                                    locale
+                                  ),
+                                })}
+                              </span>
+                            )}
+                        </SupplierCell>
+                      )
+                    )}
+                    {!metricCells.some(({ value }) => value !== undefined) && (
+                      <TableCell className='text-muted-foreground col-span-2 @min-[700px]/suppliers:hidden'>
+                        {t('No data')}
+                      </TableCell>
                     )}
                     {preference.signedIn && (
-                      <SupplierCell label={t('Enabled')}>
+                      <SupplierCell label={t('Enabled')} className='col-span-2'>
                         <Switch
                           aria-label={t('Enable {{supplier}}', {
                             supplier: supplier.display_name,
@@ -497,15 +541,21 @@ const TOKEN_PRICES = [
   { type: 'cache', variable: 'cr' },
 ] as const satisfies readonly { type: PriceType; variable: string }[]
 
-function SupplierCell(props: { label: string; children: React.ReactNode }) {
+function SupplierCell(props: {
+  label: string
+  children: React.ReactNode
+  className?: string
+}) {
   return (
-    <TableCell className='min-w-0 [overflow-wrap:anywhere]'>
+    <TableCell
+      className={cn('min-w-0 [overflow-wrap:anywhere]', props.className)}
+    >
       <span
         className='text-muted-foreground block @min-[700px]/suppliers:hidden'
         data-table-text='secondary'
       >
         {props.label}
-      </span>
+      </span>{' '}
       {props.children}
     </TableCell>
   )

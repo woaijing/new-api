@@ -20,6 +20,7 @@ import { useMemo } from 'react'
 
 import type { SystemStatus } from '@/features/auth/types'
 import { useStatus } from '@/hooks/use-status'
+import { resolveExampleApiAddress } from '@/lib/example-api-address'
 
 import {
   type ChatPreset,
@@ -46,15 +47,9 @@ function extractServerAddress(status: SystemStatus | null) {
     status?.data?.server_address ??
     (status?.data as Record<string, unknown> | undefined)?.serverAddress
 
-  if (fromStatus && typeof fromStatus === 'string') {
-    return fromStatus
-  }
-
-  if (typeof window !== 'undefined') {
-    return window.location.origin
-  }
-
-  return ''
+  return resolveExampleApiAddress(
+    typeof fromStatus === 'string' ? fromStatus : undefined
+  )
 }
 
 function extractChats(status: SystemStatus | null): RawChatConfig {

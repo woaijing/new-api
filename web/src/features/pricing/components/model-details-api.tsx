@@ -27,6 +27,7 @@ import {
 } from '@/components/ai-elements/code-block'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useStatus } from '@/hooks/use-status'
+import { resolveExampleApiAddress } from '@/lib/example-api-address'
 
 import { replaceModelInPath } from '../lib/model-helpers'
 import type { PricingModel } from '../types'
@@ -436,11 +437,10 @@ function CodeSamplesSection(props: {
       (status as Record<string, unknown> | null)?.serverAddress ??
       (status?.data as Record<string, unknown> | undefined)?.server_address ??
       (status?.data as Record<string, unknown> | undefined)?.serverAddress
-    if (typeof candidate === 'string' && candidate.trim()) {
-      return candidate.trim().replace(/\/+$/, '')
-    }
-    if (typeof window !== 'undefined') return window.location.origin
-    return 'https://api.example.com'
+    const configured = typeof candidate === 'string' ? candidate.trim() : ''
+    return (
+      resolveExampleApiAddress(configured) || 'https://api.example.com'
+    ).replace(/\/+$/, '')
   }, [status])
 
   const endpoints = useMemo(() => {
