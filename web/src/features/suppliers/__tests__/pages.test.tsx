@@ -129,7 +129,13 @@ it('sorts by profile order, shows statistics and preserves free starting prices'
   expect(acme).toHaveAttribute('href', '/suppliers/Acme')
   expect(within(acme).getByText('Hosted models')).toBeVisible()
   expect(within(acme).getByText('12')).toBeVisible()
-  expect(within(acme).getByText('75%')).toBeVisible()
+  const card = acme.closest('[data-slot="card"]')
+  if (!card) throw new Error('Supplier card is missing')
+  expect(
+    within(card as HTMLElement).getAllByRole('button', {
+      name: /7-day availability.*75%/,
+    })
+  ).toHaveLength(24)
   expect(within(acme).getByText(/\$0 per million input tokens/)).toBeVisible()
   expect(within(acme).getByText(/\$0\.5 per request/)).toBeVisible()
   expect(within(acme).getByText('Disabled')).toBeVisible()
@@ -311,4 +317,57 @@ it('offers a retry when the supplier model catalog fails', async () => {
   })
   await userEvent.click(retry)
   expect(await catalog.findByText('No models found')).toBeVisible()
+})
+
+it('loads the next page of model availability in one supplier request', async () => {
+  const url = '/api/pricing/suppliers/Acme'
+  const get = mockResponses({})
+  const original = get.getMockImplementation()
+  get.mockImplementation(async (path, config) => {
+    if (path !== url) return original?.(path, config)
+    const page = (config?.params as { p: number } | undefined)?.p
+    return {
+      data: {
+        success: true,
+        data: {
+          ...supplier('Acme'),
+          models: {
+            page,
+            page_size: 10,
+            total: 11,
+            items: [
+              {
+                model_name: page === 1 ? 'first-model' : 'last-model',
+                availability_24h: null,
+              },
+            ],
+          },
+        },
+      },
+    }
+  })
+
+  renderPage('/suppliers/Acme')
+  const section = (
+    await screen.findByRole('heading', {
+      name: '24-hour availability by model',
+    })
+  ).closest('section')
+  if (!section) throw new Error('Availability section is missing')
+  expect(
+    within(section).getByRole('link', { name: 'first-model' })
+  ).toBeVisible()
+  await userEvent.click(
+    within(section).getByRole('button', { name: 'Next page' })
+  )
+  expect(
+    await within(section).findByRole('link', { name: 'last-model' })
+  ).toBeVisible()
+  expect(
+    within(section).getByRole('button', { name: 'Next page' })
+  ).toBeDisabled()
+  expect(get.mock.calls.filter(([path]) => path === url)).toEqual([
+    [url, { params: { p: 1, page_size: 10 } }],
+    [url, { params: { p: 2, page_size: 10 } }],
+  ])
 })

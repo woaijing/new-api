@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { isAxiosError } from 'axios'
 
+import type { HourlyAvailability } from '@/features/performance-metrics/types'
 import type { SupplierProfile } from '@/features/pricing/types'
 import { api } from '@/lib/api'
 import { requireServerSuccess } from '@/lib/server-error-message'
@@ -31,6 +32,18 @@ export type SupplierOverview = SupplierProfile & {
   min_price_per_request?: number
   max_context_length?: number
   availability_7d?: number
+  availability_24h?: HourlyAvailability | null
+}
+
+export type SupplierModelAvailabilityPage = {
+  page: number
+  page_size: number
+  total: number
+  items: { model_name: string; availability_24h: HourlyAvailability | null }[]
+}
+
+type SupplierDetailData = SupplierOverview & {
+  models?: SupplierModelAvailabilityPage
 }
 
 type Response<T> = { success: boolean; message?: string; data: T }
@@ -43,11 +56,13 @@ export async function getSuppliers(): Promise<SupplierOverview[]> {
 }
 
 export async function getSupplier(
-  name: string
-): Promise<SupplierOverview | null> {
+  name: string,
+  page = 1
+): Promise<SupplierDetailData | null> {
   try {
-    const response = await api.get<Response<SupplierOverview>>(
-      `/api/pricing/suppliers/${encodeURIComponent(name)}`
+    const response = await api.get<Response<SupplierDetailData>>(
+      `/api/pricing/suppliers/${encodeURIComponent(name)}`,
+      { params: { p: page, page_size: 10 } }
     )
     return requireServerSuccess(response.data).data
   } catch (error) {

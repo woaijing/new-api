@@ -16,13 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery } from '@tanstack/react-query'
 import { HeartPulse, Timer } from 'lucide-react'
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { StaticDataTable } from '@/components/data-table'
-import { getPerfMetrics } from '@/features/performance-metrics/api'
 import {
   formatLatency,
   formatThroughput,
@@ -32,13 +30,15 @@ import {
 import type { PerformanceSeriesPoint } from '@/features/performance-metrics/types'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
-import { requireServerSuccess } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 
 import { formatMetricDuration } from '../lib/metric-display'
 import type { PricingModel } from '../types'
 import { LatencyTrendChart, UptimeTrendChart } from './model-details-charts'
-import { useModelSupplierStats } from './model-details-data'
+import {
+  useModelPerformance,
+  useModelSupplierStats,
+} from './model-details-data'
 import { SupplierIdentity } from './supplier-identity'
 
 function StatCard(props: {
@@ -149,12 +149,7 @@ export function ModelDetailsCacheHitRates(props: { model: PricingModel }) {
 export function ModelDetailsPerformance(props: { model: PricingModel }) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
-  const metricsQuery = useQuery({
-    queryKey: ['perf-metrics', props.model.model_name],
-    queryFn: async () =>
-      requireServerSuccess(await getPerfMetrics(props.model.model_name, 24)),
-    staleTime: 60 * 1000,
-  })
+  const metricsQuery = useModelPerformance(props.model.model_name)
   const summary = metricsQuery.data?.data.summary
   const series = useMemo(
     () => metricsQuery.data?.data.series ?? [],

@@ -37,6 +37,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import { supplierHourlyAvailability } from '@/features/performance-metrics/hourly-availability'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 import { cn } from '@/lib/utils'
@@ -64,7 +65,12 @@ import type {
   PricingModel,
   SupplierStats,
 } from '../types'
-import { useModelSupplierStats, useModelUptime } from './model-details-data'
+import {
+  useModelPerformance,
+  useModelSupplierStats,
+  useModelUptime,
+} from './model-details-data'
+import { HourlyUptimeBars } from './model-details-uptime-sparkline'
 import { ModelPriceCell, type ModelPriceCellOptions } from './model-price-cell'
 import { SupplierIdentity } from './supplier-identity'
 
@@ -89,6 +95,11 @@ export function SupplierPanel(props: {
   })
   const stats = useModelSupplierStats(modelName, suppliers.length > 0)
   const uptime = useModelUptime(modelName)
+  const performance = useModelPerformance(modelName, suppliers.length > 0)
+  const availability = supplierHourlyAvailability(
+    performance.data?.data,
+    Math.floor(Date.now() / 1000)
+  )
   const preference = useSupplierPreference(modelName, suppliers.length > 0)
   const billingTime = useBillingTime(props.model.billing_expr)
   const pricingOptions = {
@@ -118,22 +129,27 @@ export function SupplierPanel(props: {
     metrics,
     price?.value,
     order.sort,
-    order.descending
+    order.descending,
+    availability
   )
   const enabledCount = rows.filter((supplier) =>
     preference.isEnabled(supplier.group)
   ).length
   const unavailable = '—'
-  const showWeekly = rows.some(
-    ({ group }) => uptime.data?.group_uptime_7d?.[group] != null
-  )
 
-  const sortHeader = (sort: SupplierSort, label: string) => {
+  const sortHeader = (
+    sort: SupplierSort,
+    label: string,
+    className?: string
+  ) => {
     const active = order.sort === sort
     const Direction = order.descending ? ArrowDown : ArrowUp
     const direction = order.descending ? 'descending' : 'ascending'
     return (
-      <TableHead aria-sort={active ? direction : undefined}>
+      <TableHead
+        className={className}
+        aria-sort={active ? direction : undefined}
+      >
         <Button
           variant='ghost'
           size='sm'
@@ -141,7 +157,9 @@ export function SupplierPanel(props: {
           onClick={() =>
             setOrder({
               sort,
-              descending: active ? !order.descending : sort === 'success',
+              descending: active
+                ? !order.descending
+                : sort === 'success' || sort === 'availability',
             })
           }
         >
@@ -249,13 +267,17 @@ export function SupplierPanel(props: {
                   ) : (
                     sortHeader('price', t('Price'))
                   ))}
+                {sortHeader(
+                  'availability',
+                  t('24-hour availability'),
+                  'w-[23%]'
+                )}
                 {sortHeader('ttft', t('Average TTFT'))}
                 <TableHead>{t('Average latency')}</TableHead>
                 <TableHead className='hidden @min-[1180px]/suppliers:table-cell'>
                   {t('Output speed')}
                 </TableHead>
                 {sortHeader('success', t('Success rate'))}
-                {showWeekly && <TableHead>{t('7-day availability')}</TableHead>}
                 {preference.signedIn && <TableHead>{t('Enabled')}</TableHead>}
               </TableRow>
             </TableHeader>
@@ -333,17 +355,6 @@ export function SupplierPanel(props: {
                       : undefined,
                   },
                 ]
-                if (showWeekly) {
-                  metricCells.push({
-                    label: t('7-day availability'),
-                    value:
-                      weeklyRate != null
-                        ? t('{{value}}%', {
-                            value: formatNumber(weeklyRate * 100, locale),
-                          })
-                        : undefined,
-                  })
-                }
                 const prices = showTokenPrices
                   ? supplierTokenPrices(
                       base,
@@ -460,6 +471,15 @@ export function SupplierPanel(props: {
                         />
                       </SupplierCell>
                     )}
+                    <SupplierCell
+                      label={t('24-hour availability')}
+                      className='col-span-2 min-w-0'
+                    >
+                      <HourlyUptimeBars
+                        availability={availability.get(supplier.group)}
+                        weeklyRate={weeklyRate}
+                      />
+                    </SupplierCell>
                     {metricCells.map(
                       ({ label, value, showWindow, wideColumn }) => (
                         <SupplierCell

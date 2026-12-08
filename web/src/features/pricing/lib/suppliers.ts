@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import type { HourlyAvailability } from '@/features/performance-metrics/types'
+
 import { EXCLUDED_GROUPS } from '../constants'
 import type {
   ModelSupplier,
@@ -147,17 +149,21 @@ export function getSupplierPrice(
   }
 }
 
-export type SupplierSort = 'price' | 'ttft' | 'success'
+export type SupplierSort = 'price' | 'ttft' | 'success' | 'availability'
 
 export function sortSuppliers(
   suppliers: ModelSupplier[],
   stats: Record<string, SupplierStats>,
   basePrice: number | undefined,
   sort: SupplierSort,
-  descending: boolean
+  descending: boolean,
+  availability?: ReadonlyMap<string, HourlyAvailability>
 ): ModelSupplier[] {
   const value = (supplier: ModelSupplier): number | undefined => {
     if (sort === 'price') return supplier.ratio * (basePrice ?? 1)
+    if (sort === 'availability') {
+      return availability?.get(supplier.group)?.success_rate ?? undefined
+    }
     const metrics = stats[supplier.group]
     if (!metrics) return undefined
     if (sort === 'success') return metrics.success_rate

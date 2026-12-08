@@ -86,7 +86,7 @@ const groups = [
 ]
 
 function renderModelDetails() {
-  client.setQueryData(['perf-metrics', 'test-model'], {
+  client.setQueryData(['perf-metrics', 'test-model', undefined], {
     success: true,
     data: {
       model_name: 'test-model',

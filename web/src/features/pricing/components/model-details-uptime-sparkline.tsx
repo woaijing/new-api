@@ -26,12 +26,21 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import {
+  AVAILABILITY_HOURS,
+  hourlyWindowStart,
+  SECONDS_PER_HOUR,
+} from '@/features/performance-metrics/hourly-availability'
+import {
   formatUptimePct,
   getSuccessRateDotClass,
+  getSuccessRateLevel,
   getSuccessRateTextClass,
 } from '@/features/performance-metrics/lib/format'
+import type { HourlyAvailability } from '@/features/performance-metrics/types'
+import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 import { cn } from '@/lib/utils'
+import { useSystemConfigStore } from '@/stores/system-config-store'
 
 import { aggregateUptime, type UptimeDayPoint } from '../lib/metric-display'
 import type { DailyUptime } from './model-details-data'
@@ -266,6 +275,129 @@ export function DailyUptimeBars(props: {
           {t('Insufficient data')}
         </p>
       )}
+    </div>
+  )
+}
+
+const hourlyBarHeight = {
+  excellent: 'h-full',
+  good: 'h-3/4',
+  warning: 'h-1/2',
+  critical: 'h-1/4',
+  unknown: 'h-full border border-dashed border-muted-foreground/50',
+}
+
+export function HourlyUptimeBars(props: {
+  availability?: HourlyAvailability | null
+  windowEnd?: number
+  weeklyRate?: number | null
+}) {
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const timeZone =
+    useSystemConfigStore((state) => state.config.siteTimeZone) ??
+    'Asia/Shanghai'
+  const date = useMemo(
+    () =>
+      new Intl.DateTimeFormat(locale, {
+        timeZone,
+        month: 'numeric',
+        day: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit',
+        timeZoneName: 'short',
+      }),
+    [locale, timeZone]
+  )
+  const availability = props.availability
+  const start =
+    availability?.window_start ??
+    hourlyWindowStart(props.windowEnd ?? Math.floor(Date.now() / 1000))
+  const points = new Map(availability?.series.map((point) => [point.ts, point]))
+  const hours = Array.from({ length: AVAILABILITY_HOURS }, (_, index) => {
+    const ts = start + index * SECONDS_PER_HOUR
+    const point = points.get(ts)
+    const rate =
+      point &&
+      point.request_count > 0 &&
+      point.request_count >= (availability?.min_samples ?? 20)
+        ? point.success_rate
+        : Number.NaN
+    return {
+      ts,
+      requests: point?.request_count ?? 0,
+      rate,
+      level: getSuccessRateLevel(rate),
+    }
+  })
+  const percent = (value: number) =>
+    t('{{value}}%', { value: formatNumber(value, locale) })
+  const overall = availability?.success_rate
+  const summary = overall == null ? t('Insufficient data') : percent(overall)
+  const outageHours = hours.filter((hour) => hour.level === 'critical').length
+  const weekly =
+    props.weeklyRate == null
+      ? undefined
+      : `${t('7-day availability')} · ${percent(props.weeklyRate * 100)}`
+  const labels = {
+    excellent: t('Operational'),
+    good: t('Minor disruption'),
+    warning: t('Degraded performance'),
+    critical: t('Major outage'),
+    unknown: t('No data'),
+  }
+
+  return (
+    <div
+      role='group'
+      aria-label={`${t('24-hour availability')} · ${summary} · ${t('Hours with major outages')}: ${formatNumber(outageHours, locale)}`}
+      className='flex w-full min-w-0 items-center gap-2'
+    >
+      <div className='grid max-w-64 min-w-0 flex-1 grid-cols-[repeat(24,minmax(0,1fr))] gap-px'>
+        {hours.map((hour) => {
+          const range = date.formatRange(
+            hour.ts * 1000,
+            (hour.ts + SECONDS_PER_HOUR) * 1000
+          )
+          const details = [
+            range,
+            labels[hour.level],
+            Number.isFinite(hour.rate) ? percent(hour.rate) : null,
+            `${t('Requests')}: ${formatNumber(hour.requests, locale)}`,
+            weekly,
+          ].filter(Boolean)
+          return (
+            <Tooltip key={hour.ts}>
+              <TooltipTrigger
+                type='button'
+                aria-label={details.join(' · ')}
+                className='bg-muted outline-ring flex h-5 min-w-0 items-end rounded-xs focus-visible:outline-2'
+              >
+                <span
+                  aria-hidden='true'
+                  className={cn(
+                    'w-full rounded-xs',
+                    hourlyBarHeight[hour.level],
+                    hour.level !== 'unknown' &&
+                      getSuccessRateDotClass(hour.rate)
+                  )}
+                />
+              </TooltipTrigger>
+              <TooltipContent
+                role='tooltip'
+                className='flex-col items-start gap-0.5'
+              >
+                {details.map((line) => (
+                  <span key={line}>{line}</span>
+                ))}
+              </TooltipContent>
+            </Tooltip>
+          )
+        })}
+      </div>
+      <span className='text-muted-foreground max-w-[45%] shrink-0 text-right text-xs leading-tight font-medium tabular-nums'>
+        {summary}
+      </span>
     </div>
   )
 }

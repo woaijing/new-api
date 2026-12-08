@@ -208,6 +208,7 @@ export function ModelCatalog(props: ModelCatalogProps) {
           tokenUnit={tokenUnit}
           showRechargePrice={showRechargePrice}
           selectedGroup={selectedGroup}
+          hideAvailability={Boolean(fixedSupplier)}
         />
       )
     }

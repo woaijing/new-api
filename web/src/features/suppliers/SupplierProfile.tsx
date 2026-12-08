@@ -26,6 +26,7 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
+import { HourlyUptimeBars } from '@/features/pricing/components/model-details-uptime-sparkline'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatBillingCurrencyFromUSD } from '@/lib/currency'
 import { formatNumber } from '@/lib/format'
@@ -65,15 +66,6 @@ export function SupplierProfile(props: {
       value: formatNumber(supplier.max_context_length ?? 0, locale),
     })
   }
-  if (supplier.availability_7d != null) {
-    stats.push({
-      label: t('7-day availability'),
-      value: t('{{value}}%', {
-        value: formatNumber(supplier.availability_7d * 100, locale),
-      }),
-    })
-  }
-
   return (
     <>
       <div className='flex items-start gap-3'>
@@ -102,6 +94,7 @@ export function SupplierProfile(props: {
           )}
         </div>
       </div>
+      {props.detail && <SupplierAvailability supplier={supplier} />}
       {supplier.description && (
         <p className='text-muted-foreground text-sm break-words whitespace-pre-line'>
           {supplier.description}
@@ -205,5 +198,20 @@ export function SupplierProfile(props: {
         )}
       </dl>
     </>
+  )
+}
+
+export function SupplierAvailability(props: { supplier: SupplierOverview }) {
+  const { t } = useTranslation()
+  return (
+    <div className='space-y-1'>
+      <p className='text-muted-foreground text-xs'>
+        {t('24-hour availability')}
+      </p>
+      <HourlyUptimeBars
+        availability={props.supplier.availability_24h}
+        weeklyRate={props.supplier.availability_7d}
+      />
+    </div>
   )
 }

@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { queryOptions, useQuery } from '@tanstack/react-query'
 
+import { getPerfMetrics } from '@/features/performance-metrics/api'
 import { parseUserSettings } from '@/features/profile/lib/format'
 import { api } from '@/lib/api'
 import { requireServerSuccess } from '@/lib/server-error-message'
@@ -95,4 +96,15 @@ export function useModelSupplierStats(model: string, enabled: boolean) {
     typeof setting === 'string' ? setting : undefined
   )?.disabled_suppliers
   return useQuery(modelSupplierStatsQuery(model, userId, disabled, enabled))
+}
+
+export function useModelPerformance(model: string, enabled = true) {
+  const userId = useAuthStore((state) => state.auth.user?.id)
+  return useQuery({
+    queryKey: ['perf-metrics', model, userId],
+    queryFn: async () => requireServerSuccess(await getPerfMetrics(model, 24)),
+    enabled,
+    staleTime: 60_000,
+    meta: { errorToast: false },
+  })
 }
