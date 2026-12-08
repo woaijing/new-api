@@ -896,10 +896,18 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 	require.ErrorContains(t, err, "blocked")
 
 	const secret = "supplier-test-credential"
+	const secondSecret = "supplier-t50-second-credential"
+	const badSecret = "supplier-t50-rejected-credential"
 	var probes atomic.Int32
 	var mode atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer "+secret) {
+		authorization := r.Header.Get("Authorization")
+		if authorization == "Bearer "+badSecret {
+			probes.Add(1)
+			http.Error(w, badSecret, http.StatusUnauthorized)
+			return
+		}
+		if !strings.HasPrefix(authorization, "Bearer "+secret) && authorization != "Bearer "+secondSecret {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -913,7 +921,11 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 				fmt.Fprint(w, secret)
 				return
 			}
-			fmt.Fprintf(w, `{"data":[{"id":"model-a"},{"id":%q}]}`, secret)
+			if mode.Load() == 4 {
+				fmt.Fprintf(w, `{"data":[{"id":"model-a"},{"id":%q},{"id":%q}]}`, secret, secondSecret)
+			} else {
+				fmt.Fprintf(w, `{"data":[{"id":"model-a"},{"id":%q}]}`, secret)
+			}
 			return
 		}
 		if r.URL.Path == "/model-catalog" {
@@ -1005,19 +1017,64 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 		r.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
 		engine.ServeHTTP(w, r)
+		for _, credential := range []string{secret, secondSecret, badSecret} {
+			assert.NotContains(t, w.Body.String(), credential, "%s %s", method, path)
+		}
 		return w
 	}
 	request := func(method, path, token, body string, code int) string {
 		w := serve(method, path, token, body)
 		require.Equal(t, code, w.Code, "%s %s %s", method, path, w.Body.String())
-		assert.NotContains(t, w.Body.String(), secret)
-		assert.NotContains(t, w.Body.String(), "house-key")
-		assert.NotContains(t, w.Body.String(), `"key"`)
+
 		return w.Body.String()
 	}
 	const path = "/api/supplier/channels"
 	input := fmt.Sprintf(`{"name":"A Channel","type":1,"base_url":%q,"key":%q,"models":"model-a,embedding-model","weight":4}`, upstream.URL, secret)
 	request("POST", path, tokenA, `{"id":123}`, 400)
+	t.Run("preview_models_and_types", func(t *testing.T) {
+		preview := fmt.Sprintf(`{"type":1,"base_url":%q,"key":%q}`, upstream.URL, secret)
+		assert.Contains(t, request("POST", path+"/fetch-models", tokenA, preview, 200), "model-a")
+		mode.Store(1)
+		assert.Contains(t, request("POST", path+"/fetch-models", tokenA, preview, 502), "SUPPLIER_UPSTREAM_FAILED")
+		mode.Store(0)
+		request("POST", path+"/fetch-models", tokenA, strings.Replace(preview, upstream.URL, "http://127.0.0.2:80", 1), 400)
+		request("POST", path+"/fetch-models", tokenA, strings.Replace(preview, `"type":1`, `"type":43`, 1), 400)
+		foreignSupplier := strings.TrimSuffix(preview, "}") + fmt.Sprintf(`,"supplier_id":%d}`, a.ID)
+		request("POST", path+"/fetch-models", tokenB, foreignSupplier, 400)
+		request("POST", path+"/fetch-models", "", preview, 401)
+		request("GET", "/api/admin/suppliers/channel-types", tokenB, "", 403)
+		request("GET", path+"/types", "", "", 401)
+		assert.Contains(t, request("GET", path+"/types", tokenA, "", 200), "https://api.openai.com")
+		assert.Contains(t, request("GET", "/api/admin/suppliers/channel-types", root, "", 200), "https://api.deepseek.com")
+		require.Error(t, model.UpdateOption(model.SupplierChannelPolicyOption, `{"types":[3]}`))
+		require.NoError(t, model.UpdateOption(model.SupplierChannelPolicyOption,
+			`{"max_channels":1,"writes_per_minute":100,"types":[1,14,24,43],"allow_http":true,"exempt_hosts":["127.0.0.1"]}`))
+		candidate := request("POST", path, tokenA, strings.Replace(input, `"type":1`, `"type":43`, 1), 200)
+		var created struct{ Data model.Channel }
+		require.NoError(t, common.UnmarshalJsonStr(candidate, &created))
+		require.Equal(t, constant.ChannelTypeDeepSeek, created.Data.Type)
+		request("DELETE", fmt.Sprintf("%s/%d", path, created.Data.Id), tokenA, "", 200)
+		var count int64
+		require.NoError(t, db.Model(&model.Channel{}).Where("supplier_id = ?", a.ID).Count(&count).Error)
+		assert.Zero(t, count)
+	})
+	t.Run("check_prices", func(t *testing.T) {
+		oldRatios, err := common.Marshal(ratio_setting.GetModelRatioCopy())
+		require.NoError(t, err)
+		oldPrices, err := common.Marshal(ratio_setting.GetModelPriceCopy())
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			assert.NoError(t, ratio_setting.UpdateModelRatioByJSONString(string(oldRatios)))
+			assert.NoError(t, ratio_setting.UpdateModelPriceByJSONString(string(oldPrices)))
+		})
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"t50-ratio":1}`))
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"t50-per-call":0.01}`))
+		body := `{"models":"t50-ratio,t50-per-call,gpt-6-astra,t50-unpriced-model,t50-unpriced-model"}`
+		assert.JSONEq(t, `{"success":true,"message":"","data":{"unpriced_models":["t50-unpriced-model"]}}`,
+			request("POST", path+"/check-models", tokenA, body, 200))
+		request("POST", path+"/check-models", tokenB, fmt.Sprintf(`{"models":"model-a","supplier_id":%d}`, a.ID), 400)
+		request("POST", path+"/check-models", "", body, 401)
+	})
 	for _, field := range []string{"supplier_id", "group", "setting", "param_override", "header_override", "status"} {
 		t.Run("reject_create_"+field, func(t *testing.T) {
 			body := strings.TrimSuffix(input, "}") + fmt.Sprintf(`,%q:null}`, field)
@@ -1029,6 +1086,7 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 	require.NoError(t, common.UnmarshalJsonStr(created, &result))
 	id := result.Data.Id
 	require.Positive(t, id)
+	assert.Contains(t, created, `"unpriced_models":[`)
 	require.Equal(t, common.ChannelStatusManuallyDisabled, result.Data.Status)
 	item := fmt.Sprintf("%s/%d", path, id)
 	admin := fmt.Sprintf("/api/channel/%d", id)
@@ -1099,6 +1157,104 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 	assert.Contains(t, adminResponse, a.DisplayName)
 	assert.NotContains(t, adminResponse, `"key"`)
 	request("PUT", "/api/channel/", root, fmt.Sprintf(`{"id":%d,"group":"other"}`, id), 400)
+	t.Run("shared_admin_fields_and_batch_boundaries", func(t *testing.T) {
+		adminPath := "/api/channel/"
+		var full struct{ Data common.RawMessage }
+		require.NoError(t, common.UnmarshalJsonStr(adminResponse, &full))
+		request("PUT", adminPath, root, string(full.Data), 200)
+		drawer := fmt.Sprintf(`{"id":%d,"openai_organization":"","status_code_mapping":"","param_override":"","header_override":"","other":null,"setting":"{\"proxy\":\"\",\"force_format\":false,\"system_prompt\":\"\"}","settings":"{\"allow_service_tier\":false,\"upstream_model_update_last_detected_models\":[]}"}`, id)
+		request("PUT", adminPath, root, drawer, 200)
+
+		badFields := map[string]string{
+			"group": `"another-group"`, "setting": `"{\"proxy\":\"http://invalid.example\"}"`,
+			"status": "3", "unknown_setting": "true", "param_override": `"{}"`,
+		}
+		for field, value := range badFields {
+			body := fmt.Sprintf(`{"id":%d,"name":"must-not-save",%q:%s}`, id, field, value)
+			assert.Contains(t, request("PUT", adminPath, root, body, 400), field)
+		}
+		assert.Contains(t, request("GET", item, tokenA, "", 200), "Changed")
+		request("PUT", item, tokenA, `{"tag":"hidden"}`, 400)
+
+		tag := "t50-" + stamp
+		keys := secret + "\r\n  " + secondSecret + "  \n" + secret + "\n"
+		updated := request("PUT", adminPath, root, fmt.Sprintf(
+			`{"id":%d,"key":%q,"multi_key_mode":"polling","test_model":"model-a","remark":"plain text","tag":%q}`, id, keys, tag), 200)
+		assert.Contains(t, updated, `"key_count":2`)
+		assert.Contains(t, updated, `"status":2`)
+		assert.Contains(t, updated, `"multi_key_mode":"polling"`)
+		assert.Contains(t, updated, `"remark":"plain text"`)
+		assert.Contains(t, updated, `"test_model":"model-a"`)
+		for _, payload := range []string{
+			`{"key":null}`, `{"key":""}`, `{"key":"[abc]"}`, `{"key":"good\n[abc]"}`,
+			`{"multi_key_mode":"append"}`, `{"test_model":"unknown"}`,
+			fmt.Sprintf(`{"key":%q}`, strings.Repeat("k", 4097)),
+			fmt.Sprintf(`{"remark":%q}`, strings.Repeat("字", 256)),
+		} {
+			request("PUT", item, tokenA, payload, 400)
+		}
+		var manyKeys []string
+		for n := range 21 {
+			manyKeys = append(manyKeys, fmt.Sprintf("token-%d", n))
+		}
+		request("PUT", item, tokenA, fmt.Sprintf(`{"key":%q}`, strings.Join(manyKeys, "\n")), 400)
+		response := request("PUT", item, tokenA, `{"remark":"备注","test_model":"embedding-model"}`, 200)
+		assert.Contains(t, response, `"key_count":2`)
+		assert.Contains(t, response, `"test_model":"embedding-model"`)
+		assert.Contains(t, response, "备注")
+		assert.NotContains(t, request("GET", item, tokenA, "", 200), tag)
+		stored, err := model.GetChannelById(id, true)
+		require.NoError(t, err)
+		assert.True(t, stored.Key == secret+"\n"+secondSecret, "omitting the key must preserve the normalized set")
+		// Exercise the configured default probe model, then count both chat probes.
+		request("POST", item+"/test", tokenA, "", 200)
+		before := probes.Load()
+		request("POST", item+"/enable", tokenA, `{"model":"model-a"}`, 200)
+		assert.Equal(t, before+2, probes.Load())
+		model.InitChannelCache()
+		beforeQueries := queries.Load()
+		selected, err := model.GetRandomSatisfiedChannel(*a.GroupName, "model-a", 0, nil)
+		require.NoError(t, err)
+		require.NotNil(t, selected)
+		firstKey, firstIndex, firstErr := selected.GetNextEnabledKey()
+		secondKey, secondIndex, secondErr := selected.GetNextEnabledKey()
+		require.Nil(t, firstErr)
+		require.Nil(t, secondErr)
+		assert.NotEqual(t, firstIndex, secondIndex)
+		assert.True(t, firstKey != secondKey, "polling must rotate the two saved credentials")
+		assert.Equal(t, beforeQueries, queries.Load(), "warm multi-key selection must issue no queries")
+		request("PUT", item, tokenA, fmt.Sprintf(`{"key":%q}`, secret+"\n"+badSecret), 200)
+		before = probes.Load()
+		assert.Contains(t, request("POST", item+"/enable", tokenA, `{"model":"model-a"}`, 502), "key 2")
+		assert.Equal(t, before+2, probes.Load())
+		assert.Contains(t, request("GET", item, tokenA, "", 200), `"status":2`)
+		request("PUT", item, tokenA, fmt.Sprintf(`{"key":%q}`, keys), 200)
+		mode.Store(4)
+		assert.Contains(t, request("GET", item+"/models", tokenA, "", 200), "model-a")
+		request("GET", fmt.Sprintf("%s/fetch_models/%d", strings.TrimSuffix(adminPath, "/"), id), root, "", 200)
+		mode.Store(0)
+
+		request("POST", adminPath+"copy/"+fmt.Sprint(id), root, "", 403)
+		for _, action := range []string{"get_key_status", "disable_key", "enable_key", "delete_key", "delete_disabled_keys"} {
+			request("POST", adminPath+"multi_key/manage", root, fmt.Sprintf(`{"channel_id":%d,"action":%q,"key_index":0}`, id, action), 403)
+		}
+		request("POST", adminPath+"batch/tag", root, fmt.Sprintf(`{"ids":[%d,%d],"tag":%q}`, id, house.Id, tag+"-batch"), 200)
+		tag += "-batch"
+		assert.Contains(t, request("PUT", adminPath+"tag", root, fmt.Sprintf(`{"tag":%q,"groups":"site-test-group","header_override":"{}"}`, tag), 200), `"skipped_supplier_channels":1`)
+		assert.Contains(t, request("POST", adminPath+"tag/enabled", root, fmt.Sprintf(`{"tag":%q}`, tag), 200), `"skipped_supplier_channels":1`)
+		assert.Contains(t, request("GET", item, tokenA, "", 200), `"status":2`)
+		request("POST", item+"/enable", tokenA, "", 200)
+		assert.Contains(t, request("POST", adminPath+"tag/disabled", root, fmt.Sprintf(`{"tag":%q}`, tag), 200), `"skipped_supplier_channels":1`)
+		stored, err = model.GetChannelById(id, true)
+		require.NoError(t, err)
+		assert.Equal(t, tag, stored.GetTag())
+		assert.Equal(t, *a.GroupName, stored.Group)
+		assert.Nil(t, stored.HeaderOverride)
+		assert.Equal(t, common.ChannelStatusEnabled, stored.Status)
+		assert.Contains(t, request("GET", adminPath, root, "", 200), a.DisplayName)
+		request("GET", adminPath+"search?keyword=Changed", root, "", 200)
+	})
+
 	request("POST", admin+"/status", root, `{"status":2}`, 200)
 	request("POST", item+"/enable", tokenA, "", 409)
 	assert.Contains(t, request("GET", item, tokenA, "", 200), `"supplier_admin_disabled":true`)
@@ -1160,6 +1316,13 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 		request("DELETE", item, tokenA, "", 200)
 	})
 
+	t.Run("admin_batch_delete", func(t *testing.T) {
+		var created struct{ Data model.Channel }
+		require.NoError(t, common.UnmarshalJsonStr(request("POST", path, tokenA, input, 200), &created))
+		request("POST", "/api/channel/batch", root, fmt.Sprintf(`{"ids":[%d]}`, created.Data.Id), 200)
+		request("GET", fmt.Sprintf("%s/%d", path, created.Data.Id), tokenA, "", 404)
+	})
+
 	t.Run("concurrent_create_limit", func(t *testing.T) {
 		require.NoError(t, model.UpdateOption(model.SupplierChannelPolicyOption,
 			`{"max_channels":2,"writes_per_minute":100,"allow_http":true,"exempt_hosts":["127.0.0.1"]}`))
@@ -1200,7 +1363,14 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 		logged, err := os.ReadFile(serverLog.Name())
 		require.NoError(t, err)
 		require.Contains(t, string(logged), "supplier channel test log capture")
-		assert.False(t, strings.Contains(string(logged), secret), "server log contains a channel credential")
+		var auditLogs []model.AuditLog
+		require.NoError(t, db.Find(&auditLogs).Error)
+		audit, err := common.Marshal(auditLogs)
+		require.NoError(t, err)
+		for _, credential := range []string{secret, secondSecret, badSecret} {
+			assert.False(t, strings.Contains(string(logged), credential), "server log contains a channel credential")
+			assert.False(t, strings.Contains(string(audit), credential), "audit log contains a channel credential")
+		}
 	})
 
 	require.NoError(t, model.UpdateOption(model.SupplierChannelPolicyOption, `{"writes_per_minute":1}`))
@@ -1210,5 +1380,5 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 		Select("id").Where("username IN ?", []string{"sa" + stamp, "sb" + stamp})).
 		UpdateColumns(map[string]any{"channel_write_minute": futureMinute, "channel_write_count": 1}).Error)
 	request("POST", path, tokenA, input, 429)
-	request("POST", path, tokenB, `{}`, 429)
+	request("POST", path+"/fetch-models", tokenB, `{}`, 429)
 }
