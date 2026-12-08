@@ -140,6 +140,55 @@ func MutateSupplierChannel(supplierID, channelID int, admin bool, mutate func(*C
 	return channel, err
 }
 
+// disableSupplierChannelKey serializes changes to key statuses with supplier
+// edits and site-level stops, including changes made by another node.
+func disableSupplierChannelKey(id int, usingKey string) bool {
+	lock := GetChannelPollingLock(id)
+	lock.Lock()
+	defer lock.Unlock()
+
+	var channel Channel
+	changed := false
+	err := DB.Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)}).Transaction(func(tx *gorm.DB) error {
+		if err := lockForUpdate(tx.Where("supplier_id IS NOT NULL")).First(&channel, id).Error; err != nil {
+			return err
+		}
+		if channel.Status != common.ChannelStatusEnabled || channel.SupplierAdminDisabled || !channel.ChannelInfo.IsMultiKey {
+			return nil
+		}
+		index := slices.Index(channel.GetKeys(), usingKey)
+		if index < 0 {
+			return nil
+		}
+		if status, exists := channel.ChannelInfo.MultiKeyStatusList[index]; exists && status != common.ChannelStatusEnabled {
+			return nil
+		}
+		handlerMultiKeyUpdate(&channel, usingKey, common.ChannelStatusAutoDisabled, "Upstream rejected the key")
+		channel.SupplierRevision++
+		changed = true
+		if err := tx.Model(&channel).Updates(map[string]any{
+			"status": channel.Status, "channel_info": channel.ChannelInfo,
+			"other_info": channel.OtherInfo, "supplier_revision": channel.SupplierRevision,
+		}).Error; err != nil {
+			return err
+		}
+		if channel.Status == common.ChannelStatusAutoDisabled {
+			return tx.Model(&Ability{}).Where("channel_id = ?", id).Update("enabled", false).Error
+		}
+		return nil
+	})
+	if err != nil || !changed {
+		return false
+	}
+	if common.MemoryCacheEnabled {
+		channelCacheReloadLock.Lock()
+		updateSupplierKeyStatusCache(&channel)
+		channelCacheReloadLock.Unlock()
+	}
+	scheduleSupplierChannelReload()
+	return true
+}
+
 var supplierChannelNodeSync atomic.Bool
 
 // UseNodeSyncForSupplierChannels enables the registered channels worker to

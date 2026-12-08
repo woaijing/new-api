@@ -247,7 +247,7 @@ func (channel *Channel) GetNextEnabledKey() (string, int, *types.NewAPIError) {
 		return "", 0, types.NewError(errors.New("no keys available"), types.ErrorCodeChannelNoAvailableKey)
 	}
 
-	lock := GetChannelPollingLock(channel.Id)
+	lock := channelPollingStateFor(channel.Id)
 	lock.Lock()
 	defer lock.Unlock()
 
@@ -283,6 +283,15 @@ func (channel *Channel) GetNextEnabledKey() (string, int, *types.NewAPIError) {
 		selectedIdx := enabledIdx[rand.Intn(len(enabledIdx))]
 		return keys[selectedIdx], selectedIdx, nil
 	case constant.MultiKeyModePolling:
+		if channel.SupplierID != nil {
+			// The cursor is local. Persisting the whole ChannelInfo on a
+			// cache miss could overwrite another node's key disables.
+			next, _ := slices.BinarySearch(enabledIdx, lock.supplierCursor)
+			idx := enabledIdx[next%len(enabledIdx)]
+			lock.supplierCursor = (idx + 1) % len(keys)
+			return keys[idx], idx, nil
+		}
+
 		// Use channel-specific lock to ensure thread-safe polling
 
 		channelInfo, err := CacheGetChannelInfo(channel.Id)
@@ -374,6 +383,9 @@ func (channel *Channel) SetTag(tag string) {
 }
 
 func (channel *Channel) GetAutoBan() bool {
+	if channel.SupplierID != nil {
+		return channel.ChannelInfo.IsMultiKey
+	}
 	if channel.AutoBan == nil {
 		return false
 	}
@@ -724,13 +736,20 @@ var channelPollingLocks sync.Map
 
 // GetChannelPollingLock returns or creates a mutex for the given channel ID
 func GetChannelPollingLock(channelId int) *sync.Mutex {
-	if lock, exists := channelPollingLocks.Load(channelId); exists {
-		return lock.(*sync.Mutex)
+	return &channelPollingStateFor(channelId).Mutex
+}
+
+type channelPollingState struct {
+	sync.Mutex
+	supplierCursor int
+}
+
+func channelPollingStateFor(channelID int) *channelPollingState {
+	if state, exists := channelPollingLocks.Load(channelID); exists {
+		return state.(*channelPollingState)
 	}
-	// Create new lock for this channel
-	newLock := &sync.Mutex{}
-	actual, _ := channelPollingLocks.LoadOrStore(channelId, newLock)
-	return actual.(*sync.Mutex)
+	actual, _ := channelPollingLocks.LoadOrStore(channelID, &channelPollingState{})
+	return actual.(*channelPollingState)
 }
 
 // CleanupChannelPollingLocks removes locks for channels that no longer exist
@@ -881,6 +900,11 @@ func hasEnabledMultiKey(keys []string, statusList map[int]int) bool {
 }
 
 func UpdateChannelStatus(channelId int, usingKey string, status int, reason string) (changed bool) {
+	if status == common.ChannelStatusAutoDisabled && usingKey != "" {
+		if channel, _ := CacheGetChannel(channelId); channel != nil && channel.SupplierID != nil {
+			return disableSupplierChannelKey(channelId, usingKey)
+		}
+	}
 	// A status set by hand names no key and is never an automatic disable; it
 	// reaches every node within seconds. An automatic change, a disable after a
 	// failure or the re-enable after a test of the key it used, is left to the

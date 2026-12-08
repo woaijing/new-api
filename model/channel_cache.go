@@ -269,6 +269,34 @@ func CacheGetChannelInfo(id int) (*ChannelInfo, error) {
 	return &c.ChannelInfo, nil
 }
 
+func updateSupplierKeyStatusCache(stored *Channel) {
+	channelSyncLock.Lock()
+	defer channelSyncLock.Unlock()
+	cached := channelsIDM[stored.Id]
+	if cached == nil || cached.SupplierID == nil || cached.Status != common.ChannelStatusEnabled ||
+		cached.SupplierRevision >= stored.SupplierRevision || cached.Key != stored.Key {
+		return
+	}
+	snapshot := *cached
+	snapshot.Status = stored.Status
+	snapshot.SupplierRevision = stored.SupplierRevision
+	snapshot.OtherInfo = stored.OtherInfo
+	snapshot.ChannelInfo.MultiKeyStatusList = stored.ChannelInfo.MultiKeyStatusList
+	snapshot.ChannelInfo.MultiKeyDisabledReason = stored.ChannelInfo.MultiKeyDisabledReason
+	snapshot.ChannelInfo.MultiKeyDisabledTime = stored.ChannelInfo.MultiKeyDisabledTime
+	channelsIDM[stored.Id] = &snapshot
+	if stored.Status == common.ChannelStatusAutoDisabled {
+		for model, ids := range group2model2channels[cached.Group] {
+			for i, id := range ids {
+				if id == stored.Id {
+					group2model2channels[cached.Group][model] = append(ids[:i], ids[i+1:]...)
+					break
+				}
+			}
+		}
+	}
+}
+
 func CacheUpdateChannelStatus(id int, status int) {
 	if !common.MemoryCacheEnabled {
 		return

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
@@ -458,5 +459,75 @@ func TestSupplierUserBlockNodeSyncPostgreSQL(t *testing.T) {
 		assert.Equal(t, blocked, model.SupplierGroupBlocksUser(group, blockedUser))
 		assert.False(t, model.SupplierGroupBlocksUser(group, blockedUser+1))
 		assert.False(t, syncNodeTopics(context.Background()))
+	}
+}
+
+func TestSupplierChannelKeyNodeSyncPostgreSQL(t *testing.T) {
+	dsn := os.Getenv("TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("TEST_POSTGRES_DSN is not configured")
+	}
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, sqlDB.Close()) })
+	previousDB, previousRegistry, previousDialect := model.DB, nodeSync, common.MainDatabaseType()
+	previousMemory := common.MemoryCacheEnabled
+	model.DB, nodeSync, common.MemoryCacheEnabled = db, newNodeSyncRegistry(), true
+	common.SetMainDatabaseType(common.DatabaseTypePostgreSQL)
+	t.Cleanup(func() {
+		model.DB, nodeSync, common.MemoryCacheEnabled = previousDB, previousRegistry, previousMemory
+		common.SetMainDatabaseType(previousDialect)
+	})
+
+	if id := os.Getenv("TEST_KEY_SYNC_CHANNEL_ID"); id != "" {
+		channelID, err := strconv.Atoi(id)
+		require.NoError(t, err)
+		revisions, err := model.GetLatestSyncRevisions()
+		require.NoError(t, err)
+		model.UseNodeSyncForSupplierChannels()
+		require.NoError(t, model.ReloadChannelCache())
+		require.True(t, model.UpdateChannelStatus(channelID, os.Getenv("TEST_KEY_SYNC_KEY"), common.ChannelStatusAutoDisabled, "Unauthorized"))
+		require.Eventually(t, func() bool {
+			current, err := model.GetLatestSyncRevisions()
+			return err == nil && current[model.SyncTopicChannels] > revisions[model.SyncTopicChannels]
+		}, 5*time.Second, 20*time.Millisecond)
+		return
+	}
+
+	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.SystemTask{}))
+	group := "key-sync-" + common.GetUUID()
+	supplierID := -1
+	channel := model.Channel{
+		Name: group, Group: group, Models: "sync-model", Key: "key-a\nkey-b",
+		SupplierID: &supplierID, Status: common.ChannelStatusEnabled,
+		ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2},
+	}
+	require.NoError(t, db.Create(&channel).Error)
+	t.Cleanup(func() { assert.NoError(t, db.Delete(&channel).Error) })
+
+	RegisterSyncTopic(model.SyncTopicChannels, func(context.Context) error { return model.ReloadChannelCache() })
+	ReadStartupSyncRevisions()
+	require.NoError(t, model.ReloadChannelCache())
+	applyStartupSyncRevisions()
+	for index, key := range []string{"key-a", "key-b"} {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSupplierChannelKeyNodeSyncPostgreSQL$")
+		cmd.Env = append(os.Environ(), "TEST_KEY_SYNC_CHANNEL_ID="+strconv.Itoa(channel.Id), "TEST_KEY_SYNC_KEY="+key)
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", output)
+		before, err := model.CacheGetChannel(channel.Id)
+		require.NoError(t, err)
+		assert.NotContains(t, before.ChannelInfo.MultiKeyStatusList, index)
+
+		require.True(t, syncNodeTopics(t.Context()))
+		after, err := model.CacheGetChannel(channel.Id)
+		require.NoError(t, err)
+		assert.Equal(t, common.ChannelStatusAutoDisabled, after.ChannelInfo.MultiKeyStatusList[index])
+		if index == 0 {
+			assert.Equal(t, common.ChannelStatusEnabled, after.Status)
+		} else {
+			assert.Equal(t, common.ChannelStatusAutoDisabled, after.Status)
+		}
 	}
 }
