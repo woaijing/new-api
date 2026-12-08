@@ -901,6 +901,7 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 	const secret = "supplier-test-credential"
 	const secondSecret = "supplier-t50-second-credential"
 	const badSecret = "supplier-t50-rejected-credential"
+	const upstreamFailureMarker = "t50c-upstream-catalog-failure"
 	var probes, embeddingProbes, modelFetches atomic.Int32
 	var mode atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -922,7 +923,7 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 			}
 			if mode.Load() == 1 {
 				w.WriteHeader(http.StatusUnauthorized)
-				fmt.Fprint(w, secret)
+				fmt.Fprintln(w, upstreamFailureMarker, strings.TrimPrefix(authorization, "Bearer "))
 				return
 			}
 			if mode.Load() == 4 {
@@ -1010,7 +1011,7 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 		return supplier, token
 	}
 	a, tokenA := createSupplier("sa")
-	_, tokenB := createSupplier("sb")
+	b, tokenB := createSupplier("sb")
 	rootID, root := createUser("sr", common.RoleRootUser)
 	house := model.Channel{Name: "house-" + stamp, Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusManuallyDisabled, Key: "house-key", Models: "model-a"}
 	require.NoError(t, db.Create(&house).Error)
@@ -1037,13 +1038,16 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 		return w.Body.String()
 	}
 	const path = "/api/supplier/channels"
+	const controlledUpstreamFailure = `{"success":false,"code":"SUPPLIER_UPSTREAM_FAILED","message":"Failed to fetch models","message_key":"Failed to fetch models"}`
 	input := fmt.Sprintf(`{"name":"A Channel","type":1,"base_url":%q,"key":%q,"models":"model-a,embedding-model","weight":4}`, upstream.URL, secret)
 	request("POST", path, tokenA, `{"id":123}`, 400)
 	t.Run("preview_models_and_types", func(t *testing.T) {
 		preview := fmt.Sprintf(`{"type":1,"base_url":%q,"key":%q}`, upstream.URL, secret)
 		assert.Contains(t, request("POST", path+"/fetch-models", tokenA, preview, 200), "model-a")
 		mode.Store(1)
-		assert.Contains(t, request("POST", path+"/fetch-models", tokenA, preview, 502), "SUPPLIER_UPSTREAM_FAILED")
+		failed := request("POST", path+"/fetch-models", tokenA, preview, 502)
+		assert.NotContains(t, failed, upstreamFailureMarker)
+		assert.JSONEq(t, controlledUpstreamFailure, failed)
 		mode.Store(0)
 		request("POST", path+"/fetch-models", tokenA, strings.Replace(preview, upstream.URL, "http://127.0.0.2:80", 1), 400)
 		request("POST", path+"/fetch-models", tokenA, strings.Replace(preview, `"type":1`, `"type":43`, 1), 400)
@@ -1129,7 +1133,9 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 	mode.Store(1)
 	assert.Contains(t, request("POST", item+"/test", tokenA, "", 502), "upstream HTTP 401")
 	assert.Contains(t, request("POST", item+"/enable", tokenA, "", 502), "upstream HTTP 401")
-	request("GET", item+"/models", tokenA, "", 502)
+	failed := request("GET", item+"/models", tokenA, "", 502)
+	assert.NotContains(t, failed, upstreamFailureMarker)
+	assert.JSONEq(t, controlledUpstreamFailure, failed)
 	mode.Store(2)
 	request("POST", item+"/enable", tokenA, "", 502)
 	mode.Store(0)
@@ -1337,7 +1343,7 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 			req.Header.Set("Authorization", "Bearer "+key)
 			response, err := supplierClient.Do(req)
 			require.NoError(t, err)
-			upstreamErr := service.RelayErrorHandler(t.Context(), response, false)
+			upstreamErr := service.RelayErrorHandler(t.Context(), response, false, key)
 			require.True(t, service.ShouldDisableChannel(upstreamErr))
 			service.DisableChannel(*types.NewChannelError(id, selected.Type, selected.Name, true, key, selected.GetAutoBan()), "Unauthorized")
 
@@ -1500,15 +1506,23 @@ func TestSupplierChannelsPostgreSQL(t *testing.T) {
 		}
 	})
 
-	require.NoError(t, model.UpdateOption(model.SupplierChannelPolicyOption, `{"writes_per_minute":1}`))
-	// Seed the next window explicitly so assertions are independent of the wall clock.
+	require.NoError(t, model.UpdateOption(model.SupplierChannelPolicyOption,
+		`{"writes_per_minute":1,"allow_http":true,"exempt_hosts":["127.0.0.1"]}`))
+	// Seed the window explicitly so the successful preview consumes the only write,
+	// even if the wall clock crosses a minute boundary.
 	futureMinute := time.Now().Add(time.Minute).Unix() / 60
-	require.NoError(t, db.Model(&model.Supplier{}).Where("user_id IN (?)", db.Model(&model.User{}).
-		Select("id").Where("username IN ?", []string{"sa" + stamp, "sb" + stamp})).
-		UpdateColumns(map[string]any{"channel_write_minute": futureMinute, "channel_write_count": 1}).Error)
+	require.NoError(t, db.Model(&a).UpdateColumns(map[string]any{
+		"channel_write_minute": futureMinute, "channel_write_count": 1,
+	}).Error)
+	require.NoError(t, db.Model(&b).UpdateColumns(map[string]any{
+		"channel_write_minute": futureMinute, "channel_write_count": 0,
+	}).Error)
 	request("POST", path, tokenA, input, 429)
-	beforeFetches := modelFetches.Load()
 	preview := fmt.Sprintf(`{"type":1,"base_url":%q,"key":%q}`, upstream.URL, secret)
-	assert.Contains(t, request("POST", path+"/fetch-models", tokenB, preview, 429), "SUPPLIER_RATE_LIMITED")
-	assert.Equal(t, beforeFetches, modelFetches.Load(), "a rate-limited preview must not reach the upstream")
+	beforeFetches := modelFetches.Load()
+	assert.Contains(t, request("POST", path+"/fetch-models", tokenB, preview, 200), "model-a")
+	afterFetches := modelFetches.Load()
+	require.Equal(t, beforeFetches+1, afterFetches, "a valid preview must reach the upstream")
+	assert.Contains(t, request("POST", path+"/fetch-models", tokenB, preview, 429), `"code":"SUPPLIER_RATE_LIMITED"`)
+	assert.Equal(t, afterFetches, modelFetches.Load(), "a rate-limited preview must not reach the upstream")
 }
