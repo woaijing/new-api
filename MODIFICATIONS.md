@@ -50,3 +50,7 @@
 | 2026-12-07 | T32、T33 | 供应商控制台前端；管理端供应商审核、结算、打款和设置，站方渠道列表显示所属供应商 | `web/src/features/supplier-console/`、`web/src/features/suppliers-admin/`、`web/src/features/channels/`、`web/src/routes/`、`web/src/i18n/` |
 | 2026-12-07 | T39、T40、T41、T42 | 模型目录筛选与排序、模型详情增强、供应商列表页与供应商页、模型对比 | `web/src/features/pricing/`、`web/src/features/suppliers/`、`web/src/stores/model-comparison-store.ts`、`web/src/routes/`、`web/src/i18n/` |
 | 2026-12-07 | T34 | 服务器验证清单 SV17–SV25；升级时先起主节点；测试工具包加入供应商测试数据和假上游新模式 | `deploy/server-checklist.md`、`deploy/README.md`、`deploy/testkit/` |
+| 2026-12-08 | T50、T50b | 供应商渠道：多密钥（随机或轮询，单密钥自动停用）、备注、默认测试模型、保存前拉取模型、缺少基准价提示；候选渠道类型与开放子集分开；站方后台按同一份字段规则编辑供应商渠道，按标签批量操作和上游模型应用跳过供应商渠道 | `controller/supplier_channel.go`、`controller/channel.go`、`controller/channel_upstream_update.go`、`controller/channel-test.go`、`model/supplier_channel.go`、`model/channel.go`、`model/channel_cache.go`、`router/supplier-router.go`、`middleware/access_token_routes.go` |
+| 2026-12-08 | T50c | 上游错误正文写进日志前，替换掉本次请求所用的渠道密钥 | `service/error.go`、`relay/*_handler.go` |
+| 2026-12-08 | T50d、T50e | 编辑渠道时先检查 `status` 字段，并且只读取一次渠道；插件保留键加入 `legal`、`supplier`、`suppliers`、`suppliers-admin` | `controller/channel.go`、`pluginkit/host.go`、`pluginkit/v1.md` |
+| 2026-12-08 | T51、T52 | 供应商控制台的渠道表单重做（抽屉）；管理端的供应商渠道模式、按所属供应商筛选、批量操作提示、候选类型设置；更新渠道表单文档 | `web/src/features/supplier-console/`、`web/src/features/channels/`、`web/src/features/suppliers-admin/`、`web/src/i18n/`、`docs/channel/supplier_channel_form.md`、`docs/channel/other_setting.md` |
