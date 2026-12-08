@@ -102,38 +102,37 @@ func QuerySupplierHours(ctx context.Context) (SupplierHours, error) {
 	now := time.Now()
 	return supplierHoursCache.load(metricCacheKey(now), func() (SupplierHours, error) {
 		start, end := queryWindow(now, 24)
-		rows, err := model.GetPerfMetricSupplierHours(context.WithoutCancel(ctx), start, end)
+		ctx := context.WithoutCancel(ctx)
+		rows, err := model.GetPerfMetricSupplierHours(ctx, start, end, hourStart(end)-3600)
 		if err != nil {
 			return SupplierHours{}, err
 		}
-		byModel := make(map[SupplierKey]map[int64]counters)
+		merged := make(map[bucketKey]counters)
 		for _, row := range rows {
-			key := SupplierKey{Model: row.ModelName, Group: row.Group}
-			if byModel[key] == nil {
-				byModel[key] = make(map[int64]counters)
-			}
-			byModel[key][row.BucketTs] = counters{requestCount: row.RequestCount, successCount: row.SuccessCount}
+			key := bucketKey{model: row.ModelName, group: row.Group, bucketTs: row.BucketTs}
+			merged[key] = counters{requestCount: row.RequestCount, successCount: row.SuccessCount}
 		}
 		hotBuckets.Range(func(key, value any) bool {
 			k := key.(bucketKey)
-			if k.bucketTs < start || k.bucketTs > end {
-				return true
+			if k.bucketTs >= start && k.bucketTs <= end {
+				mergeCounters(merged, k, value.(*atomicBucket).snapshot())
 			}
-			sample := value.(*atomicBucket).snapshot()
-			if sample.requestCount <= 0 {
-				return true
-			}
-			pair := SupplierKey{Model: k.model, Group: k.group}
+			return true
+		})
+		mergeRedisLiveHours(ctx, merged, start, end, "", "", nil)
+
+		byModel := make(map[SupplierKey]map[int64]counters)
+		for key, value := range merged {
+			pair := SupplierKey{Model: key.model, Group: key.group}
 			if byModel[pair] == nil {
 				byModel[pair] = make(map[int64]counters)
 			}
-			ts := hourStart(k.bucketTs)
+			ts := hourStart(key.bucketTs)
 			total := byModel[pair][ts]
-			total.requestCount += sample.requestCount
-			total.successCount += sample.successCount
+			total.requestCount += value.requestCount
+			total.successCount += value.successCount
 			byModel[pair][ts] = total
-			return true
-		})
+		}
 
 		overall := make(map[string]map[int64]counters)
 		for key, buckets := range byModel {

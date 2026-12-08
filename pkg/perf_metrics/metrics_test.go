@@ -15,6 +15,8 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
+	"github.com/alicebob/miniredis/v2"
+	"github.com/go-redis/redis/v8"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -337,6 +339,102 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 					summary, err := QuerySummaryAll(24, []string{group}, "t56-a")
 					require.NoError(t, err)
 					assert.Equal(t, hours.ModelAvailability(group, "t56-a").Series, summary.Availability24h["t56-a"].Series)
+				})
+
+				t.Run("live hours reconcile Redis before aggregation", func(t *testing.T) {
+					ctx := context.Background()
+					server := miniredis.RunT(t)
+					client := redis.NewClient(&redis.Options{Addr: server.Addr(), MaxRetries: -1})
+					oldRedis, oldEnabled := common.RDB, common.RedisEnabled
+					common.RDB, common.RedisEnabled = client, true
+					t.Cleanup(func() {
+						common.RDB, common.RedisEnabled = oldRedis, oldEnabled
+						require.NoError(t, client.Close())
+					})
+
+					const name = "t59:model"
+					const group = "t59-primary"
+					const remote = "t59-remote"
+					const hidden = "t59-hidden"
+					current := hour + 3600
+					require.NoError(t, db.Create(&[]model.PerfMetric{
+						{ModelName: name, Group: group, BucketTs: hour, RequestCount: 30, SuccessCount: 27},
+						{ModelName: name, Group: group, BucketTs: hour + 300, RequestCount: 5, SuccessCount: 3},
+						{ModelName: name, Group: group, BucketTs: hour + 600, RequestCount: 12, SuccessCount: 7},
+					}).Error)
+					for _, sample := range []struct {
+						group                   string
+						ts, requests, successes int64
+					}{
+						{group, hour, 30, 24},      // equal count selects Redis without adding SQL
+						{group, hour + 300, 20, 5}, // partial SQL and local flush
+						{group, hour + 600, 2, 1},  // larger SQL wins
+						{group, current, 25, 10},   // overlaps local samples
+						{remote, current, 23, 2},   // samples only on other nodes
+						{hidden, current, 100, 100},
+					} {
+						key := redisBucketKey(bucketKey{model: name, group: sample.group, bucketTs: sample.ts})
+						require.NoError(t, client.HSet(ctx, key, "req", sample.requests, "ok", sample.successes).Err())
+					}
+					for _, ts := range []int64{hour + 300, current} {
+						bucket := &atomicBucket{}
+						bucket.addCounters(counters{requestCount: 3, successCount: 1})
+						key := bucketKey{model: name, group: group, bucketTs: ts}
+						hotBuckets.Store(key, bucket)
+						t.Cleanup(func() { hotBuckets.Delete(key) })
+					}
+
+					for _, mode := range []string{"redis", "disabled", "read failure"} {
+						t.Run(mode, func(t *testing.T) {
+							common.RedisEnabled = mode != "disabled"
+							if mode == "read failure" {
+								// A single failed hash read discards all results in the pipeline.
+								key := redisBucketKey(bucketKey{model: name, group: group, bucketTs: current})
+								require.NoError(t, client.Set(ctx, key, "wrong type", 0).Err())
+							}
+							// Give each scenario a cold supplier-hours read.
+							supplierHoursCache.mu.Lock()
+							clear(supplierHoursCache.entries)
+							supplierHoursCache.mu.Unlock()
+
+							previousPoint := HourlyPoint{Ts: hour, RequestCount: 50, SuccessCount: 38, SuccessRate: 76}
+							currentPoint := HourlyPoint{Ts: current, RequestCount: 3, SuccessCount: 1, SuccessRate: 33.33333333333333}
+							primaryCurrent := currentPoint
+							if mode == "redis" {
+								previousPoint = HourlyPoint{Ts: hour, RequestCount: 62, SuccessCount: 36, SuccessRate: 58.06451612903226}
+								primaryCurrent = HourlyPoint{Ts: current, RequestCount: 25, SuccessCount: 10, SuccessRate: 40}
+								currentPoint = HourlyPoint{Ts: current, RequestCount: 48, SuccessCount: 12, SuccessRate: 25}
+							}
+
+							hours, err := QuerySupplierHours(ctx)
+							require.NoError(t, err)
+							assert.Equal(t, []HourlyPoint{previousPoint, primaryCurrent}, hours.Availability(group).Series)
+							assert.Equal(t, []HourlyPoint{previousPoint, primaryCurrent}, hours.ModelAvailability(group, name).Series)
+
+							allowed := []string{group, remote}
+							summary, err := QuerySummaryAll(24, allowed, name)
+							require.NoError(t, err)
+							assert.Equal(t, []HourlyPoint{previousPoint, currentPoint}, summary.Availability24h[name].Series)
+							if mode == "redis" {
+								assert.Equal(t, []SuccessRatePoint{{Ts: hour, SuccessRate: 58.06}, {Ts: current, SuccessRate: 25}}, summary.RecentSuccessSeries[name])
+							}
+
+							detail, err := Query(QueryParams{Model: name, Hours: 24, AllowedGroups: allowed})
+							require.NoError(t, err)
+							assert.Equal(t, []BucketPoint{
+								{Ts: hour, RequestCount: previousPoint.RequestCount, SuccessCount: previousPoint.SuccessCount, SuccessRate: previousPoint.SuccessRate},
+								{Ts: current, RequestCount: currentPoint.RequestCount, SuccessCount: currentPoint.SuccessCount, SuccessRate: currentPoint.SuccessRate},
+							}, detail.Series)
+							if mode == "redis" {
+								require.Len(t, detail.Groups, 2)
+								assert.Equal(t, remote, detail.Groups[1].Group)
+								assert.Equal(t, []BucketPoint{{Ts: current, RequestCount: 23, SuccessCount: 2, SuccessRate: 8.695652173913043}}, detail.Groups[1].Series)
+							} else {
+								require.Len(t, detail.Groups, 1)
+							}
+							assert.EqualValues(t, primaryCurrent.RequestCount, detail.Groups[0].Series[1].RequestCount)
+						})
+					}
 				})
 			}
 
