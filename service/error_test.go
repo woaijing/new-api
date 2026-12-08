@@ -84,13 +84,45 @@ func TestRelayErrorHandlerTruncatesInvalidJSONBodyInLog(t *testing.T) {
 		Body:       io.NopCloser(strings.NewReader(body)),
 	}
 
-	newAPIError := RelayErrorHandler(context.Background(), resp, false)
+	newAPIError := RelayErrorHandler(context.Background(), resp, false, "")
 
 	require.NotNil(t, newAPIError)
 	require.Equal(t, "bad response status code 500", newAPIError.Error())
 	require.Contains(t, logBuffer.String(), "[truncated")
 	require.Contains(t, logBuffer.String(), fmt.Sprintf("original_length=%d", len(body)))
 	require.NotContains(t, logBuffer.String(), strings.Repeat("b", common.LocalLogContentLimit+1))
+}
+
+func TestRelayErrorHandlerRedactsChannelKeyInLog(t *testing.T) {
+	withDebugEnabled(t, false)
+
+	const key = "synthetic-upstream-credential"
+	const diagnostic = "upstream diagnostic: "
+	var logBuffer bytes.Buffer
+	common.LogWriterMu.Lock()
+	oldWriter := gin.DefaultErrorWriter
+	gin.DefaultErrorWriter = &logBuffer
+	common.LogWriterMu.Unlock()
+	t.Cleanup(func() {
+		common.LogWriterMu.Lock()
+		gin.DefaultErrorWriter = oldWriter
+		common.LogWriterMu.Unlock()
+	})
+
+	// Echo the key once in full and once across the log truncation boundary.
+	prefix := diagnostic + key + " "
+	padding := strings.Repeat("x", common.LocalLogContentLimit-len(prefix)-len("synthetic-upstream"))
+	body := prefix + padding + key
+	resp := &http.Response{
+		StatusCode: http.StatusBadGateway,
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+
+	apiErr := RelayErrorHandler(t.Context(), resp, false, key)
+	require.EqualError(t, apiErr, "bad response status code 502")
+	logged := logBuffer.String()
+	require.Contains(t, logged, diagnostic+"[REDACTED]")
+	require.NotContains(t, logged, "synthetic-upstream")
 }
 
 func TestRelayErrorHandlerKeepsStructuredErrorMessage(t *testing.T) {
@@ -101,7 +133,7 @@ func TestRelayErrorHandlerKeepsStructuredErrorMessage(t *testing.T) {
 		Body:       io.NopCloser(strings.NewReader(body)),
 	}
 
-	newAPIError := RelayErrorHandler(context.Background(), resp, false)
+	newAPIError := RelayErrorHandler(context.Background(), resp, false, "")
 
 	require.NotNil(t, newAPIError)
 	require.Equal(t, message, newAPIError.Error())
@@ -115,7 +147,7 @@ func TestRelayErrorHandlerKeepsOpenAIErrorMessage(t *testing.T) {
 		Body:       io.NopCloser(strings.NewReader(body)),
 	}
 
-	newAPIError := RelayErrorHandler(context.Background(), resp, false)
+	newAPIError := RelayErrorHandler(context.Background(), resp, false, "")
 
 	require.NotNil(t, newAPIError)
 	require.Equal(t, message, newAPIError.Error())
@@ -142,7 +174,7 @@ func TestRelayErrorHandlerKeepsInvalidJSONBodyInDebugLog(t *testing.T) {
 		Body:       io.NopCloser(strings.NewReader(body)),
 	}
 
-	newAPIError := RelayErrorHandler(context.Background(), resp, false)
+	newAPIError := RelayErrorHandler(context.Background(), resp, false, "")
 
 	require.NotNil(t, newAPIError)
 	require.NotContains(t, logBuffer.String(), "[truncated")
