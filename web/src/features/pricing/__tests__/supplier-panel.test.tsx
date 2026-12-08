@@ -24,7 +24,14 @@ import {
   createRouter,
   RouterProvider,
 } from '@tanstack/react-router'
-import { act, render, screen, waitFor, within } from '@testing-library/react'
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { toast } from 'sonner'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -83,6 +90,7 @@ function renderPanel(
     age?: number
     missingMetrics?: boolean
     hideWeekly?: boolean
+    includeGamma?: boolean
     preferred?: { price?: string; speed?: string; balanced?: string }
   } = {}
 ) {
@@ -95,6 +103,62 @@ function renderPanel(
         data: {
           success: true,
           data: { setting: JSON.stringify(options.setting ?? {}) },
+        },
+      }
+    }
+    if (url === '/api/perf-metrics') {
+      const ts = Math.floor(Date.now() / 3_600_000) * 3600
+      return {
+        data: {
+          success: true,
+          data: {
+            min_samples: 20,
+            groups: [
+              {
+                group: 'alpha',
+                series: [
+                  {
+                    ts,
+                    request_count: 100,
+                    success_count: 90,
+                    success_rate: 90,
+                  },
+                  {
+                    ts: ts - 3600,
+                    request_count: 10,
+                    success_count: 0,
+                    success_rate: 0,
+                  },
+                ],
+              },
+              {
+                group: 'beta',
+                series: [
+                  {
+                    ts,
+                    request_count: 19,
+                    success_count: 19,
+                    success_rate: 100,
+                  },
+                ],
+              },
+              ...(options.includeGamma
+                ? [
+                    {
+                      group: 'gamma',
+                      series: [
+                        {
+                          ts,
+                          request_count: 100,
+                          success_count: 95,
+                          success_rate: 95,
+                        },
+                      ],
+                    },
+                  ]
+                : []),
+            ],
+          },
         },
       }
     }
@@ -149,7 +213,20 @@ function renderPanel(
   })
   const root = createRootRoute({
     component: () => (
-      <SupplierPanel model={pricedModel} options={{ tokenUnit: 'M' }} />
+      <SupplierPanel
+        model={
+          options.includeGamma
+            ? {
+                ...pricedModel,
+                suppliers: [
+                  ...suppliers,
+                  { ...profile('Gamma'), group: 'gamma', ratio: 3 },
+                ],
+              }
+            : pricedModel
+        }
+        options={{ tokenUnit: 'M' }}
+      />
     ),
   })
   const keys = createRoute({ getParentRoute: () => root, path: '/keys' })
@@ -242,6 +319,7 @@ it('links guests to sign in without rendering switches or loading their profile'
   expect(screen.queryByRole('switch')).not.toBeInTheDocument()
   await screen.findByText('Last 1 hour 46 minutes')
   expect(get.mock.calls.map(([url]) => url).sort()).toEqual([
+    '/api/perf-metrics',
     '/api/pricing/supplier-stats',
     '/api/pricing/uptime',
   ])
@@ -357,27 +435,36 @@ it('omits a strategy badge when no visible supplier was returned as preferred', 
   ).not.toBeInTheDocument()
 })
 
-it('shows the server weekly rate and uses a dash for missing rates', async () => {
-  const { get } = renderPanel()
+it('sorts weighted 24-hour availability and leaves insufficient suppliers last in either direction', async () => {
+  renderPanel({ includeGamma: true })
   const table = await screen.findByRole('table', { name: 'Suppliers' })
-  const header = await within(table).findByRole('columnheader', {
-    name: '7-day availability',
-  })
-  const column = within(table).getAllByRole('columnheader').indexOf(header)
   const alpha = within(table).getByRole('row', { name: /Alpha/ })
+  const gamma = within(table).getByRole('row', { name: /Gamma/ })
   const beta = within(table).getByRole('row', { name: /Beta/ })
-  await waitFor(() =>
-    expect(within(alpha).getAllByRole('cell')[column]).toHaveTextContent(
-      '62.5%'
-    )
-  )
-  expect(within(beta).getAllByRole('cell')[column]).toHaveTextContent('—')
-  expect(get).toHaveBeenCalledWith(
-    '/api/pricing/uptime',
-    expect.objectContaining({
-      params: { model: model.model_name, days: 30 },
+  expect(await within(alpha).findByText('81.82%')).toBeVisible()
+  expect(within(beta).getByText('Insufficient data')).toBeVisible()
+  expect(
+    await within(alpha).findAllByRole('button', {
+      name: /7-day availability.*62.5%/,
     })
-  )
+  ).toHaveLength(24)
+  const button = within(table).getByRole('button', {
+    name: '24-hour availability',
+  })
+  fireEvent.click(button)
+  expect(button.closest('th')).toHaveAttribute('aria-sort', 'descending')
+  expect(within(table).getAllByRole('row').slice(1)).toEqual([
+    gamma,
+    alpha,
+    beta,
+  ])
+  fireEvent.click(button)
+  expect(button.closest('th')).toHaveAttribute('aria-sort', 'ascending')
+  expect(within(table).getAllByRole('row').slice(1)).toEqual([
+    alpha,
+    gamma,
+    beta,
+  ])
 })
 
 it('displays separate input, output and cache read prices for the supplier', async () => {

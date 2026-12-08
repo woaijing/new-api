@@ -24,6 +24,8 @@ export type PerformanceSummary = {
 
 export type PerformanceSeriesPoint = {
   ts: number
+  request_count?: number
+  success_count?: number
   avg_ttft_ms: number
   avg_latency_ms: number
   success_rate: number
@@ -49,6 +51,7 @@ export type PerformanceMetricsData = {
     window_end?: number
     model_name: string
     series_schema?: string
+    min_samples?: number
     groups: PerformanceGroup[]
   }
 }
@@ -72,6 +75,24 @@ export type PerfSummaryAllData = {
     window_start?: number
     window_end?: number
     models: PerfModelSummary[]
+    availability_24h?: Record<string, HourlyAvailability>
+    availability_window_end?: number
     recent_success_series?: Record<string, SuccessRatePoint[]>
   }
+}
+
+export type HourlyAvailabilityPoint = {
+  ts: number
+  request_count: number
+  success_count: number
+  success_rate: number
+}
+
+export type HourlyAvailability = {
+  window_start: number
+  window_end: number
+  min_samples: number
+  request_count: number
+  success_rate: number | null
+  series: HourlyAvailabilityPoint[]
 }

@@ -28,7 +28,7 @@ import { Card, CardContent } from '@/components/ui/card'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { getSuppliers } from './api'
-import { SupplierProfile } from './SupplierProfile'
+import { SupplierAvailability, SupplierProfile } from './SupplierProfile'
 
 export function SupplierDirectory() {
   const { t } = useTranslation()
@@ -65,6 +65,7 @@ export function SupplierDirectory() {
                   >
                     <SupplierProfile supplier={supplier} />
                   </Link>
+                  <SupplierAvailability supplier={supplier} />
                 </CardContent>
               </Card>
             ))}

@@ -23,6 +23,7 @@ import { useTranslation } from 'react-i18next'
 import { CopyButton } from '@/components/copy-button'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardFooter, CardHeader } from '@/components/ui/card'
+import type { HourlyAvailability } from '@/features/performance-metrics/types'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 import { getLobeIcon } from '@/lib/lobe-icon'
@@ -58,6 +59,9 @@ export interface ModelCardProps {
   showRechargePrice?: boolean
   selectedGroup?: string
   perf?: ModelPerfBadgeData
+  hideAvailability?: boolean
+  availability?: HourlyAvailability
+  availabilityWindowEnd?: number
 }
 
 export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
@@ -389,6 +393,9 @@ export const ModelCard = memo(function ModelCard(props: ModelCardProps) {
       <CardFooter className='mt-auto border-0 bg-transparent pt-0'>
         <ModelPerfBadge
           perf={props.perf}
+          hideAvailability={props.hideAvailability}
+          availability={props.availability}
+          availabilityWindowEnd={props.availabilityWindowEnd}
           className='border-border/60 border-t pt-2'
         >
           <Button
