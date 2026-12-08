@@ -21,6 +21,7 @@ package controller
 import (
 	"cmp"
 	"context"
+	"maps"
 	"math"
 	"net/http"
 	"slices"
@@ -43,7 +44,8 @@ type supplierOverview struct {
 	Name string `json:"name"`
 	pricingSupplier
 	supplierOverviewNumbers
-	Disabled bool `json:"disabled"`
+	Disabled        bool                            `json:"disabled"`
+	Availability24h *perfmetrics.HourlyAvailability `json:"availability_24h"`
 }
 
 type supplierOverviewNumbers struct {
@@ -53,6 +55,7 @@ type supplierOverviewNumbers struct {
 	MinRequestPrice  *float64 `json:"min_price_per_request,omitempty"`
 	MaxContextLength *int64   `json:"max_context_length,omitempty"`
 	Availability7d   *float64 `json:"availability_7d,omitempty"`
+	modelNames       []string
 }
 
 type supplierOverviewSnapshot struct {
@@ -111,6 +114,7 @@ func buildSupplierOverview(ctx context.Context, userGroup string) map[string]sup
 		for _, group := range item.EnableGroup {
 			row := numbers[group]
 			row.ModelCount++
+			row.modelNames = append(row.modelNames, item.ModelName)
 			if item.ContextLength != nil && (row.MaxContextLength == nil || *item.ContextLength > *row.MaxContextLength) {
 				row.MaxContextLength = item.ContextLength
 			}
@@ -136,15 +140,16 @@ func buildSupplierOverview(ctx context.Context, userGroup string) map[string]sup
 			numbers[group] = row
 		}
 	}
+	rates, err := perfmetrics.SupplierUptime7DaysAll(ctx, slices.Collect(maps.Keys(numbers)))
+	if err != nil {
+		common.SysError("supplier overview uptime: " + err.Error())
+	}
 	for group, row := range numbers {
-		uptime, err := perfmetrics.SupplierUptime7Days(ctx, group)
-		if err != nil {
-			common.SysError("supplier overview uptime: " + err.Error())
-			continue
-		}
-		row.Availability7d = uptime
+		row.Availability7d = rates[group]
+		slices.Sort(row.modelNames)
 		numbers[group] = row
 	}
+
 	return numbers
 }
 
@@ -166,7 +171,7 @@ func pricingSupplierOverviews(c *gin.Context) map[string]supplierOverview {
 	result := make(map[string]supplierOverview, len(usable))
 	for group := range usable {
 		profile := profiles[group]
-		if group == "auto" || profile.Hidden {
+		if group == "auto" || group == "all" || profile.Hidden {
 			continue
 		}
 		result[group] = supplierOverview{
@@ -180,7 +185,19 @@ func pricingSupplierOverviews(c *gin.Context) map[string]supplierOverview {
 func GetPricingSuppliers(c *gin.Context) {
 	suppliers := pricingSupplierOverviews(c)
 	result := make([]supplierOverview, 0, len(suppliers))
+	if len(suppliers) == 0 {
+		common.ApiSuccess(c, result)
+		return
+	}
+	hours, err := perfmetrics.QuerySupplierHours(c.Request.Context())
+	if err != nil {
+		common.SysError("supplier hourly uptime: " + err.Error())
+	}
 	for _, supplier := range suppliers {
+		if err == nil {
+			availability := hours.Availability(supplier.Name)
+			supplier.Availability24h = &availability
+		}
 		result = append(result, supplier)
 	}
 	slices.SortFunc(result, func(a, b supplierOverview) int {
@@ -198,5 +215,39 @@ func GetPricingSupplier(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusNotFound, common.NewMessage("Supplier not found"))
 		return
 	}
-	common.ApiSuccess(c, supplier)
+	hours, err := perfmetrics.QuerySupplierHours(c.Request.Context())
+	if err != nil {
+		common.SysError("supplier hourly uptime: " + err.Error())
+	} else {
+		availability := hours.Availability(supplier.Name)
+		supplier.Availability24h = &availability
+	}
+
+	page := common.GetPageQuery(c)
+	page.Page = max(1, page.Page)
+	page.PageSize = max(1, page.PageSize)
+	page.SetTotal(len(supplier.modelNames))
+	type modelAvailability struct {
+		ModelName       string                          `json:"model_name"`
+		Availability24h *perfmetrics.HourlyAvailability `json:"availability_24h"`
+	}
+	items := make([]modelAvailability, 0, page.PageSize)
+	// Compare before multiplying so extremely large page numbers remain safe.
+	if page.Page-1 <= page.Total/page.PageSize {
+		start := page.GetStartIdx()
+		end := min(start+page.PageSize, page.Total)
+		for _, name := range supplier.modelNames[start:end] {
+			item := modelAvailability{ModelName: name}
+			if err == nil {
+				availability := hours.ModelAvailability(supplier.Name, name)
+				item.Availability24h = &availability
+			}
+			items = append(items, item)
+		}
+	}
+	page.SetItems(items)
+	common.ApiSuccess(c, struct {
+		supplierOverview
+		Models *common.PageInfo `json:"models"`
+	}{supplier, page})
 }

@@ -739,7 +739,7 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 	var version string
 	require.NoError(t, tx.Raw("SHOW server_version").Scan(&version).Error)
 	t.Logf("PostgreSQL %s", version)
-	require.NoError(t, tx.AutoMigrate(&model.Ability{}, &model.Channel{}, &model.Model{}, &model.Vendor{}, &model.Option{}, &model.SystemTask{}, &model.Supplier{}, &model.PerfMetricDaily{}))
+	require.NoError(t, tx.AutoMigrate(&model.Ability{}, &model.Channel{}, &model.Model{}, &model.Vendor{}, &model.Option{}, &model.SystemTask{}, &model.Supplier{}, &model.PerfMetricDaily{}, &model.PerfMetric{}))
 	previousDB, previousExport := model.DB, common.DataExportEnabled
 	previousOptions := common.OptionMap
 	common.OptionMap = make(map[string]string)
@@ -1021,6 +1021,88 @@ func TestPricingSupplierQuotesAndStats(t *testing.T) {
 		assert.Equal(t, hidden.Code, unknown.Code)
 		assert.Equal(t, hidden.Body.String(), unknown.Body.String())
 		assert.Equal(t, hidden.Result().Header, unknown.Result().Header)
+	})
+
+	t.Run("hourly supplier visibility pagination and fixed queries", func(t *testing.T) {
+		originalGroups := setting.UserUsableGroups2JSONString()
+		defer func() { require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(originalGroups)) }()
+		defer func() { model.DB = tx }()
+		hour := time.Now().Truncate(time.Hour).Add(-2 * time.Hour).Unix()
+		require.NoError(t, tx.Create(&[]model.PerfMetric{
+			{ModelName: modelName, Group: "t10-model", BucketTs: hour, RequestCount: 20, SuccessCount: 20},
+			{ModelName: "t37-fixed", Group: "t10-model", BucketTs: hour + 300, RequestCount: 60, SuccessCount: 20},
+			{ModelName: modelName, Group: "t10-hidden", BucketTs: hour, RequestCount: 100},
+			{ModelName: modelName, Group: "t10-private", BucketTs: hour, RequestCount: 100},
+		}).Error)
+		router := gin.New()
+		router.GET("/suppliers/:name", GetPricingSupplier)
+		fetchDetail := func(path string) *httptest.ResponseRecorder {
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+			return recorder
+		}
+		for _, tc := range []struct {
+			groups string
+			count  int
+		}{
+			{`{"t10-model":"Model","t10-hidden":"Hidden"}`, 1},
+			{`{"t10-model":"Model","t10-base":"Base","t10-special":"Special","t10-hidden":"Hidden"}`, 3},
+		} {
+			require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(tc.groups))
+			model.DB = tx.Session(&gorm.Session{})
+			supplierOverviewCache.Lock()
+			delete(supplierOverviewCache.byGroup, "")
+			supplierOverviewCache.Unlock()
+			model.GetPricing() // Measure the metrics queries with the existing catalog warm.
+			sqlCalls.Store(0)
+			list := request(GetPricingSuppliers, "/api/pricing/suppliers", "")
+			require.Equal(t, http.StatusOK, list.Code)
+			assert.EqualValues(t, 2, sqlCalls.Load(), "cold list (%d suppliers)", tc.count)
+			assert.NotContains(t, list.Body.String(), "t10-hidden")
+			assert.NotContains(t, list.Body.String(), "t10-private")
+			var suppliers struct{ Data []supplierOverview }
+			require.NoError(t, common.Unmarshal(list.Body.Bytes(), &suppliers))
+			assert.Len(t, suppliers.Data, tc.count)
+
+			sqlCalls.Store(0)
+			detail := fetchDetail("/suppliers/t10-model?p=2&page_size=1")
+			require.Equal(t, http.StatusOK, detail.Code)
+			assert.Zero(t, sqlCalls.Load(), "warm supplier detail")
+			var response struct {
+				Data struct {
+					supplierOverview
+					Models struct {
+						Page  int
+						Total int
+						Items []struct {
+							ModelName       string                         `json:"model_name"`
+							Availability24h perfmetrics.HourlyAvailability `json:"availability_24h"`
+						}
+					}
+				}
+			}
+			require.NoError(t, common.Unmarshal(detail.Body.Bytes(), &response))
+			require.NotNil(t, response.Data.Availability24h)
+			assert.Equal(t, []perfmetrics.HourlyPoint{{Ts: hour, RequestCount: 80, SuccessCount: 40, SuccessRate: 50}}, response.Data.Availability24h.Series)
+			assert.Equal(t, 2, response.Data.Models.Page)
+			assert.Equal(t, 3, response.Data.Models.Total)
+			require.Len(t, response.Data.Models.Items, 1)
+			assert.Equal(t, "t37-expression", response.Data.Models.Items[0].ModelName)
+			assert.Empty(t, response.Data.Models.Items[0].Availability24h.Series)
+			assert.Equal(t, http.StatusNotFound, fetchDetail("/suppliers/t10-hidden").Code)
+			assert.Equal(t, http.StatusNotFound, fetchDetail("/suppliers/t10-private").Code)
+
+			sqlCalls.Store(0)
+			summary := request(GetPerfMetricsSummary, "/api/perf-metrics/summary?recent_model="+modelName+"&recent_model=t37-fixed", "")
+			require.Equal(t, http.StatusOK, summary.Code, summary.Body.String())
+			assert.EqualValues(t, 2, sqlCalls.Load(), "cold summary (%d suppliers)", tc.count)
+			var models struct{ Data perfmetrics.SummaryAllResult }
+			require.NoError(t, common.Unmarshal(summary.Body.Bytes(), &models))
+			assert.EqualValues(t, 20, models.Data.Availability24h[modelName].RequestCount)
+			sqlCalls.Store(0)
+			require.Equal(t, http.StatusOK, request(GetPerfMetricsSummary, "/api/perf-metrics/summary?recent_model=t37-fixed&recent_model="+modelName, "").Code)
+			assert.Zero(t, sqlCalls.Load(), "warm summary")
+		}
 	})
 
 	delete(pricing, "suppliers")

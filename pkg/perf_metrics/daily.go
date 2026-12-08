@@ -10,7 +10,8 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
-	"github.com/QuantumNous/new-api/setting/perf_metrics_setting"
+	"github.com/samber/lo"
+	"gorm.io/gorm/clause"
 )
 
 const (
@@ -146,9 +147,7 @@ func QueryUptime(ctx context.Context, name string, days int, groups []string) (U
 		Groups:           make(map[string][]UptimePoint, len(groups)),
 		GroupUptime7Days: make(map[string]float64, len(groups)),
 	}
-	common.OptionMapRWMutex.RLock()
-	minSamples := max(1, perf_metrics_setting.GetSetting().UptimeMinSamples)
-	common.OptionMapRWMutex.RUnlock()
+	minSamples := uptimeMinSamples()
 	dateIndex := make(map[string]int, days)
 	for i := range days {
 		date := today.AddDate(0, 0, i-days).Format(time.DateOnly)
@@ -212,20 +211,31 @@ func SupplierUptime7Days(ctx context.Context, group string) (*float64, error) {
 	if group == "" {
 		return nil, nil
 	}
+	rates, err := SupplierUptime7DaysAll(ctx, []string{group})
+	return rates[group], err
+}
+
+func SupplierUptime7DaysAll(ctx context.Context, groups []string) (map[string]*float64, error) {
+	rates := make(map[string]*float64, len(groups))
+	if len(groups) == 0 {
+		return rates, nil
+	}
 	today := siteDay(time.Now())
-	var totals model.PerfMetricDaily
+	var totals []model.PerfMetricDaily
 	err := model.DB.WithContext(ctx).Model(&model.PerfMetricDaily{}).
-		Select("COALESCE(SUM(success_count), 0) AS success_count, COALESCE(SUM(sample_count), 0) AS sample_count").
-		Where(map[string]any{"group": group, "timezone": today.Location().String()}).
-		Where("date >= ? AND date < ?", today.AddDate(0, 0, -supplierUptimeDays).Format(time.DateOnly), today.Format(time.DateOnly)).
-		Scan(&totals).Error
+		Select("?, SUM(success_count) AS success_count, SUM(sample_count) AS sample_count", clause.Column{Name: "group"}).
+		Where(clause.IN{Column: clause.Column{Name: "group"}, Values: lo.ToAnySlice(groups)}).
+		Where("timezone = ? AND date >= ? AND date < ?", today.Location().String(), today.AddDate(0, 0, -supplierUptimeDays).Format(time.DateOnly), today.Format(time.DateOnly)).
+		Clauses(clause.GroupBy{Columns: []clause.Column{{Name: "group"}}}).
+		Find(&totals).Error
 	if err != nil {
 		return nil, err
 	}
-	common.OptionMapRWMutex.RLock()
-	minSamples := max(1, perf_metrics_setting.GetSetting().UptimeMinSamples)
-	common.OptionMapRWMutex.RUnlock()
-	return uptimeRate(totals.SuccessCount, totals.SampleCount, minSamples), nil
+	minSamples := uptimeMinSamples()
+	for _, total := range totals {
+		rates[total.Group] = uptimeRate(total.SuccessCount, total.SampleCount, minSamples)
+	}
+	return rates, nil
 }
 
 func uptimeRate(successes, samples, minSamples int64) *float64 {

@@ -277,8 +277,8 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 			assert.Equal(t, 99.01, summary.Models[0].RecentSuccessSeries[0].SuccessRate)
 			encoded, err := common.Marshal(summary)
 			require.NoError(t, err)
-			assert.NotContains(t, string(encoded), "request_count")
-			assert.NotContains(t, string(encoded), "success_count")
+			assert.Contains(t, string(encoded), `"request_count":101`)
+			assert.Contains(t, string(encoded), `"success_count":100`)
 
 			flushCompletedBuckets()
 			flushCompletedBuckets()
@@ -304,6 +304,41 @@ func TestPerformanceAggregationAndFlush(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, 98.04, combined.Summary.SuccessRate)
 			assert.Equal(t, 99.01, combined.Models[0].SuccessRate)
+
+			if dialect.name == "postgres" {
+				t.Run("hourly availability merges samples and omits empty hours", func(t *testing.T) {
+					const group = "t56-hourly"
+					ts := hour - 3*3600
+					require.NoError(t, db.Create(&[]model.PerfMetric{
+						{ModelName: "t56-a", Group: group, BucketTs: ts, RequestCount: 20, SuccessCount: 20},
+						{ModelName: "t56-a", Group: group, BucketTs: ts + 300, RequestCount: 5},
+						{ModelName: "t56-b", Group: group, BucketTs: ts + 600, RequestCount: 75, SuccessCount: 30},
+						{ModelName: "t56-b", Group: group, BucketTs: ts + 2*3600, RequestCount: 1},
+					}).Error)
+					detail, err := Query(QueryParams{Model: "t56-a", Hours: 24, AllowedGroups: []string{group}})
+					require.NoError(t, err)
+					require.Len(t, detail.Groups, 1)
+					require.Len(t, detail.Groups[0].Series, 1)
+					assert.Equal(t, BucketPoint{Ts: ts, RequestCount: 25, SuccessCount: 20, SuccessRate: 80}, detail.Groups[0].Series[0])
+
+					hours, err := QuerySupplierHours(context.Background())
+					require.NoError(t, err)
+					overall := hours.Availability(group)
+					assert.Equal(t, []HourlyPoint{
+						{Ts: ts, RequestCount: 100, SuccessCount: 50, SuccessRate: 50},
+						{Ts: ts + 7200, RequestCount: 1},
+					}, overall.Series)
+					assert.EqualValues(t, 101, overall.RequestCount)
+					require.NotNil(t, overall.SuccessRate)
+					assert.InDelta(t, 5000.0/101, *overall.SuccessRate, 0.000001)
+					assert.Equal(t, overall.RequestCount, hours.ModelAvailability(group, "t56-a").RequestCount+
+						hours.ModelAvailability(group, "t56-b").RequestCount)
+
+					summary, err := QuerySummaryAll(24, []string{group}, "t56-a")
+					require.NoError(t, err)
+					assert.Equal(t, hours.ModelAvailability(group, "t56-a").Series, summary.Availability24h["t56-a"].Series)
+				})
+			}
 
 			t.Run("recent models are summarized over their status sample hours", func(t *testing.T) {
 				for i := range 26 {

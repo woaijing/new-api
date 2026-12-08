@@ -164,7 +164,7 @@ func queryWindow(now time.Time, hours int) (int64, int64) {
 	}
 	hours = min(hours, 24*30)
 	endTs := now.Unix()
-	return endTs - endTs%3600 - int64(hours-1)*3600, endTs
+	return hourStart(endTs) - int64(hours-1)*3600, endTs
 }
 
 func Query(params QueryParams) (QueryResult, error) {
@@ -172,7 +172,7 @@ func Query(params QueryParams) (QueryResult, error) {
 	allowedGroups := allowedGroupSet(params.AllowedGroups)
 
 	merged := map[bucketKey]counters{}
-	rows, err := model.GetPerfMetrics(params.Model, params.Group, startTs, endTs)
+	rows, err := model.GetPerfMetrics(params.Model, params.Group, startTs, endTs, params.AllowedGroups)
 	if err != nil {
 		return QueryResult{}, err
 	}
@@ -226,29 +226,31 @@ func QuerySummaryAll(hours int, groups []string, recentModels ...string) (Summar
 	now := time.Now()
 	startTs, endTs := queryWindow(now, hours)
 	recentStartTs, _ := queryWindow(now, recentSuccessHistoryHours)
+	availabilityStart, _ := queryWindow(now, 24)
 	allowedGroups := allowedGroupSet(groups)
-	queryStartTs := startTs
+	queryStartTs := min(startTs, availabilityStart)
 
 	recentBuckets := make(map[string]map[int64]counters, len(recentModels))
+	requested := make([]string, 0, len(recentModels))
 	for _, name := range recentModels {
-		if name == "" {
+		if _, exists := recentBuckets[name]; name != "" && !exists {
+			recentBuckets[name] = map[int64]counters{}
+			requested = append(requested, name)
+		}
+	}
+	history, err := model.GetRecentPerfMetricSuccessBuckets(requested, recentStartTs, endTs, groups)
+	if err != nil {
+		return SummaryAllResult{}, err
+	}
+	for _, bucket := range history {
+		if len(recentBuckets[bucket.ModelName]) >= recentSuccessSampleLimit {
 			continue
 		}
-		if _, exists := recentBuckets[name]; exists {
-			continue
-		}
-		recentBuckets[name] = map[int64]counters{}
-		buckets, err := model.GetRecentPerfMetricSuccessBuckets(name, recentStartTs, endTs, groups, recentSuccessSampleLimit)
-		if err != nil {
-			return SummaryAllResult{}, err
-		}
-		for _, bucket := range buckets {
-			queryStartTs = min(queryStartTs, bucket.BucketTs)
-			mergeModelBucket(recentBuckets, name, bucket.BucketTs, counters{
-				requestCount: bucket.RequestCount,
-				successCount: bucket.SuccessCount,
-			})
-		}
+		queryStartTs = min(queryStartTs, bucket.BucketTs)
+		mergeModelBucket(recentBuckets, bucket.ModelName, bucket.BucketTs, counters{
+			requestCount: bucket.RequestCount,
+			successCount: bucket.SuccessCount,
+		})
 	}
 
 	rows, err := model.GetPerfMetricsSummaryBucketsAll(queryStartTs, endTs, groups)
@@ -288,7 +290,7 @@ func QuerySummaryAll(hours int, groups []string, recentModels ...string) (Summar
 		if k.bucketTs < queryStartTs {
 			return true
 		}
-		mergeModelBucket(modelBuckets, k.model, k.bucketTs, snap)
+		mergeModelBucket(modelBuckets, k.model, hourStart(k.bucketTs), snap)
 		return true
 	})
 
@@ -299,6 +301,11 @@ func QuerySummaryAll(hours int, groups []string, recentModels ...string) (Summar
 			continue
 		}
 		recentSeries[name] = points[max(0, len(points)-recentSuccessSampleLimit):]
+	}
+
+	availability := make(map[string]HourlyAvailability, len(modelBuckets))
+	for name, buckets := range modelBuckets {
+		availability[name] = hourlyAvailability(availabilityStart, endTs, buckets)
 	}
 
 	// Requested models are summarized over the same hours as their status samples.
@@ -350,6 +357,7 @@ func QuerySummaryAll(hours int, groups []string, recentModels ...string) (Summar
 	return SummaryAllResult{
 		Summary: summarize(all), WindowStart: startTs, WindowEnd: endTs,
 		Models: models, RecentSuccessSeries: recentSeries,
+		Availability24h: availability, AvailabilityWindowEnd: endTs, MinSamples: uptimeMinSamples(),
 	}, nil
 }
 
@@ -396,7 +404,7 @@ func recentSuccessSeries(buckets map[int64]counters) []SuccessRatePoint {
 	}
 	hourly := map[int64]counters{}
 	for ts, value := range buckets {
-		hourTs := ts - ts%3600
+		hourTs := hourStart(ts)
 		merged := hourly[hourTs]
 		merged.requestCount += value.requestCount
 		merged.successCount += value.successCount
@@ -471,8 +479,8 @@ func buildQueryResult(modelName string, merged map[bucketKey]counters) QueryResu
 		if _, ok := groupBuckets[key.group]; !ok {
 			groupBuckets[key.group] = map[int64]counters{}
 		}
-		groupBuckets[key.group][key.bucketTs] = value
-		mergeModelBucket(modelBuckets, modelName, key.bucketTs, value)
+		mergeModelBucket(groupBuckets, key.group, hourStart(key.bucketTs), value)
+		mergeModelBucket(modelBuckets, modelName, hourStart(key.bucketTs), value)
 	}
 
 	groups := make([]string, 0, len(groupBuckets))
@@ -533,6 +541,7 @@ func buildQueryResult(modelName string, merged map[bucketKey]counters) QueryResu
 	return QueryResult{
 		ModelName:    modelName,
 		SeriesSchema: seriesSchema,
+		MinSamples:   uptimeMinSamples(),
 		Summary:      summarize(all),
 		Series:       modelSeries,
 		Groups:       results,
@@ -555,6 +564,8 @@ func summarize(total counters) *Summary {
 func bucketPoint(ts int64, value counters) BucketPoint {
 	return BucketPoint{
 		Ts:           ts,
+		RequestCount: value.requestCount,
+		SuccessCount: value.successCount,
 		AvgTtftMs:    avg(value.ttftSumMs, value.ttftCount),
 		AvgLatencyMs: avg(value.totalLatencyMs, value.requestCount),
 		SuccessRate:  successRate(value),
