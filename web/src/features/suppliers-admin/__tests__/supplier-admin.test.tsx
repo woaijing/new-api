@@ -287,3 +287,59 @@ it('loads onboarding defaults and saves a percentage as basis points', async () 
     })
   )
 })
+
+it('uses the server candidate types and rejects a key limit greater than 100', async () => {
+  const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/admin/suppliers/channel-types') {
+      return {
+        data: {
+          success: true,
+          data: {
+            supplier_channel_candidate_types: [
+              {
+                type: 43,
+                name: 'DeepSeek',
+                base_url: 'https://api.deepseek.com',
+              },
+            ],
+          },
+        },
+      }
+    }
+    return { data: { success: true, data: [] } }
+  })
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  renderSupplierUI(<SupplierSettings />)
+
+  const candidate = await screen.findByRole('checkbox', {
+    name: /DeepSeek.*https:\/\/api.deepseek.com/,
+  })
+  expect(get).toHaveBeenCalledWith('/api/admin/suppliers/channel-types')
+  expect(
+    screen.queryByRole('checkbox', { name: /OpenAI/ })
+  ).not.toBeInTheDocument()
+  fireEvent.click(candidate)
+  const maxKeys = screen.getByRole('spinbutton', {
+    name: 'Maximum keys per channel',
+  })
+  expect(maxKeys).toHaveValue(20)
+  const form = maxKeys.closest('form')
+  if (!form) throw new Error('Key limit field is outside the policy form')
+  fireEvent.change(maxKeys, { target: { value: '101' } })
+  fireEvent.submit(form)
+  expect(screen.getByRole('alert')).toBeVisible()
+  expect(put).not.toHaveBeenCalled()
+
+  fireEvent.change(maxKeys, { target: { value: '100' } })
+  fireEvent.submit(form)
+  await waitFor(() => {
+    const request = put.mock.calls[0]?.[1] as { key: string; value: string }
+    expect(request.key).toBe('supplier_setting.channels')
+    expect(JSON.parse(request.value)).toMatchObject({
+      max_keys: 100,
+      types: [43],
+    })
+  })
+})

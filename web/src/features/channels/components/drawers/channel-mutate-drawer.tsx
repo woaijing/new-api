@@ -267,6 +267,7 @@ import {
 } from './sections'
 import { ChannelSupplierField } from './sections/channel-basic-section'
 import { ChannelTimeoutFields } from './sections/channel-timeout-fields'
+import { SupplierChannelDrawer } from './supplier-channel-drawer'
 
 type ChannelMutateDrawerProps = {
   open: boolean
@@ -456,7 +457,20 @@ function SubHeading(props: {
 /** Stable empty list so memoized consumers do not re-run on every render. */
 const NO_UPSTREAM_MODELS: string[] = []
 
-export function ChannelMutateDrawer({
+export function ChannelMutateDrawer(props: ChannelMutateDrawerProps) {
+  if (props.currentRow?.supplier_id != null) {
+    return props.open ? (
+      <SupplierChannelDrawer
+        key={props.currentRow.id}
+        channel={props.currentRow}
+        onClose={() => props.onOpenChange(false)}
+      />
+    ) : null
+  }
+  return <StandardChannelMutateDrawer {...props} />
+}
+
+function StandardChannelMutateDrawer({
   open,
   onOpenChange,
   currentRow,

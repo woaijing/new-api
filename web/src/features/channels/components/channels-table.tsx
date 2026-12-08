@@ -40,6 +40,7 @@ import {
 } from '@/components/data-table'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import {
   Tooltip,
   TooltipContent,
@@ -67,6 +68,7 @@ import {
   isTagAggregateRow,
   getChannelTypeLabel,
 } from '../lib'
+import { filterChannelsBySupplier } from '../lib/channel-supplier-filter'
 import type { Channel, ChannelSortBy } from '../types'
 import { ChannelCard } from './channel-card'
 import { ChannelPriorityContext } from './channel-priority-context'
@@ -307,16 +309,31 @@ export function ChannelsTable() {
     placeholderData: (previousData) => previousData,
   })
 
+  const [supplierFilter, setSupplierFilter] = useState('all')
+  const supplierOptions = useMemo(() => {
+    const suppliers = new Map<string, string>()
+    for (const channel of data?.data?.items ?? []) {
+      if (channel.supplier_id != null) {
+        const id = String(channel.supplier_id)
+        suppliers.set(id, channel.supplier_display_name || id)
+      }
+    }
+    return suppliers
+  }, [data])
+
   // Apply tag aggregation if tag mode is enabled
   const channels = useMemo(() => {
-    const rawChannels = data?.data?.items || []
+    const rawChannels = filterChannelsBySupplier(
+      data?.data?.items ?? [],
+      supplierFilter
+    )
 
     if (enableTagMode && rawChannels.length > 0) {
       return aggregateChannelsByTag(rawChannels)
     }
 
     return rawChannels
-  }, [data, enableTagMode])
+  }, [data, enableTagMode, supplierFilter])
 
   const totalCount = data?.data?.total || 0
   const typeCounts = data?.data?.type_counts
@@ -553,16 +570,47 @@ export function ChannelsTable() {
             searchDebounceMs: 500,
             onReset: () => {
               resetModelFilterInput()
+              setSupplierFilter('all')
             },
             additionalSearch: (
-              <Input
-                placeholder={t('Filter by model...')}
-                value={modelFilterInput}
-                onChange={onModelFilterInputChange}
-                onCompositionStart={onModelFilterCompositionStart}
-                onCompositionEnd={onModelFilterCompositionEnd}
-                className='w-full sm:w-[150px] lg:w-[180px]'
-              />
+              <>
+                <NativeSelect
+                  aria-label={t('Owning supplier')}
+                  title={t('Filters channels on this page only')}
+                  value={supplierFilter}
+                  onChange={(event) => {
+                    setSupplierFilter(event.target.value)
+                    table.resetRowSelection()
+                  }}
+                >
+                  <NativeSelectOption value='all'>
+                    {t('All suppliers')}
+                  </NativeSelectOption>
+                  <NativeSelectOption value='site'>
+                    {t('Site-operated')}
+                  </NativeSelectOption>
+                  {supplierFilter !== 'all' &&
+                    supplierFilter !== 'site' &&
+                    !supplierOptions.has(supplierFilter) && (
+                      <NativeSelectOption value={supplierFilter}>
+                        {sensitiveVisible ? supplierFilter : '••••'}
+                      </NativeSelectOption>
+                    )}
+                  {[...supplierOptions].map(([id, name]) => (
+                    <NativeSelectOption key={id} value={id}>
+                      {sensitiveVisible ? name : '••••'}
+                    </NativeSelectOption>
+                  ))}
+                </NativeSelect>
+                <Input
+                  placeholder={t('Filter by model...')}
+                  value={modelFilterInput}
+                  onChange={onModelFilterInputChange}
+                  onCompositionStart={onModelFilterCompositionStart}
+                  onCompositionEnd={onModelFilterCompositionEnd}
+                  className='w-full sm:w-[150px] lg:w-[180px]'
+                />
+              </>
             ),
             filters: [
               {

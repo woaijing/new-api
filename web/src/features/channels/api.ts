@@ -678,9 +678,11 @@ export async function deleteDisabledMultiKeys(
 /**
  * Enable all channels with a specific tag
  */
-export async function enableTagChannels(
-  tag: string
-): Promise<{ success: boolean; message?: string }> {
+export async function enableTagChannels(tag: string): Promise<{
+  success: boolean
+  message?: string
+  skipped_supplier_channels?: number
+}> {
   const res = await api.post(
     '/api/channel/tag/enabled',
     { tag },
@@ -692,9 +694,11 @@ export async function enableTagChannels(
 /**
  * Disable all channels with a specific tag
  */
-export async function disableTagChannels(
-  tag: string
-): Promise<{ success: boolean; message?: string }> {
+export async function disableTagChannels(tag: string): Promise<{
+  success: boolean
+  message?: string
+  skipped_supplier_channels?: number
+}> {
   const res = await api.post(
     '/api/channel/tag/disabled',
     { tag },
@@ -706,9 +710,11 @@ export async function disableTagChannels(
 /**
  * Edit all channels with a specific tag
  */
-export async function editTagChannels(
-  params: TagOperationParams
-): Promise<{ success: boolean; message?: string }> {
+export async function editTagChannels(params: TagOperationParams): Promise<{
+  success: boolean
+  message?: string
+  skipped_supplier_channels?: number
+}> {
   const res = await api.put('/api/channel/tag', params, channelActionConfig())
   return res.data
 }

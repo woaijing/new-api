@@ -30,6 +30,8 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Textarea } from '@/components/ui/textarea'
+import { toIntlLocale } from '@/i18n/languages'
+import { formatNumber } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
@@ -53,8 +55,9 @@ export function TagBatchEditDialog({
   open,
   onOpenChange,
 }: TagBatchEditDialogProps) {
-  const { t } = useTranslation()
-  const { currentTag } = useChannels()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const { currentTag, tagSupplierCount } = useChannels()
   const queryClient = useQueryClient()
   const [isLoading, setIsLoading] = useState(false)
   const [isSaving, setIsSaving] = useState(false)
@@ -161,6 +164,13 @@ export function TagBatchEditDialog({
       )
       if (response.success) {
         toast.success(t('Tag updated successfully'))
+        if (response.skipped_supplier_channels) {
+          toast.info(
+            t('Supplier channels skipped: {{total}}', {
+              total: formatNumber(response.skipped_supplier_channels, locale),
+            })
+          )
+        }
         queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
         handleClose()
       } else {
@@ -192,6 +202,17 @@ export function TagBatchEditDialog({
         <>
           {t('Edit all channels with tag:')}
           <strong>{currentTag}</strong>
+          <span className='block'>
+            {t('This tag operation skips supplier channels.')}
+            {tagSupplierCount > 0 && (
+              <>
+                {' '}
+                {t('Supplier channels visible under this tag: {{total}}', {
+                  total: formatNumber(tagSupplierCount, locale),
+                })}
+              </>
+            )}
+          </span>
         </>
       }
       contentClassName='max-w-2xl'

@@ -17,11 +17,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient } from '@tanstack/react-query'
-import { type Table } from '@tanstack/react-table'
+import type { Table } from '@tanstack/react-table'
 import { Power, PowerOff, Tag, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { DataTableBulkActions as BulkActionsToolbar } from '@/components/data-table'
 import { Dialog } from '@/components/dialog'
 import { Button } from '@/components/ui/button'
@@ -32,11 +33,13 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { toIntlLocale } from '@/i18n/languages'
 import {
   ADMIN_PERMISSION_ACTIONS,
   ADMIN_PERMISSION_RESOURCES,
   hasPermission,
 } from '@/lib/admin-permissions'
+import { formatNumber } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -55,8 +58,10 @@ interface DataTableBulkActionsProps<TData> {
 export function DataTableBulkActions<TData>({
   table,
 }: DataTableBulkActionsProps<TData>) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const queryClient = useQueryClient()
+  const [showEnableConfirm, setShowEnableConfirm] = useState(false)
   const [showTagDialog, setShowTagDialog] = useState(false)
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
   const [tagValue, setTagValue] = useState('')
@@ -67,7 +72,11 @@ export function DataTableBulkActions<TData>({
     ADMIN_PERMISSION_ACTIONS.SENSITIVE_WRITE
   )
 
-  const selectedRows = table.getFilteredSelectedRowModel().rows
+  const selectedRows = table.getFilteredSelectedRowModel().flatRows
+  const supplierCount = selectedRows.filter((row) => {
+    const channel = row.original as Channel
+    return typeof channel.id === 'number' && channel.supplier_id != null
+  }).length
   const selectedIds = selectedRows.reduce<number[]>((ids, row) => {
     const id = (row.original as Channel).id
 
@@ -83,7 +92,11 @@ export function DataTableBulkActions<TData>({
   }
 
   const handleEnableAll = () => {
-    handleBatchEnable(selectedIds, queryClient, handleClearSelection)
+    if (supplierCount > 0) {
+      setShowEnableConfirm(true)
+      return
+    }
+    void handleBatchEnable(selectedIds, queryClient, handleClearSelection)
   }
 
   const handleDisableAll = () => {
@@ -211,6 +224,27 @@ export function DataTableBulkActions<TData>({
         </Tooltip>
       </BulkActionsToolbar>
 
+      <ConfirmDialog
+        open={showEnableConfirm}
+        onOpenChange={setShowEnableConfirm}
+        title={t('Enable selected channels')}
+        desc={t(
+          'Selected supplier channels: {{total}}. Enabling lifts any site restrictions. Suppliers must test and enable their disabled channels.',
+          {
+            total: formatNumber(supplierCount, locale),
+          }
+        )}
+        handleConfirm={() => {
+          setShowEnableConfirm(false)
+          void handleBatchEnable(
+            selectedIds,
+            queryClient,
+            handleClearSelection,
+            true
+          )
+        }}
+      />
+
       {/* Set Tag Dialog */}
       <Dialog
         open={showTagDialog}
@@ -263,6 +297,13 @@ export function DataTableBulkActions<TData>({
             {t('Are you sure you want to delete')}
             {selectedIds.length}{' '}
             {t('channel(s)? This action cannot be undone.')}
+            {supplierCount > 0 && (
+              <span className='block'>
+                {t('Supplier channels included in deletion: {{total}}', {
+                  total: formatNumber(supplierCount, locale),
+                })}
+              </span>
+            )}
           </>
         }
         contentHeight='auto'
