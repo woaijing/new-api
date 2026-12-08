@@ -1260,32 +1260,34 @@ func UpdateChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	var identity struct {
-		ID int `json:"id"`
-	}
-	if common.Unmarshal(rawBody, &identity) == nil && identity.ID > 0 {
-		original, err := model.GetChannelById(identity.ID, false)
-		if err == nil && original.SupplierID != nil {
-			var fields map[string]any
-			if common.Unmarshal(rawBody, &fields) != nil {
-				supplierChannelError(c, model.ErrSupplierTerms)
-				return
-			}
-			updateSupplierChannelAsAdmin(c, original, rawBody, fields)
-			return
-		}
-	}
-	if err := common.Unmarshal(rawBody, &channel); err != nil {
-		common.ApiError(c, err)
-		return
-	}
 	var requestData map[string]any
 	if err := common.Unmarshal(rawBody, &requestData); err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	if _, ok := requestData["status"]; ok {
+	var identity struct {
+		ID int `json:"id"`
+	}
+	hasChannelID := common.Unmarshal(rawBody, &identity) == nil && identity.ID > 0
+	_, hasStatus := requestData["status"]
+	// Only a stored supplier channel may echo its current status.
+	if hasStatus && (!hasChannelID || model.DB == nil) {
 		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if hasChannelID {
+		original, err := model.GetChannelById(identity.ID, false)
+		if err == nil && original.SupplierID != nil {
+			updateSupplierChannelAsAdmin(c, original, rawBody, requestData)
+			return
+		}
+	}
+	if hasStatus {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if err := common.Unmarshal(rawBody, &channel); err != nil {
+		common.ApiError(c, err)
 		return
 	}
 	clearChannelReadOnlyFields(&channel, requestData)
