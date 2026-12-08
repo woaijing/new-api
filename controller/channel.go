@@ -1268,19 +1268,30 @@ func UpdateChannel(c *gin.Context) {
 	var identity struct {
 		ID int `json:"id"`
 	}
-	hasChannelID := common.Unmarshal(rawBody, &identity) == nil && identity.ID > 0
 	_, hasStatus := requestData["status"]
 	// Only a stored supplier channel may echo its current status.
-	if hasStatus && (!hasChannelID || model.DB == nil) {
+	if model.DB == nil {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	if hasChannelID {
-		original, err := model.GetChannelById(identity.ID, false)
-		if err == nil && original.SupplierID != nil {
-			updateSupplierChannelAsAdmin(c, original, rawBody, requestData)
-			return
+	if err := common.Unmarshal(rawBody, &identity); err != nil {
+		if hasStatus {
+			common.ApiErrorT(c, "Invalid parameters")
+		} else {
+			common.ApiError(c, err)
 		}
+		return
+	}
+	if hasStatus && identity.ID <= 0 {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	// Use one snapshot for supplier routing and for comparing the submitted
+	// key, since a credential refresh may update the row during the edit.
+	originChannel, lookupErr := model.GetChannelById(identity.ID, true)
+	if lookupErr == nil && originChannel.SupplierID != nil {
+		updateSupplierChannelAsAdmin(c, originChannel, rawBody, requestData)
+		return
 	}
 	if hasStatus {
 		common.ApiErrorT(c, "Invalid parameters")
@@ -1308,14 +1319,8 @@ func UpdateChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	// Preserve existing ChannelInfo to ensure multi-key channels keep correct state even if the client does not send ChannelInfo in the request.
-	originChannel, err := model.GetChannelById(channel.Id, true)
-	if err != nil {
-		common.ApiError(c, err)
-		return
-	}
-	if originChannel.SupplierID != nil {
-		updateSupplierChannelAsAdmin(c, originChannel, rawBody, requestData)
+	if lookupErr != nil {
+		common.ApiError(c, lookupErr)
 		return
 	}
 	channel.SupplierID = nil
