@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -34,8 +35,6 @@ type liveSupplierBucket struct {
 // Redis and SQL plus local memory are overlapping views of each bucket.
 func QuerySupplierSummaries(ctx context.Context, startTs, endTs int64) (map[SupplierKey]SupplierSummary, error) {
 	const maxPairs = 20_000
-	const maxLiveBuckets = 650_000
-	const batchSize = 512
 
 	live := make(map[bucketKey]liveSupplierBucket)
 	var overflow bool
@@ -55,77 +54,17 @@ func QuerySupplierSummaries(ctx context.Context, startTs, endTs int64) (map[Supp
 	if overflow {
 		return nil, fmt.Errorf("supplier metrics exceed %d live buckets", maxLiveBuckets)
 	}
-	if common.RedisEnabled && common.RDB != nil {
-		var cursor uint64
-		// Most groups lack a colon. Resolve configured colon-bearing suffixes
-		// before falling back to the final separator used by ordinary groups.
-		var colonGroups []string
-		for group := range setting.GetUserUsableGroupsCopy() {
-			if strings.Contains(group, ":") {
-				colonGroups = append(colonGroups, group)
-			}
+	redisBuckets, err := readRedisPerfBuckets(ctx, startTs, endTs, "", "", nil)
+	if err != nil {
+		return nil, err
+	}
+	for key, value := range redisBuckets {
+		bucket, exists := live[key]
+		if !exists && len(live) == maxLiveBuckets {
+			return nil, fmt.Errorf("supplier metrics exceed %d live buckets", maxLiveBuckets)
 		}
-		for {
-			keys, next, err := common.RDB.Scan(ctx, cursor, "perf:*", batchSize).Result()
-			if err != nil {
-				return nil, err
-			}
-			for offset := 0; offset < len(keys); offset += batchSize {
-				pipe := common.RDB.Pipeline()
-				pending := make(map[bucketKey]func() (map[string]string, error))
-				for _, raw := range keys[offset:min(offset+batchSize, len(keys))] {
-					separator := strings.LastIndexByte(raw, ':')
-					if separator <= len("perf:") {
-						continue
-					}
-					ts, err := strconv.ParseInt(raw[separator+1:], 10, 64)
-					if err != nil || ts < startTs || ts > endTs {
-						continue
-					}
-					pair := raw[len("perf:"):separator]
-					split := strings.LastIndexByte(pair, ':')
-					if split <= 0 {
-						continue
-					}
-					for _, group := range colonGroups {
-						if candidate := len(pair) - len(group) - 1; candidate > 0 && candidate < split && strings.HasSuffix(pair, ":"+group) {
-							split = candidate
-						}
-					}
-					key := bucketKey{model: pair[:split], group: pair[split+1:], bucketTs: ts}
-					if len(key.model) > 512 || len(key.group) > 256 {
-						continue
-					}
-					pending[key] = pipe.HGetAll(ctx, raw).Result
-				}
-				if len(pending) == 0 {
-					continue
-				}
-				if _, err := pipe.Exec(ctx); err != nil {
-					return nil, err
-				}
-				for key, result := range pending {
-					values, err := result()
-					if err != nil {
-						return nil, err
-					}
-					redis := redisCounters(values)
-					if redis.requestCount <= 0 {
-						continue
-					}
-					bucket, exists := live[key]
-					if !exists && len(live) == maxLiveBuckets {
-						return nil, fmt.Errorf("supplier metrics exceed %d live buckets", maxLiveBuckets)
-					}
-					bucket.redis = redis
-					live[key] = bucket
-				}
-			}
-			cursor = next
-			if cursor == 0 {
-				break
-			}
-		}
+		bucket.redis = value
+		live[key] = bucket
 	}
 
 	totals := make(map[bucketKey]counters)
@@ -191,4 +130,100 @@ func QuerySupplierSummaries(ctx context.Context, startTs, endTs int64) (map[Supp
 		}
 	}
 	return result, nil
+}
+
+const maxLiveBuckets = 650_000
+
+// readRedisPerfBuckets discovers live bucket keys once and pipelines their hash reads.
+func readRedisPerfBuckets(ctx context.Context, start, end int64, modelName, group string, allowedGroups map[string]struct{}) (map[bucketKey]counters, error) {
+	if !common.RedisEnabled || common.RDB == nil || start > end || (allowedGroups != nil && len(allowedGroups) == 0) {
+		return nil, nil
+	}
+	const scanCount = 512
+	var colonGroups []string
+	for name := range setting.GetUserUsableGroupsCopy() {
+		if strings.Contains(name, ":") {
+			colonGroups = append(colonGroups, name)
+		}
+	}
+
+	pipe := common.RDB.Pipeline()
+	defer pipe.Close()
+	pending := make(map[bucketKey]func() map[string]string)
+	var cursor uint64
+	for {
+		keys, next, err := common.RDB.Scan(ctx, cursor, "perf:*", scanCount).Result()
+		if err != nil {
+			return nil, err
+		}
+		for _, raw := range keys {
+			separator := strings.LastIndexByte(raw, ':')
+			if separator <= len("perf:") {
+				continue
+			}
+			ts, err := strconv.ParseInt(raw[separator+1:], 10, 64)
+			if err != nil || ts < start || ts > end {
+				continue
+			}
+			pair := raw[len("perf:"):separator]
+			split := strings.LastIndexByte(pair, ':')
+			if split <= 0 {
+				continue
+			}
+			for _, name := range colonGroups {
+				if candidate := len(pair) - len(name) - 1; candidate > 0 && candidate < split && strings.HasSuffix(pair, ":"+name) {
+					split = candidate
+				}
+			}
+			key := bucketKey{model: pair[:split], group: pair[split+1:], bucketTs: ts}
+			if len(key.model) > 512 || len(key.group) > 256 || (modelName != "" && key.model != modelName) || (group != "" && key.group != group) {
+				continue
+			}
+			if _, allowed := allowedGroups[key.group]; allowedGroups != nil && !allowed {
+				continue
+			}
+			if _, exists := pending[key]; exists {
+				continue
+			}
+			if len(pending) == maxLiveBuckets {
+				return nil, fmt.Errorf("supplier metrics exceed %d live buckets", maxLiveBuckets)
+			}
+			pending[key] = pipe.HGetAll(ctx, raw).Val
+		}
+		cursor = next
+		if cursor == 0 {
+			break
+		}
+	}
+	if len(pending) == 0 {
+		return nil, nil
+	}
+
+	if _, err := pipe.Exec(ctx); err != nil {
+		return nil, err
+	}
+	buckets := make(map[bucketKey]counters)
+	for key, values := range pending {
+		if value := redisCounters(values()); value.requestCount > 0 {
+			buckets[key] = value
+		}
+	}
+	return buckets, nil
+}
+
+// mergeRedisLiveHours reconciles overlapping SQL, local and Redis views before
+// aggregating by hour, so smaller configured bucket sizes remain independent.
+func mergeRedisLiveHours(ctx context.Context, merged map[bucketKey]counters, start, end int64, modelName, group string, allowedGroups map[string]struct{}) {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	buckets, err := readRedisPerfBuckets(ctx, max(start, hourStart(end)-3600), end, modelName, group, allowedGroups)
+	if err != nil {
+		common.SysError(common.LogText("failed to read live performance metrics from Redis: %s", err.Error()))
+		return
+	}
+	for key, value := range buckets {
+		if value.requestCount >= merged[key].requestCount {
+			merged[key] = value
+		}
+	}
 }

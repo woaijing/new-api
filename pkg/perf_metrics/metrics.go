@@ -214,6 +214,9 @@ func Query(params QueryParams) (QueryResult, error) {
 		return true
 	})
 
+	if params.Model != "" {
+		mergeRedisLiveHours(context.Background(), merged, startTs, endTs, params.Model, params.Group, allowedGroups)
+	}
 	result := buildQueryResult(params.Model, merged)
 	result.WindowStart, result.WindowEnd = startTs, endTs
 	return result, nil
@@ -253,12 +256,14 @@ func QuerySummaryAll(hours int, groups []string, recentModels ...string) (Summar
 		})
 	}
 
-	rows, err := model.GetPerfMetricsSummaryBucketsAll(queryStartTs, endTs, groups)
+	liveStart := hourStart(endTs) - 3600
+	rows, err := model.GetPerfMetricsSummaryBucketsAll(queryStartTs, endTs, liveStart, groups)
 	if err != nil {
 		return SummaryAllResult{}, err
 	}
 
 	modelBuckets := map[string]map[int64]counters{}
+	live := make(map[bucketKey]counters)
 	for _, row := range rows {
 		value := counters{
 			requestCount:   row.RequestCount,
@@ -267,7 +272,11 @@ func QuerySummaryAll(hours int, groups []string, recentModels ...string) (Summar
 			outputTokens:   row.OutputTokens,
 			generationMs:   row.GenerationMs,
 		}
-		mergeModelBucket(modelBuckets, row.ModelName, row.BucketTs, value)
+		if row.BucketTs >= liveStart {
+			live[bucketKey{model: row.ModelName, group: row.Group, bucketTs: row.BucketTs}] = value
+		} else {
+			mergeModelBucket(modelBuckets, row.ModelName, row.BucketTs, value)
+		}
 	}
 
 	hotBuckets.Range(func(key, value any) bool {
@@ -284,6 +293,10 @@ func QuerySummaryAll(hours int, groups []string, recentModels ...string) (Summar
 		if snap.requestCount == 0 {
 			return true
 		}
+		if k.bucketTs >= liveStart {
+			mergeCounters(live, k, snap)
+			return true
+		}
 		if _, requested := recentBuckets[k.model]; requested && k.bucketTs >= recentStartTs {
 			mergeModelBucket(recentBuckets, k.model, k.bucketTs, snap)
 		}
@@ -293,6 +306,18 @@ func QuerySummaryAll(hours int, groups []string, recentModels ...string) (Summar
 		mergeModelBucket(modelBuckets, k.model, hourStart(k.bucketTs), snap)
 		return true
 	})
+
+	mergeRedisLiveHours(context.Background(), live, queryStartTs, endTs, "", "", allowedGroups)
+	for key, value := range live {
+		mergeModelBucket(modelBuckets, key.model, hourStart(key.bucketTs), value)
+	}
+	for name, buckets := range recentBuckets {
+		for ts := liveStart; ts <= endTs; ts += 3600 {
+			if value, ok := modelBuckets[name][ts]; ok {
+				buckets[ts] = value
+			}
+		}
+	}
 
 	recentSeries := make(map[string][]SuccessRatePoint, len(recentBuckets))
 	for name, buckets := range recentBuckets {
@@ -624,24 +649,6 @@ func recordRedis(key bucketKey, sample Sample) {
 	}
 	pipe.Expire(ctx, redisKey, time.Hour)
 	_, _ = pipe.Exec(ctx)
-}
-
-func mergeRedisActiveBuckets(merged map[bucketKey]counters, params QueryParams, startTs int64, endTs int64) {
-	if !common.RedisEnabled || common.RDB == nil || params.Model == "" || params.Group == "" {
-		return
-	}
-	active := bucketStart(time.Now().Unix())
-	if active < startTs || active > endTs {
-		return
-	}
-	key := bucketKey{model: params.Model, group: params.Group, bucketTs: active}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	values, err := common.RDB.HGetAll(ctx, redisBucketKey(key)).Result()
-	if err != nil || len(values) == 0 {
-		return
-	}
-	mergeCounters(merged, key, redisCounters(values))
 }
 
 func redisBucketKey(key bucketKey) string {
