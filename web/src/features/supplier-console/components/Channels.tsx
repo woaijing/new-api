@@ -59,6 +59,8 @@ export function Channels(props: { disabled: boolean }) {
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const types = useSupplierQuery<{
     supplier_channel_types: SupplierChannelType[]
+    max_keys?: number
+    allow_http?: boolean
   }>('/channels/types')
   const channelTypes = types.data?.supplier_channel_types
   const [page, setPage] = useState(1)
@@ -321,6 +323,8 @@ export function Channels(props: { disabled: boolean }) {
               channel={editing ?? undefined}
               disabled={props.disabled}
               types={channelTypes}
+              maxKeys={types.data?.max_keys}
+              allowHTTP={types.data?.allow_http}
               onSaved={(channel) => {
                 if (!editing) {
                   setCreated(channel)

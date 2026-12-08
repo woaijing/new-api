@@ -51,49 +51,52 @@ const timeout = z
   .max(MAX_CHANNEL_TIMEOUT_SECONDS)
   .nullable()
 
-export const supplierChannelSchema = z
-  .object({
-    name: z
-      .string()
-      .trim()
-      .min(1)
-      .refine((value) => new TextEncoder().encode(value).length <= 255),
-    type: z.number().int().positive(),
-    // The supplier API owns the site's optional HTTP exception.
-    base_url: z.url({ protocol: /^https?$/ }).trim(),
-    key: z.string(),
-    models: z.string().refine((value) => supplierModels(value).length > 0),
-    model_mapping: z.string().refine((value) => {
-      if (!value) return true
-      try {
-        const mapping: unknown = JSON.parse(value)
-        return (
-          !!mapping &&
-          typeof mapping === 'object' &&
-          !Array.isArray(mapping) &&
-          Object.values(mapping).every((target) => typeof target === 'string')
-        )
-      } catch {
-        return false
+export function createSupplierChannelSchema(allowHTTP: boolean) {
+  return z
+    .object({
+      name: z
+        .string()
+        .trim()
+        .min(1)
+        .refine((value) => new TextEncoder().encode(value).length <= 255),
+      type: z.number().int().positive(),
+      base_url: z.url({ protocol: allowHTTP ? /^https?$/ : /^https$/ }).trim(),
+      key: z.string(),
+      models: z.string().refine((value) => supplierModels(value).length > 0),
+      model_mapping: z.string().refine((value) => {
+        if (!value) return true
+        try {
+          const mapping: unknown = JSON.parse(value)
+          return (
+            !!mapping &&
+            typeof mapping === 'object' &&
+            !Array.isArray(mapping) &&
+            Object.values(mapping).every((target) => typeof target === 'string')
+          )
+        } catch {
+          return false
+        }
+      }),
+      multi_key_mode: z.enum(['random', 'polling']),
+      test_model: z.string(),
+      remark: z
+        .string()
+        .refine((value) => [...value].length <= 255 && !value.includes('\0')),
+      response_header_timeout: timeout,
+      attempt_timeout: timeout,
+      priority: z.number().int().safe(),
+      weight: z.number().int().min(0).max(1000),
+    })
+    .refine(
+      (fields) =>
+        !fields.test_model ||
+        supplierModels(fields.models).includes(fields.test_model),
+      {
+        path: ['test_model'],
       }
-    }),
-    multi_key_mode: z.enum(['random', 'polling']),
-    test_model: z.string(),
-    remark: z
-      .string()
-      .refine((value) => [...value].length <= 255 && !value.includes('\0')),
-    response_header_timeout: timeout,
-    attempt_timeout: timeout,
-    priority: z.number().int().safe(),
-    weight: z.number().int().min(0).max(1000),
-  })
-  .refine(
-    (fields) =>
-      !fields.test_model ||
-      supplierModels(fields.models).includes(fields.test_model),
-    {
-      path: ['test_model'],
-    }
-  )
+    )
+}
 
-export type SupplierChannelFields = z.infer<typeof supplierChannelSchema>
+export type SupplierChannelFields = z.infer<
+  ReturnType<typeof createSupplierChannelSchema>
+>
