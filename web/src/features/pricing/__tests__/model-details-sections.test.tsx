@@ -39,6 +39,7 @@ import viLocale from '@/i18n/locales/vi.json'
 import zhTW from '@/i18n/locales/zh-TW.json'
 import zh from '@/i18n/locales/zh.json'
 import { api } from '@/lib/api'
+import { resolveExampleApiAddress } from '@/lib/example-api-address'
 import { STATUS_QUERY_KEY } from '@/lib/status-query'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -212,7 +213,6 @@ it('links each visible navigation item to its section and omits empty capabiliti
       groupRatio={{}}
       usableGroup={{}}
       endpointMap={{}}
-      autoGroups={[]}
       priceRate={1}
       usdExchangeRate={1}
       tokenUnit='M'
@@ -255,16 +255,19 @@ it('links each visible navigation item to its section and omits empty capabiliti
 })
 
 it.each([false, true])(
-  'shows only public names in the default supplier order when signed in=%s',
+  'shows the strategy preference without a competing default order when signed in=%s',
   async (signedIn) => {
     if (signedIn) {
       useAuthStore
         .getState()
         .auth.setUser({ id: 1, username: 'visitor', role: 1 })
     }
-    vi.spyOn(api, 'get').mockResolvedValue({
-      data: { success: true, data: { groups: {}, overall: [] } },
-    })
+    vi.spyOn(api, 'get').mockImplementation(async (url) => ({
+      data:
+        url === '/api/pricing/supplier-stats'
+          ? { success: true, data: {}, preferred: { price: 'alpha' } }
+          : { success: true, data: { groups: {}, overall: [] } },
+    }))
     const routeTree = createRootRoute({
       component: () => (
         <ModelDetailsContent
@@ -272,7 +275,6 @@ it.each([false, true])(
           groupRatio={{}}
           usableGroup={{}}
           endpointMap={{}}
-          autoGroups={['beta', 'hidden-t53', 'alpha']}
           priceRate={1}
           usdExchangeRate={1}
           tokenUnit='M'
@@ -286,14 +288,14 @@ it.each([false, true])(
       /\balpha\b|\bbeta\b|hidden-t53/u
     )
     expect(screen.queryByText('Per-group performance')).not.toBeInTheDocument()
-    const title = screen.queryByRole('heading', {
-      name: 'Your default supplier order',
-    })
-    if (signedIn) {
-      expect(title?.parentElement).toHaveTextContent(/Beta.*Alpha/)
-    } else {
-      expect(title).not.toBeInTheDocument()
-    }
+    expect(
+      (
+        await screen.findByTitle('Usually tried first with price priority')
+      ).closest('tr')
+    ).toHaveTextContent('Alpha')
+    expect(
+      screen.queryByRole('heading', { name: 'Your default supplier order' })
+    ).not.toBeInTheDocument()
   }
 )
 
@@ -343,3 +345,38 @@ it('maps each option served by the model catalog to a translated key in all seve
     }
   }
 })
+
+it.each([
+  [
+    'http://localhost:3000',
+    'https://console.example.test',
+    'https://console.example.test',
+  ],
+  [
+    'http://127.0.0.1:3000',
+    'https://console.example.test',
+    'https://console.example.test',
+  ],
+  [
+    'http://[::1]:3000',
+    'https://console.example.test',
+    'https://console.example.test',
+  ],
+  [
+    'https://gateway.example.test/proxy/',
+    'https://console.example.test',
+    'https://gateway.example.test/proxy/',
+  ],
+  ['http://localhost:3000', 'http://127.0.0.1:3001', 'http://localhost:3000'],
+  [
+    'http://localhost.example.test:3000',
+    'https://console.example.test',
+    'http://localhost.example.test:3000',
+  ],
+  ['', 'https://console.example.test', 'https://console.example.test'],
+])(
+  'resolves the example address %s from %s',
+  (configured, origin, expected) => {
+    expect(resolveExampleApiAddress(configured, origin)).toBe(expected)
+  }
+)
